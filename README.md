@@ -84,3 +84,11 @@ python -m venv .venv && .venv\Scripts\pip.exe install -r requirements.txt
 :: 5. 打包单文件可执行程序（输出至 dist\TNT弹道计算器.exe）
 .venv\Scripts\pyinstaller.exe --clean --noconfirm "TNT弹道计算器.spec"
 ```
+
+---
+
+## 开源协议与免责声明
+
+- 本项目采用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 协议开源（Copyright © 2026 JiYiqaq）。你可以自由使用、学习与修改本软件，但**任何基于本项目的修改版本在向外分发时，必须同样以 GPL-3.0 协议开放源代码并保留原作者署名**。
+- 本工具**完全免费开源**，仅供个人学习与技术交流，请勿从任何渠道付费购买倒卖版本。
+- 本软件按“现状（AS IS）”提供，不作任何明示或暗示的担保；使用前请自行确认目标服务器规则，因使用本软件产生的任何后果或风险均由使用者自行承担。
