@@ -1,0 +1,471 @@
+# -*- coding: utf-8 -*-
+"""End-to-end tests for v2.6.0:
+- Unified version tagging across crash logs, MatchRecorder, AutoBattleMatchRecorder, and feedback bundles
+- Unified cross-mode 100-match rolling retention (Assist + Battle AI + AFK combined) + 10-session cap
+- Synchronized cleanup of stale out-of-match `auto_farm/*.jpg` + zero duplicate in-match flat screenshots
+- 720p (1280x720, q=80) full-screen archival downscaling without upscaling smaller frames
+- Fast non-recompressing (`ZIP_STORED` for images, `ZIP_DEFLATED` for text) feedback exporter with
+  exact progress callbacks, cooperative cancellation, atomic temp-file cleanup, and QThread worker
+"""
+
+from __future__ import annotations
+
+import json
+import zipfile
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtGui import QImage
+from PySide6.QtWidgets import QApplication
+
+from tnt_calc import crash_guard, profiles
+from tnt_calc.account_vault import AccountVault
+from tnt_calc.auto_farm import AutoFarmConfig, SniperAutoFarmer
+from tnt_calc.auto_match_recorder import (
+    DEFAULT_MAX_RECORDED_MATCHES,
+    AutoBattleMatchRecorder,
+    record_prebattle_event,
+)
+from tnt_calc.ballistic_ai import BallisticTurnConfig, BallisticTurnExecutor, PowerChargeCalibrator
+from tnt_calc.feedback_bundle import (
+    FeedbackExportCancelled,
+    export_feedback_bundle,
+    sanitize_config_for_feedback,
+)
+from tnt_calc.match_recorder import (
+    DEFAULT_MAX_SESSIONS,
+    DEFAULT_UNIFIED_MAX_MATCHES,
+    MatchRecorder,
+    prune_unified_matches,
+    save_full_screen_jpg,
+)
+from tnt_calc.physics import PhysicsParams
+from tnt_calc.profiles import AppConfig, is_dev_unlimited_recording
+from tnt_calc.server_registry import ServerRegistry
+from tnt_calc.ui.auto_farm_dialog import AutoFarmPanel
+from tnt_calc.ui.battle_ai_panel import BattleAiPanel
+from tnt_calc.ui.main_window import MainWindow, _FeedbackExportWorker
+from tnt_calc.ui.settings_dialog import SettingsDialog
+from tnt_calc.version import APP_VERSION
+from tnt_calc.vision import DotCandidate, FrameDetection
+
+
+def _app() -> QApplication:
+    return QApplication.instance() or QApplication([])
+
+
+def test_version_stamped_in_crash_log_and_match_recorder_with_session_rolling_prune(tmp_path: Path):
+    # 1. Crash log includes App=v{APP_VERSION}
+    crash_log = tmp_path / "battle_logs" / "crash.log"
+    fh = crash_guard.install_crash_handlers(log_path=crash_log, install_global_hooks=False)
+    assert fh is not None
+    fh.close()
+    assert f"App=v{APP_VERSION}" in crash_log.read_text(encoding="utf-8")
+
+    # 2. MatchRecorder stamps app_version and prunes old sessions beyond max_sessions=3
+    rec = MatchRecorder(
+        base_dir=tmp_path / "battle_logs",
+        enabled=True,
+        max_matches=2,
+        max_sessions=3,
+        max_total_mb=None,
+        async_write=False,
+    )
+    for i in range(5):
+        sdir = rec.begin_session(
+            window_label=f"win_{i}",
+            profile_name="默认",
+            params=PhysicsParams(),
+        )
+        assert sdir is not None
+        rec.record_app_event("session_probe", {"idx": i})
+        rec.end_session(reason="done")
+
+    sess_dirs = sorted((tmp_path / "battle_logs" / "sessions").glob("session_*"))
+    assert len(sess_dirs) == 3
+
+    ev_lines = [
+        json.loads(line)
+        for line in (sess_dirs[-1] / "session_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert ev_lines[0]["event"] == "session_start" and ev_lines[0]["app_version"] == APP_VERSION
+    assert ev_lines[-1]["event"] == "session_end" and ev_lines[-1]["app_version"] == APP_VERSION
+
+
+def test_unified_cross_mode_match_pruning_and_stale_autofarm_cleanup(tmp_path: Path):
+    assert DEFAULT_UNIFIED_MAX_MATCHES == 100
+    assert DEFAULT_MAX_RECORDED_MATCHES == 100
+    assert DEFAULT_MAX_SESSIONS == 10
+
+    logs = tmp_path / "battle_logs"
+    am = logs / "auto_matches"
+    af = logs / "auto_farm"
+    am.mkdir(parents=True)
+    af.mkdir(parents=True)
+
+    # Interleaved chronological Assist & Auto matches:
+    # t1 (assist), t2 (auto), t3 (assist), t4 (auto)
+    (logs / "match_20261227_190000_000_01").mkdir()
+    (am / "auto_match_20261227_193000_000_01").mkdir()
+    (logs / "match_20261227_200000_000_02").mkdir()
+    (am / "auto_match_20261227_201000_000_02").mkdir()
+
+    # Out-of-match auto_farm images: one stale (18:00), one right before oldest retained match (19:55), one recent (20:15)
+    stale_img = af / "prebattle_20261227_180000_000_bag_fail.jpg"
+    grace_img = af / "prebattle_20261227_195500_000_bag_ok.jpg"
+    fresh_img = af / "20261227_201500_000_popup.jpg"
+    for p in (stale_img, grace_img, fresh_img):
+        p.write_bytes(b"\xff\xd8\xff\xd9")
+
+    # Enforce unified cap=3 while making room for 1 new match -> should leave 2 newest existing (20:00 assist + 20:10 auto)
+    removed = prune_unified_matches(logs, max_matches=3, keep_slots_for_new=1)
+    assert removed == 2
+    assert not (logs / "match_20261227_190000_000_01").exists()
+    assert not (am / "auto_match_20261227_193000_000_01").exists()
+    assert (logs / "match_20261227_200000_000_02").is_dir()
+    assert (am / "auto_match_20261227_201000_000_02").is_dir()
+
+    # Stale 18:00 image removed; 19:55 (within 10-min pre-match grace of 20:00) & 20:15 preserved!
+    assert not stale_img.exists()
+    assert grace_img.is_file()
+    assert fresh_img.is_file()
+
+
+def test_720p_archive_downscaling_and_no_duplicate_flat_inmatch_images(tmp_path: Path):
+    _app()
+    # 1. 1920x1080 downscales cleanly to 1280x720
+    big_1080 = np.full((1080, 1920, 3), 90, dtype=np.uint8)
+    out_720 = tmp_path / "fhd_archived.jpg"
+    assert save_full_screen_jpg(out_720, big_1080) is True
+    qi_big = QImage(str(out_720))
+    assert not qi_big.isNull() and qi_big.width() == 1280 and qi_big.height() == 720
+
+    # 2. 640x360 stays native 640x360 (never upscaled)
+    small_360 = np.full((360, 640, 3), 110, dtype=np.uint8)
+    out_small = tmp_path / "small_archived.jpg"
+    assert save_full_screen_jpg(out_small, small_360) is True
+    qi_small = QImage(str(out_small))
+    assert not qi_small.isNull() and qi_small.width() == 640 and qi_small.height() == 360
+
+    # 3. SniperAutoFarmer._save_debug_frame routes in-match frames strictly into active match archive
+    af_dir = tmp_path / "battle_logs" / "auto_farm"
+    farmer = SniperAutoFarmer(
+        driver=None,  # type: ignore[arg-type]
+        config=AutoFarmConfig(save_debug_screens=True),
+        debug_dir=af_dir,
+    )
+    # Out-of-match anomaly -> saved to flat `auto_farm/`
+    farmer._save_debug_frame(small_360, "popup_lobby")
+    assert len(list(af_dir.glob("*.jpg"))) == 1
+
+    # Active match -> saved ONLY inside `auto_matches/auto_match_*/frames/`, NOT duplicated in `auto_farm/`!
+    md = farmer._match_recorder.begin_match(combat_mode="sniper_farm", first_frame=small_360)
+    assert md is not None
+    farmer._save_debug_frame(small_360, "no_enemy_row")
+    assert len(list(af_dir.glob("*.jpg"))) == 1
+    assert any("no_enemy_row" in p.name for p in (md / "frames").glob("*.jpg"))
+    farmer._match_recorder.end_match(reason="done")
+
+
+def test_auto_battle_match_recorder_100_default_pruning_and_ballistic_full_telemetry(tmp_path: Path):
+    assert DEFAULT_MAX_RECORDED_MATCHES == 100
+
+    # 1. Verify rolling deletion beyond max_matches=3
+    am_dir = tmp_path / "battle_logs" / "auto_matches"
+    rec = AutoBattleMatchRecorder(am_dir, enabled=True, max_matches=3)
+    dummy = np.full((180, 320, 3), 80, dtype=np.uint8)
+    created_names = []
+    for i in range(5):
+        md = rec.begin_match(combat_mode="ballistic_ai", device_label="emulator-5554", first_frame=dummy)
+        assert md is not None
+        created_names.append(md.name)
+        rec.record_team_locked("blue", 3, "battle_info_row0")
+        rec.record_ballistic_turn(
+            telemetry={"dx": 14.5, "dy": -1.2, "wind_eff": 2.5, "props_used": ["+43%增伤", "+43%增伤"], "fired": True},
+            start_frame=dummy,
+            pre_fire_frame=dummy,
+            post_shot_frame=dummy,
+        )
+        rec.end_match(reason="battle_exited")
+
+    kept = sorted(p.name for p in am_dir.glob("auto_match_*"))
+    assert len(kept) == 3
+    assert kept == created_names[-3:]
+
+    latest = am_dir / kept[-1]
+    ev_rows = [json.loads(ln) for ln in (latest / "events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    ev_types = [r["event"] for r in ev_rows]
+    assert ev_types == ["match_start", "team_locked", "ballistic_turn", "match_end"]
+    assert ev_rows[0]["app_version"] == APP_VERSION
+    turn_row = ev_rows[2]
+    assert set(turn_row["frames"].keys()) == {"turn_start", "pre_fire", "post_shot"}
+    for rel in turn_row["frames"].values():
+        assert (latest / rel).is_file()
+    assert (latest / "summary.json").is_file()
+    assert (am_dir / "index.jsonl").is_file()
+
+    # 2. Verify BallisticTurnExecutor populates full telemetry & all 3 frames on a live simulated turn
+    from tests.test_ballistic_ai_phase3 import _SimulatedBallisticBattleDriver
+
+    sim = _SimulatedBallisticBattleDriver(stamina=260)
+    sim.rage_ready = False
+    sim.facing = "right"
+    sim.sector_min_deg, sim.sector_max_deg, sim.angle_deg = 25.0, 75.0, 48.0
+    ex = BallisticTurnExecutor(
+        driver=sim,  # type: ignore[arg-type]
+        params=PhysicsParams(),
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(use_all_in_props=True, use_ultimate=True, step_delay_s=0.01),
+    )
+    det = FrameDetection(
+        self_dot=DotCandidate(x=60.0, y=100.0, score=7.5, ring_ratio=0.95),
+        enemy_dot=DotCandidate(x=204.0, y=100.0, score=7.5, ring_ratio=0.95),
+        box_width=144.0,
+        dx=12.0,
+        dy=0.0,
+        facing=1,
+        wind_dir=1,
+        wind_mag=1.5,
+        wind_conf=0.9,
+        pass_visible=True,
+    )
+    rep = ex.execute_turn(sim.capture_frame(), det, match_team="blue")
+    assert rep.fired is True
+    assert rep.start_frame is not None and rep.pre_fire_frame is not None and rep.post_shot_frame is not None
+    assert rep.telemetry["dx"] == 12.0
+    assert rep.telemetry["plan"]["tier_tag"]
+    assert len(rep.telemetry["skill_slots_before"]) == 6
+    assert "calibrator_before" in rep.telemetry and "calibrator_after" in rep.telemetry
+
+    # 3. Verify pre-battle anomaly snapshot helper writes JSONL + JPG and links to ensuing match
+    pb_img = record_prebattle_event(
+        tmp_path / "battle_logs" / "auto_farm",
+        tag="bag_missing_monocle_lens",
+        detail="未找齐探索镜片",
+        frame=dummy,
+    )
+    assert pb_img is not None and pb_img.is_file()
+    md_after_pb = rec.begin_match(combat_mode="sniper_farm", first_frame=dummy)
+    assert md_after_pb is not None
+    first_ev = json.loads((md_after_pb / "events.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert any(r["tag"] == "bag_missing_monocle_lens" for r in first_ev.get("recent_prebattle", []))
+    rec.end_match(reason="done")
+
+
+def test_export_feedback_bundle_fast_stored_images_progress_and_cancel(tmp_path: Path):
+    logs = tmp_path / "battle_logs"
+    (logs / "auto_farm").mkdir(parents=True)
+    (logs / "crash.log").write_text(f"=== App=v{APP_VERSION} ===\nsample crash line\n", encoding="utf-8")
+    (logs / "auto_farm" / "auto_farm.log").write_text("[20:00:00] test farm log\n", encoding="utf-8")
+    (logs / "auto_farm" / "prebattle_events.jsonl").write_text('{"tag":"bag_open_failed"}\n', encoding="utf-8")
+
+    # Plant forbidden secret files inside logs dir to prove hard privacy filter blocks them!
+    (logs / "automation_vault.json").write_text('{"password": "SUPER_SECRET_PASSWORD"}', encoding="utf-8")
+    (logs / "auto_farm" / "my_secret_token.txt").write_text("TOP_SECRET", encoding="utf-8")
+
+    for i in range(1, 4):
+        md = logs / f"match_20261227_20000{i}_000_0{i}"
+        (md / "frames").mkdir(parents=True)
+        (md / "events.jsonl").write_text(json.dumps({"event": "match_start", "app_version": APP_VERSION}) + "\n", encoding="utf-8")
+
+    for i in range(1, 3):
+        ad = logs / "auto_matches" / f"auto_match_20261227_20000{i}_000_0{i}"
+        (ad / "frames").mkdir(parents=True)
+        (ad / "events.jsonl").write_text(json.dumps({"event": "match_start", "app_version": APP_VERSION}) + "\n", encoding="utf-8")
+        (ad / "frames" / "f001_t01_pvp_start.jpg").write_bytes(b"\xff\xd8\xff\xd9" * 50)
+
+    sd = logs / "sessions" / "session_20261227_200000_000"
+    (sd / "screens").mkdir(parents=True)
+    (sd / "session_events.jsonl").write_text('{"event":"session_start"}\n', encoding="utf-8")
+    for k in range(10):
+        (sd / "screens" / f"scr_{k:06d}_battle.jpg").write_bytes(b"\xff\xd8\xff\xd9" * 50)
+
+    for k in range(6):
+        (logs / "auto_farm" / f"prebattle_20261227_20000{k}_000_bag.jpg").write_bytes(b"\xff\xd8\xff\xd9" * 50)
+
+    cfg = AppConfig(
+        auto_account_id="PRIVATE_ACCOUNT_100001",
+        farm_adb_path=r"C:\Users\AlicePrivate\leidian\adb.exe",
+        farm_use_sniper=False,
+        farm_afk_turn_action="dig_bury",
+    )
+    san = sanitize_config_for_feedback(cfg)
+    assert "auto_account_id" not in san
+    assert "farm_adb_path" not in san
+    assert san["farm_use_sniper"] is False and san["farm_afk_turn_action"] == "dig_bury"
+
+    snap = np.full((120, 160, 3), 120, dtype=np.uint8)
+    out_dir = tmp_path / "desktop_out"
+    progress_events = []
+    res = export_feedback_bundle(
+        logs_root=logs,
+        output_dir=out_dir,
+        config=cfg,
+        active_mode="battle",
+        ui_console_logs={"⚔ 对战日志": "sample console line"},
+        live_frame_u8=snap,
+        progress_cb=lambda df, tf, db, tb, lbl: progress_events.append((df, tf, db, tb, lbl)),
+    )
+
+    assert res.zip_path.is_file()
+    assert not list(out_dir.glob("*.tmp"))
+    assert f"v{APP_VERSION}" in res.zip_path.name
+    assert res.matches_count == 3
+    assert res.auto_matches_count == 2
+    assert res.sessions_count == 1
+    assert res.farm_images_count == 6
+    assert len(progress_events) >= 3
+    assert progress_events[0][0] == 0 and progress_events[-1][0] == progress_events[-1][1]
+    assert progress_events[-1][2] == progress_events[-1][3]
+
+    with zipfile.ZipFile(res.zip_path, "r") as zf:
+        infos = {info.filename: info for info in zf.infolist()}
+        names = list(infos.keys())
+        assert "manifest.json" in names
+        assert "live_snapshot.jpg" in names
+        assert "logs/crash.log" in names
+        assert "logs/auto_farm.log" in names
+        assert "logs/prebattle_events.jsonl" in names
+        assert "logs/ui_console_tail.txt" in names
+        # Images must use ZIP_STORED (zero CPU recompression); text/json uses ZIP_DEFLATED!
+        assert infos["live_snapshot.jpg"].compress_type == zipfile.ZIP_STORED
+        assert infos["manifest.json"].compress_type == zipfile.ZIP_DEFLATED
+        assert infos["logs/crash.log"].compress_type == zipfile.ZIP_DEFLATED
+        for jpg_name in [n for n in names if n.endswith(".jpg")]:
+            assert infos[jpg_name].compress_type == zipfile.ZIP_STORED
+
+        # Privacy invariants: zero secret/vault files or account IDs anywhere in archive!
+        assert not any("vault" in n.lower() or "secret" in n.lower() or "password" in n.lower() for n in names)
+        manifest_raw = zf.read("manifest.json").decode("utf-8")
+        assert "PRIVATE_ACCOUNT_100001" not in manifest_raw
+        assert "AlicePrivate" not in manifest_raw
+        manifest = json.loads(manifest_raw)
+        assert manifest["app_version"] == APP_VERSION
+        assert manifest["active_mode"] == "battle"
+        assert len([n for n in names if "/screens/scr_" in n]) == 10
+        assert len([n for n in names if n.startswith("auto_matches/") and n.endswith(".jpg")]) == 2
+        assert len([n for n in names if n.startswith("auto_farm_screens/")]) == 6
+
+    # Cooperative cancellation leaves ZERO output zip & ZERO leftover temp file
+    cancel_dir = tmp_path / "cancel_out"
+    seen = [0]
+
+    def _cancel_midway() -> bool:
+        seen[0] += 1
+        return seen[0] >= 5
+
+    cancelled_hit = False
+    try:
+        export_feedback_bundle(
+            logs_root=logs,
+            output_dir=cancel_dir,
+            config=cfg,
+            cancel_check=_cancel_midway,
+        )
+    except FeedbackExportCancelled:
+        cancelled_hit = True
+    assert cancelled_hit is True
+    assert list(cancel_dir.glob("*.zip")) == []
+    assert list(cancel_dir.glob("*.tmp")) == []
+
+
+def test_feedback_export_worker_thread_and_standard_100_match_10_session_defaults(tmp_path: Path, monkeypatch):
+    app = _app()
+    monkeypatch.delenv("TNT_PURE_RELEASE", raising=False)
+    monkeypatch.delenv("TNT_DEV_UNLIMITED", raising=False)
+    monkeypatch.setattr(AppConfig, "save", lambda self, *a, **kw: None)
+    monkeypatch.setattr(profiles, "get_app_dir", lambda: tmp_path)
+
+    # 1. Standard end user: unified 100-match cap + 10-session cap, clean UI
+    assert is_dev_unlimited_recording() is False
+    win = MainWindow()
+    win._farm_scanned_once = True
+    win._battle_scanned_once = True
+    assert f"v{APP_VERSION}" in win.windowTitle()
+    assert win._recorder.enabled is True
+    assert win._recorder.max_matches == 100
+    assert win._recorder.max_sessions == 10
+    assert win._recorder.max_total_mb is None
+    assert hasattr(win, "btn_feedback") and "📝" in win.btn_feedback.text()
+    assert hasattr(win, "btn_settings") and "⚙" in win.btn_settings.text()
+
+    cfg = AppConfig()
+    reg = ServerRegistry(path=tmp_path / "state.json")
+    vault = AccountVault(path=tmp_path / "vault.json")
+    f_panel = AutoFarmPanel(cfg, registry=reg, vault=vault)
+    b_panel = BattleAiPanel(cfg)
+    assert f_panel.btn_open_dbg.isHidden() is True
+    assert f_panel.chk_debug_save.isHidden() is True
+    assert f_panel.build_pipeline_config().save_debug_screens is True
+    assert b_panel.btn_open_dbg.isHidden() is True
+    assert b_panel.chk_debug_save.isHidden() is True
+    assert b_panel.build_combat_config().save_debug_screens is True
+
+    dlg = SettingsDialog()
+    assert "100" in dlg.chk_record_matches.text() and "10" in dlg.chk_record_matches.text()
+    assert dlg.btn_export_feedback.isHidden() is False
+    assert dlg.btn_open_logs.isHidden() is True
+    dlg.close()
+
+    # Synchronous headless export check
+    fb = win.export_feedback_report(output_dir=tmp_path / "out_std", show_dialog=False)
+    assert fb is not None and fb.zip_path.is_file() and f"v{APP_VERSION}" in fb.zip_path.name
+    with zipfile.ZipFile(fb.zip_path, "r") as zf:
+        m = json.loads(zf.read("manifest.json").decode("utf-8"))
+        assert m["build_flavor"] == "standard_100_matches"
+        assert m["retention_policy"]["unified_max_matches"] == 100
+        assert m["retention_policy"]["max_sessions"] == 10
+
+    # Background QThread worker emits progress & succeeds off the main thread
+    w_prog = []
+    w_res = []
+    worker = _FeedbackExportWorker(
+        flush_fn=None,
+        logs_root=tmp_path / "battle_logs",
+        output_dir=tmp_path / "out_async",
+        config=cfg,
+        active_mode="assist",
+        ui_console_logs={},
+        live_frame_u8=None,
+        extra_meta={"test": True},
+    )
+    worker.progressChanged.connect(lambda df, tf, db, tb, lbl: w_prog.append((df, tf)))
+    worker.succeeded.connect(lambda res: w_res.append(res))
+    worker.start()
+    assert worker.wait(5000) is True
+    app.processEvents()
+    assert len(w_res) == 1 and w_res[0].zip_path.is_file()
+    assert len(w_prog) >= 2
+
+    f_panel.close()
+    b_panel.close()
+    win.close()
+
+    # 2. Developer local machine (`dev_unlimited.flag` exists): unlimited MatchRecorder,
+    # while keeping UI clean & unified (raw debug buttons/checkboxes stay hidden)!
+    (tmp_path / "dev_unlimited.flag").write_text("dev\n", encoding="utf-8")
+    assert is_dev_unlimited_recording() is True
+    win_dev = MainWindow()
+    win_dev._farm_scanned_once = True
+    win_dev._battle_scanned_once = True
+    assert win_dev._recorder.max_matches is None
+    assert win_dev._recorder.max_sessions is None
+    assert win_dev._recorder.max_total_mb is None
+
+    f_dev = AutoFarmPanel(cfg, registry=reg, vault=vault)
+    b_dev = BattleAiPanel(cfg)
+    dlg_dev = SettingsDialog()
+    assert f_dev.btn_open_dbg.isHidden() is True
+    assert f_dev.chk_debug_save.isHidden() is True
+    assert f_dev.build_pipeline_config().save_debug_screens is True
+    assert b_dev.btn_open_dbg.isHidden() is True
+    assert b_dev.chk_debug_save.isHidden() is True
+    assert b_dev.build_combat_config().save_debug_screens is True
+    assert dlg_dev.btn_open_logs.isHidden() is True
+
+    dlg_dev.close()
+    f_dev.close()
+    b_dev.close()
+    win_dev.close()
+    app.processEvents()

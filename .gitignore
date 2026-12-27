@@ -1,0 +1,26 @@
+# Python & virtual environment
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# PyInstaller build outputs & local executables
+build/
+dist/
+release/
+
+# Local user calibration / preferences, encrypted account vault & diagnostic/match captures
+profiles.json
+automation_vault.json
+automation_state.json
+dev_unlimited.flag
+debug_frames/
+battle_logs/
+apk_analysis/
+
+# OS, editor & local assistant rules
+.DS_Store
+Thumbs.db
+.vscode/
+.agents/
