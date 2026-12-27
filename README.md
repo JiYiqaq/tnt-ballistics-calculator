@@ -5,6 +5,8 @@
 > **立即下载最新版（Windows 64 位绿色版）**  
 > 前往 **[Releases 最新版本页](https://github.com/JiYiqaq/tnt-ballistics-calculator/releases/latest)**，在 **Assets** 中下载 `TNT弹道计算器_vX.Y.Z_Win64.zip`，解压到单独文件夹后双击 `TNT弹道计算器.exe` 即可使用。  
 > 详细功能说明与常见问题请查阅 **[使用说明书.md](使用说明书.md)**。
+>
+> **测试范围声明**：本软件目前**仅在《TNT Q-Seven》（Q7 服）完成实机运行与长期测试**；其他私服或官方/衍生版本暂未做实机验证，如需使用可能需要自行在设置中标定物理参数或适配界面模板（遇到差异可通过左侧【📝 反馈】提交反馈包）。
 
 ---
 
