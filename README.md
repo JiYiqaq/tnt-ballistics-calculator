@@ -12,6 +12,21 @@
 
 ---
 
+## 界面预览
+
+| 🎯 实时弹道辅助 | ⚔ AI 自动对战 |
+| :---: | :---: |
+| ![实时弹道辅助界面](docs/screenshots/01_assist.png) | ![AI自动对战界面](docs/screenshots/02_battle.png) |
+
+<details>
+<summary>点击展开查看【🤖 日常全自动挂机】主界面预览</summary>
+
+![日常全自动挂机界面](docs/screenshots/03_farm.png)
+
+</details>
+
+---
+
 ## 核心功能
 
 ### 🎯 辅助模式（实时弹道计算与避障）
