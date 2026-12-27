@@ -14,16 +14,17 @@
 
 ## 界面预览
 
-| 🎯 实时弹道辅助 | ⚔ AI 自动对战 |
-| :---: | :---: |
-| ![实时弹道辅助界面](docs/screenshots/01_assist.png) | ![AI自动对战界面](docs/screenshots/02_battle.png) |
+**🎯 实时弹道辅助**
 
-<details>
-<summary>点击展开查看【🤖 日常全自动挂机】主界面预览</summary>
+![实时弹道辅助界面](docs/screenshots/01_assist.png)
+
+**⚔ AI 自动对战**
+
+![AI自动对战界面](docs/screenshots/02_battle.png)
+
+**🤖 日常全自动挂机**
 
 ![日常全自动挂机界面](docs/screenshots/03_farm.png)
-
-</details>
 
 ---
 
