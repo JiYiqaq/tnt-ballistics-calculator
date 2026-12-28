@@ -863,3 +863,256 @@ def test_flight_escape_v291_refuses_high_ground_breakable_cover_and_steep_should
     assert plan_flight_escape(
         det=det_roof, wind_eff=0.0, a_lo=62, a_hi=74, req_facing_sign=1, attack_params=params, pit_escape=True, allow_elev_escape=True
     ) is None
+
+
+def _paint_top_hud_bars(frame: np.ndarray, *, blue_frac: float, red_frac: float) -> None:
+    """Paint synthetic Top-Center 1v1/2v2 HUD HP bars matching TNT Q7 layout."""
+    H, W, _ = frame.shape
+    y1, y2 = int(round(0.0535 * H)), int(round(0.0615 * H))
+    ay1, ay2 = int(round(0.0420 * H)), int(round(0.0500 * H))
+    for frac, (x1f, x2f) in ((blue_frac, (0.330, 0.422)), (red_frac, (0.606, 0.698))):
+        x1, x2 = int(round(x1f * W)), int(round(x2f * W))
+        frame[ay1:ay2, x1:x2] = (52, 86, 118)  # Translucent slate-blue nameplate above bar
+        frame[y1:y2, x1:x2] = (46, 56, 68)     # Empty dark bar track
+        fw = int(round((x2 - x1) * max(0.0, min(1.0, frac))))
+        if fw > 0:
+            frame[y1:y2, x1 : x1 + fw] = (45, 220, 88)
+
+
+def test_top_hud_hp_reader_and_enemy_heal_guard_v2100():
+    """Verify v2.10.0 Top-Center dual-team HP reader + enemy-heal non-blacklist guard."""
+    from tnt_calc.battle_learning import read_enemy_hp_ratio, read_top_hud_hp_ratios
+
+    # Uniform/non-HUD frames must cleanly return None (so BattleInfo fallback works!)
+    assert read_top_hud_hp_ratios(np.full((720, 1280, 3), 40, dtype=np.uint8)) is None
+    assert read_top_hud_hp_ratios(np.full((720, 1280, 3), (45, 220, 88), dtype=np.uint8)) is None
+
+    # Real Top-HUD bars: blue on left, red on right
+    f1 = np.full((720, 1280, 3), 55, dtype=np.uint8)
+    _paint_top_hud_bars(f1, blue_frac=0.88, red_frac=0.92)
+    bars1 = read_top_hud_hp_ratios(f1)
+    assert bars1 is not None
+    assert abs(bars1[0] - 0.88) <= 0.03 and abs(bars1[1] - 0.92) <= 0.03
+    assert abs((read_enemy_hp_ratio(f1, "blue") or 0.0) - 0.92) <= 0.03
+    assert abs((read_enemy_hp_ratio(f1, "red") or 0.0) - 0.88) <= 0.03
+
+    # Enemy HP drop -> confirmed hit!
+    f2 = np.full((720, 1280, 3), 55, dtype=np.uint8)
+    _paint_top_hud_bars(f2, blue_frac=0.88, red_frac=0.54)
+    det_dummy = FrameDetection(
+        self_dot=DotCandidate(x=80.0, y=140.0, score=9.0, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=200.0, y=140.0, score=9.0, ring_ratio=1.0),
+        minimap_bounds=(10, 2, 308, 194),
+    )
+    snap = ShotOutcomeSnapshot(
+        turn_idx=1,
+        angle_deg=74.0,
+        force=60.0,
+        dx=8.0,
+        dy=0.0,
+        wind_eff=0.0,
+        facing_sign=1,
+        was_dig_shot=False,
+        was_flight=False,
+        was_ultimate=False,
+        enemy_hp_before=read_enemy_hp_ratio(f1, "blue"),
+        self_xy_norm=(0.25, 0.72),
+        hit_point_norm=None,
+        hit_patch_solid_ratio=None,
+        map_fingerprint="0" * 40,
+    )
+    mem_hit: Dict[str, Any] = {}
+    ev_hit = evaluate_previous_shot(last_shot=snap, cur_frame=f2, cur_det=det_dummy, match_team="blue", match_memory=mem_hit)
+    assert ev_hit is not None and ev_hit.outcome == "hit" and ev_hit.hp_drop >= 0.30
+
+    # Enemy heals (+20% HP via Medkit) -> MUST return `enemy_healed` and NEVER blacklist angle!
+    f_heal = np.full((720, 1280, 3), 55, dtype=np.uint8)
+    _paint_top_hud_bars(f_heal, blue_frac=0.88, red_frac=0.75)
+    snap_heal = ShotOutcomeSnapshot(
+        turn_idx=2,
+        angle_deg=74.0,
+        force=60.0,
+        dx=8.0,
+        dy=0.0,
+        wind_eff=0.0,
+        facing_sign=1,
+        was_dig_shot=False,
+        was_flight=False,
+        was_ultimate=False,
+        enemy_hp_before=read_enemy_hp_ratio(f2, "blue"),
+        self_xy_norm=(0.25, 0.72),
+        hit_point_norm=None,
+        hit_patch_solid_ratio=None,
+        map_fingerprint="0" * 40,
+    )
+    mem_heal: Dict[str, Any] = {}
+    ev_heal = evaluate_previous_shot(last_shot=snap_heal, cur_frame=f_heal, cur_det=det_dummy, match_team="blue", match_memory=mem_heal)
+    assert ev_heal is not None and ev_heal.outcome == "enemy_healed"
+    assert not mem_heal.get("blocked_angle_bands")
+
+
+def test_digit_9_and_91_left_disambiguation_and_reverse_clamp_fallback_v2100():
+    """Verify v2.10.0:
+    1. Digit `9` OCR (`39`, `59`, `91`) + `91°` left-facing quadrant disambiguation (`phi_ray=89°`).
+    2. Reverse-facing servoing clamped `<= 90.5°` NEVER forfeits the turn — flips back to forward & fires!
+    """
+    from tests.test_ballistic_ai_phase3 import _SimulatedBallisticBattleDriver
+    from tnt_calc.ballistic_ai import BTN_FACE_LEFT, BTN_FACE_RIGHT, read_angle_dial_state, read_dial_center_number
+
+    # 1. `91°` facing left (phi_ray = 89°, err_l=0 vs err_r=2): MUST read `facing='left', angle≈91°`!
+    f_91 = np.full((1080, 1920, 3), 42, dtype=np.uint8)
+    _paint_synthetic_dial_with_center_digits(f_91, facing="left", dial_angle_deg=91.0, sector_min_deg=49.0, sector_max_deg=92.0)
+    assert read_dial_center_number(f_91) == 91
+    d_91 = read_angle_dial_state(f_91)
+    assert d_91.facing == "left"
+    assert d_91.angle_deg is not None and abs(d_91.angle_deg - 91.0) <= 1.2
+
+    for exp_val in (39, 59, 79):
+        f_d = np.full((1080, 1920, 3), 42, dtype=np.uint8)
+        _paint_synthetic_dial_with_center_digits(f_d, facing="right", dial_angle_deg=float(exp_val), sector_min_deg=20.0, sector_max_deg=82.0)
+        assert read_dial_center_number(f_d) == exp_val
+
+    # 2. Reverse-facing servo clamped at 84° (`<= 90.5°`): MUST flip back to `req_facing="right"` and fire!
+    class _ClampedReverseDriver(_SimulatedBallisticBattleDriver):
+        def __init__(self) -> None:
+            super().__init__(stamina=240)
+            self.facing = "left"
+            self.sector_min_deg = 65.0
+            self.sector_max_deg = 107.0
+            self.angle_deg = 84.0  # Starts at 84° and must servo UP to >90°; mechanical clamp keeps it at 84°!
+            self.rage_ready = False
+            self.servo_clamped = False
+
+        def capture_frame(self) -> np.ndarray:
+            f = super().capture_frame()
+            _paint_synthetic_dial_with_center_digits(
+                f,
+                facing=self.facing,
+                dial_angle_deg=self.angle_deg,
+                sector_min_deg=self.sector_min_deg,
+                sector_max_deg=self.sector_max_deg,
+            )
+            return f
+
+        def tap_norm(self, rx: float, ry: float) -> Tuple[bool, Tuple[int, int]]:
+            if self.facing == "left" and not self.servo_clamped:
+                # Simulate unexpected mechanical stop clamping back dial down to 84°!
+                self.angle_deg = 84.0
+                self.servo_clamped = True
+                return (True, (0, 0))
+            return super().tap_norm(rx, ry)
+
+        def touch_hold_norm(self, rx: float, ry: float, duration_ms: int = 80) -> Tuple[bool, Tuple[int, int]]:
+            from tnt_calc.ballistic_ai import BTN_ANGLE_DOWN, BTN_ANGLE_UP
+
+            if self.facing == "left" and (
+                (abs(rx - BTN_ANGLE_UP[0]) < 0.03 and abs(ry - BTN_ANGLE_UP[1]) < 0.03)
+                or (abs(rx - BTN_ANGLE_DOWN[0]) < 0.03 and abs(ry - BTN_ANGLE_DOWN[1]) < 0.03)
+            ):
+                self.angle_deg = 84.0
+                self.servo_clamped = True
+                return (True, (0, 0))
+            ok, pt = super().touch_hold_norm(rx, ry, duration_ms=duration_ms)
+            if abs(rx - BTN_FACE_RIGHT[0]) < 0.03 and abs(ry - BTN_FACE_RIGHT[1]) < 0.03:
+                self.sector_min_deg, self.sector_max_deg = 25.0, 65.0
+                self.angle_deg = 45.0
+            elif abs(rx - BTN_FACE_LEFT[0]) < 0.03 and abs(ry - BTN_FACE_LEFT[1]) < 0.03:
+                self.sector_min_deg, self.sector_max_deg = 65.0, 107.0
+            return (ok, pt)
+
+    sim = _ClampedReverseDriver()
+    det = FrameDetection(
+        self_dot=DotCandidate(x=75.0, y=140.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=185.0, y=140.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=np.zeros((198, 318), dtype=bool),
+        terrain_scale=1.0,
+        dx=7.3,
+        dy=0.0,
+        facing=1,
+        wind_dir=0,
+        wind_mag=0.0,
+        pass_visible=True,
+    )
+    ex = BallisticTurnExecutor(
+        driver=sim,  # type: ignore[arg-type]
+        params=PhysicsParams(),
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(use_ultimate=False, allow_slope_walk=False, allow_flight_escape=False, step_delay_s=0.01),
+    )
+    rep = ex.execute_turn(sim.capture_frame(), det, match_team="red")
+    assert rep.fired is True
+    assert rep.reverse_facing is False
+    assert sim.facing == "right"
+
+
+def test_tight_clearance_clean_tier2_and_descending_self_blast_and_oob_cap_v2100():
+    """Verify v2.10.0:
+    1. Tier-2 `微隙直击`: un-dilated clear trajectory with 1px dilated graze stays `is_dig_shot=False`
+       (fires double +43% instead of wasting +2!).
+    2. Descending return onto own floating island (`my > sy` after apex) IS caught by `check_trajectory_obstruction`.
+    3. Out-of-bounds trajectories cap `solid_distance_units` cleanly (never 4050.85!).
+    """
+    from tnt_calc.physics import ShotSolution, solve_force_for_angle
+    from tnt_calc.vision import check_trajectory_obstruction
+
+    params = PhysicsParams()
+
+    # 1. Narrow 2px-gap window: un-dilated trajectory is 100% clear, 2px-dilated mask grazes 1px -> `微隙直击`!
+    mask_gap = np.zeros((198, 318), dtype=bool)
+    det_gap = FrameDetection(
+        self_dot=DotCandidate(x=75.0, y=140.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=195.0, y=140.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=mask_gap,
+        terrain_scale=1.0,
+        dx=8.0,
+        dy=0.0,
+        facing=1,
+    )
+    sol45 = solve_force_for_angle(8.0, 0.0, 0.0, 45.0, params)
+    assert sol45 is not None
+    base_obs = check_trajectory_obstruction(det_gap, sol45, 8.0, 0.0, 0.0, params, num_points=160)
+    # Build a diagonal tight corridor along the ascending 45° arc (`idx=40`): un-dilated 45° clears
+    # cleanly with zero solid hit, while 2px dilation grazes 1-3 corner samples (<= 0.40u) -> `微隙直击`!
+    px_i, py_i = int(round(base_obs.minimap_points[40][0])), int(round(base_obs.minimap_points[40][1]))
+    mask_gap[0 : py_i - 1, px_i] = True
+    mask_gap[py_i + 3 : 198, px_i] = True
+    dial_45 = AngleDialState(facing="right", angle_deg=45.0, sector_min_deg=42.0, sector_max_deg=48.0, confidence=1.0)
+    plan_tight = plan_ballistic_turn(dx=8.0, dy=0.0, wind_eff=0.0, dial=dial_45, params=params, det=det_gap, facing_sign=1)
+    assert plan_tight is not None
+    assert plan_tight.is_dig_shot is False
+    assert plan_tight.tier_tag == "微隙直击"
+
+    # 2. Floating island self-blast check: steep low-power shot descending back through own floor IS blocked!
+    mask_isl = np.zeros((198, 318), dtype=bool)
+    mask_isl[56:66, 70:110] = True  # Floating yellow diamond right under self_dot (80, 54)!
+    det_isl = FrameDetection(
+        self_dot=DotCandidate(x=80.0, y=54.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=98.0, y=175.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=mask_isl,
+        terrain_scale=1.0,
+        dx=1.2,
+        dy=-7.8,
+        facing=1,
+    )
+    sol_drop = solve_force_for_angle(1.2, -7.8, -5.0, 78.0, params)
+    assert sol_drop is not None
+    obs_drop = check_trajectory_obstruction(det_isl, sol_drop, 1.2, -7.8, -5.0, params, num_points=160)
+    assert obs_drop.blocked is True
+
+    # 3. OOB trajectory (exits right/bottom edge) caps `solid_distance_units` cleanly (never 4050.85!)
+    sol_oob = ShotSolution("OOB", 20.0, 98.0, 6.0, 4.0, 20.0, 0.2, 0.2)
+    obs_oob = check_trajectory_obstruction(det_gap, sol_oob, 8.0, 0.0, 0.0, params, num_points=160)
+    assert obs_oob.out_of_bounds is True
+    assert obs_oob.solid_distance_units < 60.0

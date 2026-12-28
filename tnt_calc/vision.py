@@ -2639,9 +2639,13 @@ def check_trajectory_obstruction(
     solid_dist_u: float = 0.0
     oob = False
     ceil_hit = False
+    launch_skip_idx = max(12, len(mm_pts) // 8)
 
     for idx, (mx, my) in enumerate(mm_pts):
-        if (mx - sx) ** 2 + (my - sy) ** 2 < self_clr_sq:
+        # Only skip muzzle clearance during initial launch (`idx < launch_skip_idx` and not descending
+        # below our own feet) so steep ultra-close floating-island lobs NEVER ignore falling right back
+        # onto our own platform and self-blasting into the pit!
+        if idx < launch_skip_idx and my <= sy + 2.5 and (mx - sx) ** 2 + (my - sy) ** 2 < self_clr_sq:
             continue
         if (mx - ex) ** 2 + (my - ey) ** 2 < target_clr_sq:
             continue
@@ -2655,14 +2659,14 @@ def check_trajectory_obstruction(
                     first_prog = idx / total
                 oob = True
                 ceil_hit = True
-                solid_dist_u += 50.0
+                solid_dist_u += 0.25
             continue
         if my > by2 or mx < bx1 or mx > bx2:
             if first_hit is None:
                 first_hit = (mx, my)
                 first_prog = idx / total
             oob = True
-            solid_dist_u += 50.0
+            solid_dist_u += 0.25
             continue
         ix = int(round(mx * scale))
         iy = int(round(my * scale))

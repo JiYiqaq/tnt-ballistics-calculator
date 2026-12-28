@@ -248,14 +248,14 @@ _DIAL_DIGIT_TEMPLATES: Dict[str, Tuple[np.ndarray, float]] = {
     for ch, ar, rows in (
         ("0", 0.70, ("########", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "##...###", "##....##", "##....##", "########")),
         ("1", 0.29, ("########", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", ".....##.")),
-        ("2", 0.78, (".#######", "##....##", "......##", "......##", ".....##.", "...###..", ".###....", "##......", "##......", "##......", "##....##", ".######.")),
-        ("3", 0.87, ("########", "##....##", "......##", "......##", ".......#", ".....###", "......##", "......##", "......##", "......##", "##....##", ".######.")),
+        ("2", 0.78, (".#######", "##....##", "......##", "......##", ".....##.", "..#####.", ".##.....", "##......", "##......", "##......", "##....##", ".#######")),
+        ("3", 0.78, (".######.", "......##", "......##", "......##", "......##", "..######", "......##", "......##", "......##", "......##", "##....##", ".######.")),
         ("4", 0.78, ("##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "......##", "......##", "......##", "......##", "......##", "......#.")),
         ("5", 0.78, ("########", "##......", "##......", "##......", "##......", "########", "......##", "......##", "......##", "......##", "##....##", ".######.")),
         ("6", 0.80, (".#######", "##......", "##......", "##......", "##......", "########", "##....##", "##....##", "##....##", "##....##", "##....##", ".######.")),
         ("7", 0.80, ("#######.", ".....###", ".....##.", ".....#..", "....##..", "....##..", "...##...", "...##...", "..##....", "..##....", "..##....", "..#.....")),
         ("8", 0.78, (".######.", ".##..##.", ".#....#.", ".#....#.", ".#....#.", ".##..##.", "##....##", "##....##", "##....##", "##....##", "##....##", ".######.")),
-        ("9", 0.78, ("########", "##....##", "##....##", "##....##", "##....##", "##....##", "......##", "......##", "......##", "......##", "##....##", ".######.")),
+        ("9", 0.78, ("########", "##....##", "##....##", "##....##", "##....##", "########", "......##", "......##", "......##", "......##", "##....##", ".######.")),
     )
 }
 
@@ -466,15 +466,21 @@ def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
     if dial_num is not None and phi_ray is not None:
         err_r = abs(phi_ray - float(dial_num))
         err_l = abs((180.0 - phi_ray) - float(dial_num))
-        if err_r <= 4.5 and err_r + 2.5 < err_l:
+        # Exact quadrant-sign law near 12 o'clock (e.g. `91°` left has `phi_ray=89° < 90`, which is
+        # mathematically impossible for right-facing `91°` where `phi_ray=91° > 90`!):
+        quad_left = (dial_num > 90 and phi_ray < 89.6) or (dial_num < 90 and phi_ray > 90.4)
+        quad_right = (dial_num > 90 and phi_ray > 90.4) or (dial_num < 90 and phi_ray < 89.6)
+        if err_r <= 4.5 and (err_r + 1.2 < err_l or (quad_right and err_r <= err_l + 0.4)):
             facing = "right"
             angle_deg = round(phi_ray, 1)
-        elif err_l <= 4.5 and err_l + 2.5 < err_r:
+        elif err_l <= 4.5 and (err_l + 1.2 < err_r or (quad_left and err_l <= err_r + 0.4)):
             facing = "left"
             angle_deg = round(180.0 - phi_ray, 1)
-    elif dial_num is not None and phi_ray is None and abs(dial_num - 90) <= 3:
-        phi_ray = float(dial_num)
+    elif dial_num is not None and phi_ray is None and abs(dial_num - 90) <= 6:
+        # Ray temporarily occluded behind the white `▲` arrow at 84°..96°: recover exact OCR angle
+        # so closed-loop servoing never loses lock while sweeping across 90°!
         angle_deg = float(dial_num)
+        phi_ray = float(dial_num) if facing == "right" else (180.0 - float(dial_num) if facing == "left" else 90.0)
 
     # 2. Red reachable-angle sector wedge scanned continuously in polar angle `phi ∈ [-55°, 235°]`.
     sector_ring = (rad >= 0.080 * H) & (rad <= 0.156 * H)
@@ -1236,6 +1242,7 @@ def plan_ballistic_turn(
     )
 
     raw_clean: List[Tuple[int, ShotSolution, ObstructionResult]] = []
+    tight_clean: List[Tuple[float, int, ShotSolution, ObstructionResult]] = []
     dig_candidates: List[Tuple[float, float, bool, int, ShotSolution, ObstructionResult]] = []
     blocked_angles: List[int] = []
 
@@ -1289,6 +1296,32 @@ def plan_ballistic_turn(
                 hp_norm = minimap_point_to_norm(hp_pt, det.minimap_bounds)
                 if hp_norm is not None and any(z.contains_norm(hp_norm[0], hp_norm[1]) for z in indestructible_zones):
                     hit_indestructible = True
+            # Tier-2 tight-clearance clean shot: true un-dilated trajectory is 100% CLEAR (`not raw_obs.blocked`)
+            # and only grazes the 2px safety dilation slightly (`<= 0.40u`). Prefer Tier-1 padded clean shots
+            # whenever available, but treat Tier-2 as clean direct damage (double +43% / direct Ultimate)
+            # instead of wasting `+2连发` on thin air!
+            if (
+                has_terrain
+                and not raw_obs.blocked
+                and not obs.ceiling_blocked
+                and not obs.out_of_bounds
+                and not hit_indestructible
+                and obs.solid_distance_units <= 0.60
+            ):
+                t_cost = (
+                    obs.solid_distance_units * 8.0
+                    + (1.4 * (sol.force - 91.5) if sol.force > 91.5 else 0.0)
+                    + (0.8 * (16.0 - sol.force) if sol.force < 16.0 and dx > 2.5 else 0.0)
+                    + 0.35 * abs(sol.wind_drift_per_05)
+                    + 0.90 * abs(sol.force_sensitivity)
+                    + 0.022 * abs(float(ang) - cur_ang)
+                )
+                if blocked_angle_bands:
+                    for band in blocked_angle_bands:
+                        if band.matches(float(ang), eff_facing, self_norm[0] if self_norm else None, self_norm[1] if self_norm else None):
+                            t_cost += 26.0 * float(min(3, band.misses))
+                            break
+                tight_clean.append((t_cost, ang, sol, raw_obs))
             indestr_pen = 140.0 if hit_indestructible else 0.0
             # On overhead-ceiling maps (e.g. Pirate Ship), never waste a turn firing steep high-lob angles
             # into the upper roof when lower corridor-hugging angles aim through the middle gap!
@@ -1381,6 +1414,19 @@ def plan_ballistic_turn(
             use_trident=bool(close_for_trident and best_ang <= 54 and not had_blocked),
             is_dig_shot=False,
             tier_tag=tag,
+        )
+
+    if tight_clean:
+        tight_clean.sort(key=lambda item: item[0])
+        _, best_ang, best_sol, best_raw_obs = tight_clean[0]
+        return BallisticShotPlan(
+            target_angle_deg=best_ang,
+            target_force=round(best_sol.force, 1),
+            solution=best_sol,
+            obstruction=best_raw_obs,
+            use_trident=False,
+            is_dig_shot=False,
+            tier_tag="微隙直击",
         )
 
     if dig_candidates:
@@ -2019,16 +2065,24 @@ class BallisticTurnExecutor:
             return (frame, None)
 
         moved_unverified = False
-        for step in range(4):
+        prev_err_sign = 0
+        for step in range(5):
             err = float(target_deg) - float(cur_deg)
             if abs(err) <= 0.9:
                 break
+            err_sign = 1 if err > 0 else -1
             btn = BTN_ANGLE_UP if err > 0 else BTN_ANGLE_DOWN
             dir_s = "上调▲" if err > 0 else "下调▼"
 
-            if abs(err) >= 3.5 and step < 3:
-                # Coarse hold (88% proportional gain on first big jump to prevent overshoot, 98% thereafter)
-                gain = 0.88 if abs(err) >= 12.0 and step == 0 else 0.98
+            if abs(err) >= 3.5 and step < 4:
+                # Coarse hold: 88% on first big jump, damped 78% when reversing an overshoot, 96% otherwise
+                if prev_err_sign != 0 and err_sign != prev_err_sign:
+                    gain = 0.78
+                elif abs(err) >= 12.0 and step == 0:
+                    gain = 0.88
+                else:
+                    gain = 0.96
+                prev_err_sign = err_sign
                 hold_ms = int(round(float(np.clip(abs(err) * self._ms_per_deg * gain, 70.0, 1350.0))))
                 self._set_state(
                     "BALLISTIC_ANGLE",
@@ -2748,6 +2802,22 @@ class BallisticTurnExecutor:
                 indestructible_zones=active_indestr,
                 blocked_angle_bands=active_bands,
             )
+            # If walking still left us unreachable (`plan is None`, e.g. steep uphill LOS > sector_max),
+            # give reverse-facing one post-walk probe before falling back to extreme shot!
+            if moved_dir is not None and plan is None:
+                frame, dial, plan = self._probe_reverse_facing_if_beneficial(
+                    frame,
+                    det,
+                    dial,
+                    plan,
+                    dx=dx,
+                    dy=dy,
+                    wind_eff=wind_eff,
+                    req_facing_sign=req_facing_sign,
+                    req_facing=req_facing,
+                    indestructible_zones=active_indestr,
+                    blocked_angle_bands=active_bands,
+                )
         rep.repositioned_dir = moved_dir
         rep.stamina_ratio = read_inworld_stamina_ratio(frame, self._last_self_hp_bar)
 
@@ -2889,11 +2959,84 @@ class BallisticTurnExecutor:
             return rep
 
         if plan.use_reverse_facing and final_dial is not None and final_dial <= 90.5:
-            rep.reason = "reverse_angle_clamped_below_90"
+            # NEVER forfeit the entire turn when reverse-facing servoing clamps <= 90.5°!
+            # Flip cleanly back to `req_facing`, re-plan a normal forward shot, and re-servo!
             self._log(
-                f"⚠ 反身倒挂调角受限在 {final_dial:.1f}°（≤90° 将朝背向打空），安全取消本次发射"
+                f"⚠ 反身倒挂调角受限在 {final_dial:.1f}°（≤90°），自动转回正向 {req_facing} 常规攻击避免空过回合..."
             )
-            return rep
+            btn_back_fwd = BTN_FACE_RIGHT if req_facing == "right" else BTN_FACE_LEFT
+            for turn_try in range(3):
+                if self._stop_event is not None and self._stop_event.is_set():
+                    rep.reason = "stopped"
+                    return rep
+                nudge_ms = max(55, int(self.cfg.turn_nudge_ms) + turn_try * 35)
+                self.driver.touch_hold_norm(*btn_back_fwd, duration_ms=nudge_ms)
+                if not self._sleep(max(0.16, self.cfg.step_delay_s * 0.85)):
+                    rep.reason = "stopped"
+                    return rep
+                f_fb = self._grab()
+                if f_fb is not None:
+                    frame = f_fb
+                    dial = read_angle_dial_state(frame)
+                    if dial.facing == req_facing or dial.facing is None:
+                        break
+            if dial.facing is not None and dial.facing != req_facing:
+                rep.reason = "reverse_angle_clamped_below_90"
+                return rep
+
+            fb_plan = plan_ballistic_turn(
+                dx=dx,
+                dy=dy,
+                wind_eff=wind_eff,
+                dial=dial,
+                params=self.params,
+                det=det,
+                trident_max_dx=self.cfg.trident_max_dx,
+                tactic_style=self.cfg.tactic_style,
+                known_weapon_span_deg=self.observed_weapon_span_deg,
+                thick_obstacle_units=self.cfg.thick_obstacle_units,
+                indestructible_zones=active_indestr,
+                blocked_angle_bands=active_bands,
+                facing_sign=req_facing_sign,
+            )
+            if fb_plan is None:
+                w_lo, w_hi = _resolve_allowed_angle_bounds(dial, self.observed_weapon_span_deg)
+                phys_fb = _best_range_angle_in_sector(dx, dy, wind_eff, w_lo, w_hi, self.params, max_force=98.5)
+                fb_ang, fb_force = phys_fb if phys_fb is not None else ((w_hi if dy >= -1.2 else w_lo), 92.0)
+                fb_sol = ShotSolution(
+                    label="极限强轰",
+                    angle_deg=float(fb_ang),
+                    force=float(fb_force),
+                    flight_time=3.5,
+                    apex_y=5.0,
+                    impact_angle_deg=45.0,
+                    wind_drift_per_05=0.2,
+                    force_sensitivity=0.2,
+                    tag="极限强轰",
+                )
+                fb_obs = (
+                    check_trajectory_obstruction(det, fb_sol, dx, dy, wind_eff, self.params, num_points=140, shell_radius_px=2)
+                    if det.terrain_mask is not None
+                    else ObstructionResult(blocked=False)
+                )
+                fb_plan = BallisticShotPlan(
+                    target_angle_deg=fb_ang,
+                    target_force=float(fb_force),
+                    solution=fb_sol,
+                    obstruction=fb_obs,
+                    use_trident=False,
+                    is_dig_shot=bool(fb_obs.blocked),
+                    tier_tag="极限破障强轰" if fb_obs.blocked else "极限强轰",
+                    obstacle_thickness_units=round(float(fb_obs.solid_distance_units), 2) if fb_obs.blocked else 0.0,
+                )
+            plan = fb_plan
+            rep.planned_angle_deg = plan.target_angle_deg
+            rep.planned_force = plan.target_force
+            rep.reverse_facing = False
+            frame, final_dial = self._servo_angle_closed_loop(frame, plan.target_dial_deg)
+            if self._stop_event is not None and self._stop_event.is_set():
+                rep.reason = "stopped"
+                return rep
 
         final_ang = (
             round(180.0 - float(final_dial), 2)
