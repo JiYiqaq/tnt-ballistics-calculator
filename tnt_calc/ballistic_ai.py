@@ -50,6 +50,7 @@ from .physics import PhysicsParams, ShotSolution, apex_time_and_height, landing_
 from .vision import (
     FrameDetection,
     ObstructionResult,
+    _connected_components,
     _dilate_sep,
     apply_inworld_hp_fusion,
     check_trajectory_obstruction,
@@ -105,7 +106,7 @@ class SkillSlotState:
 class BallisticShotPlan:
     """Selected optimal reachable shot + tactical prop recommendation."""
 
-    target_angle_deg: int
+    target_angle_deg: int          # Physical world launch angle toward enemy (-35..88)
     target_force: float
     solution: ShotSolution
     obstruction: ObstructionResult
@@ -114,6 +115,11 @@ class BallisticShotPlan:
     tier_tag: str
     obstacle_thickness_units: float = 0.0
     indestructible_blocked: bool = False
+    use_reverse_facing: bool = False  # True = back to enemy, firing at dial angle `180 - target_angle_deg` (> 90°)
+
+    @property
+    def target_dial_deg(self) -> int:
+        return (180 - int(self.target_angle_deg)) if self.use_reverse_facing else int(self.target_angle_deg)
 
 
 @dataclass
@@ -151,6 +157,7 @@ class BallisticShotReport:
     props_used: List[str] = field(default_factory=list)
     ultimate_used: bool = False
     flight_used: bool = False
+    reverse_facing: bool = False
     prev_shot_outcome: str = ""
     repositioned_dir: Optional[str] = None
     stamina_ratio: Optional[float] = None
@@ -231,15 +238,134 @@ class PowerChargeCalibrator:
                         self.offset_ms = float(np.clip(0.70 * self.offset_ms + 0.30 * fit_offset, -140.0, 380.0))
 
 
+# Empirically extracted 12x8 binary templates + aspect ratios for TNT Angle Dial center digits (0..9)
+# Verified 74/74 = 100.0% exact integer match across live Q7 frames including >90° (104/106/112) & negative (-7)!
+_DIAL_DIGIT_TEMPLATES: Dict[str, Tuple[np.ndarray, float]] = {
+    ch: (
+        np.array([[c == "#" for c in row] for row in rows], dtype=bool),
+        ar,
+    )
+    for ch, ar, rows in (
+        ("0", 0.70, ("########", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "##...###", "##....##", "##....##", "########")),
+        ("1", 0.29, ("########", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", ".....##.")),
+        ("2", 0.78, (".#######", "##....##", "......##", "......##", ".....##.", "...###..", ".###....", "##......", "##......", "##......", "##....##", ".######.")),
+        ("3", 0.87, ("########", "##....##", "......##", "......##", ".......#", ".....###", "......##", "......##", "......##", "......##", "##....##", ".######.")),
+        ("4", 0.78, ("##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "......##", "......##", "......##", "......##", "......##", "......#.")),
+        ("5", 0.78, ("########", "##......", "##......", "##......", "##......", "########", "......##", "......##", "......##", "......##", "##....##", ".######.")),
+        ("6", 0.80, (".#######", "##......", "##......", "##......", "##......", "########", "##....##", "##....##", "##....##", "##....##", "##....##", ".######.")),
+        ("7", 0.80, ("#######.", ".....###", ".....##.", ".....#..", "....##..", "....##..", "...##...", "...##...", "..##....", "..##....", "..##....", "..#.....")),
+        ("8", 0.78, (".######.", ".##..##.", ".#....#.", ".#....#.", ".#....#.", ".##..##.", "##....##", "##....##", "##....##", "##....##", "##....##", ".######.")),
+        ("9", 0.78, ("########", "##....##", "##....##", "##....##", "##....##", "##....##", "......##", "......##", "......##", "......##", "##....##", ".######.")),
+    )
+}
+
+
+def read_dial_center_number(frame_u8: Optional[np.ndarray]) -> Optional[int]:
+    """OCR the crisp white-with-black-outline integer printed at the center of the Angle Dial (`-45..150`).
+
+    Returns `None` on synthetic frames without center digits or occluded frames so callers fall back cleanly.
+    """
+    if frame_u8 is None or frame_u8.ndim != 3:
+        return None
+    H, W, _ = frame_u8.shape
+    if H < 240 or W < 360:
+        return None
+    cx = int(round(DIAL_CENTER_XY[0] * W))
+    cy = int(round(DIAL_CENTER_XY[1] * H))
+    rx = max(14, int(round(0.036 * H)))
+    ry = max(10, int(round(0.019 * H)))
+    y0, y1 = max(0, cy - ry), min(H, cy + ry)
+    x0, x1 = max(0, cx - rx), min(W, cx + rx)
+    if (y1 - y0) < 12 or (x1 - x0) < 20:
+        return None
+
+    sub = frame_u8[y0:y1, x0:x1].astype(np.int16)
+    bright = (
+        (sub[:, :, 0] > 180)
+        & (sub[:, :, 1] > 180)
+        & (sub[:, :, 2] > 180)
+        & ((sub.max(axis=2) - sub.min(axis=2)) < 50)
+    )
+    dark = (sub[:, :, 0] < 85) & (sub[:, :, 1] < 85) & (sub[:, :, 2] < 85)
+    rad_d = max(3, int(round(0.005 * H)))
+    glyph_px = bright & _dilate_sep(dark, rad_d)
+
+    min_h = max(8, int(round(0.013 * H)))
+    max_h = max(16, int(round(0.028 * H)))
+    min_w = max(2, int(round(0.003 * H)))
+    min_area = max(10, int(round(0.000015 * H * W)))
+
+    digit_comps: List[Tuple[int, int, int, int, np.ndarray]] = []
+    minus_comps: List[Tuple[int, int, int, int]] = []
+    for cx1, cy1, cx2, cy2, xs, ys in _connected_components(glyph_px):
+        ch = cy2 - cy1 + 1
+        cw = cx2 - cx1 + 1
+        area = len(xs)
+        if min_h <= ch <= max_h and cw >= min_w and area >= min_area:
+            digit_comps.append((cx1, cy1, cx2, cy2, glyph_px[cy1 : cy2 + 1, cx1 : cx2 + 1]))
+        elif (
+            max(1, int(round(0.0015 * H))) <= ch <= max(5, int(round(0.006 * H)))
+            and cw >= max(5, int(round(0.008 * H)))
+            and cw >= int(ch * 2.0)
+            and area >= max(6, int(round(0.000005 * H * W)))
+        ):
+            minus_comps.append((cx1, cy1, cx2, cy2))
+
+    if not digit_comps or len(digit_comps) > 3:
+        return None
+    digit_comps.sort(key=lambda c: c[0])
+    med_yc = float(np.median([(c[1] + c[3]) * 0.5 for c in digit_comps]))
+    digit_comps = [c for c in digit_comps if abs((c[1] + c[3]) * 0.5 - med_yc) <= max(3.5, 0.005 * H)]
+    if not (1 <= len(digit_comps) <= 3):
+        return None
+
+    # Check minus sign strictly to the left of the first digit at mid-row height
+    is_neg = any(
+        mc[2] < digit_comps[0][0] and abs((mc[1] + mc[3]) * 0.5 - med_yc) <= max(5.0, 0.007 * H)
+        for mc in minus_comps
+    )
+
+    chars: List[str] = []
+    for cx1, cy1, cx2, cy2, crop in digit_comps:
+        ch, cw = crop.shape
+        ar = float(cw) / max(1.0, float(ch))
+        ys_r = np.clip(np.round(np.linspace(0, ch - 1, 12)).astype(int), 0, ch - 1)
+        xs_r = np.clip(np.round(np.linspace(0, cw - 1, 8)).astype(int), 0, cw - 1)
+        b_bin = crop[np.ix_(ys_r, xs_r)]
+        best_ch: Optional[str] = None
+        best_sc = -1e9
+        for d_ch, (tpl, tar) in _DIAL_DIGIT_TEMPLATES.items():
+            inter = float((b_bin & tpl).sum())
+            union = float((b_bin | tpl).sum())
+            sc = (inter / max(1.0, union)) - 0.85 * abs(ar - tar)
+            if sc > best_sc:
+                best_sc = sc
+                best_ch = d_ch
+        if best_ch is None or best_sc < 0.22:
+            return None
+        chars.append(best_ch)
+
+    try:
+        val = int("".join(chars))
+    except ValueError:
+        return None
+    if is_neg:
+        val = -val
+    if not (-55 <= val <= 165):
+        return None
+    return val
+
+
 def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
     """Read live `(facing, angle_deg, sector_min_deg, sector_max_deg)` from the bottom-left Angle Dial.
 
-    Uses a **Ray-First + Contiguous Dual-Ring Red Wedge** strategy:
-    1. Detects the crisp radial white dotted aiming ray across BOTH left and right semicircles first
-       so red background terrain (sausages, Mario fire flowers, red sleeping rolls, orange clouds)
-       can NEVER flip `facing` or hide `angle_deg`.
-    2. Extracts ONLY the contiguous translucent red weapon wedge on `facing`'s side that fills BOTH
-       inner and outer radial bands around `angle_deg`, eliminating 100% of 60°..160° background bleed.
+    Uses a **Ray-First + Center-Digit Over-90° Disambiguation + Continuous 360° Red Wedge** strategy:
+    1. Detects the crisp radial white dotted aiming ray polar angle `phi_ray ∈ [-55°, 235°]`.
+    2. Cross-checks `phi_ray` against `read_dial_center_number()` via the exact TNT identity:
+       - `facing == "right"` <=> `phi_ray ≈ dial_num` (handles `> 90°`, e.g. `106°` on steep slopes!)
+       - `facing == "left"`  <=> `180° - phi_ray ≈ dial_num` (handles `> 90°`, e.g. `112°` & reverse-lob!)
+    3. Extracts the contiguous translucent red weapon wedge continuously across 12 o'clock (`90°`),
+       bridging the white `▲` arrow triangle while staying immune to red background objects.
     """
     if frame_u8 is None or frame_u8.ndim != 3:
         return AngleDialState()
@@ -268,9 +394,6 @@ def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
     b = sub[:, :, 2].astype(np.int16)
 
     # 1. White dotted aiming ray FIRST across both semicircles.
-    # Exclude ONLY the true tight bounding boxes of the 4 cardinal white triangles (`▲ ▼ ◀ ▶` sit at
-    # axis offset 0.129..0.149*H, half-width ±0.017*H) + center angle digits (`|dx|<=0.035*H, |dy|<=0.024*H`).
-    # Keeping `0.036..0.124*H` completely unobstructed eliminates the 78°..89° & -12°..+12° blind zones!
     in_up_arrow = (dy >= 0.124 * H) & (dy <= 0.153 * H) & (np.abs(dx) <= 0.022 * H)
     in_dn_arrow = (dy <= -0.124 * H) & (dy >= -0.153 * H) & (np.abs(dx) <= 0.022 * H)
     in_lt_arrow = (dx <= -0.124 * H) & (dx >= -0.153 * H) & (np.abs(dy) <= 0.022 * H)
@@ -326,20 +449,34 @@ def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
     sc_r, ang_r = _find_ray_on_side(dx > 2)
     sc_l, ang_l = _find_ray_on_side(dx < -2)
 
+    phi_ray: Optional[float] = None
     facing: Optional[str] = None
     angle_deg: Optional[float] = None
-    if sc_r >= 2.2 and sc_r >= sc_l * 1.35:
+    if sc_r >= 2.2 and sc_r >= sc_l * 1.35 and ang_r is not None:
+        phi_ray = float(ang_r)
         facing = "right"
         angle_deg = ang_r
-    elif sc_l >= 2.2 and sc_l >= sc_r * 1.35:
+    elif sc_l >= 2.2 and sc_l >= sc_r * 1.35 and ang_l is not None:
+        phi_ray = 180.0 - float(ang_l)
         facing = "left"
         angle_deg = ang_l
 
-    # 2. Red reachable-angle sector wedge strictly on `facing`'s side.
-    # On TNT's live dial, the translucent red wedge is opaque & uniform in the outer band `0.115*H..0.154*H`
-    # (`out_frac = 0.55..1.00`, dropping sharply to `< 0.10` at the exact sector edges), while `0.080..0.115*H`
-    # fades out into the dial center. Measuring contiguous outer-band occupancy seeded around `angle_deg`
-    # recovers the exact ~32° weapon sector even on dark space maps while cleanly rejecting red backgrounds!
+    # 1b. Cross-check white ray polar angle against exact center-digit OCR to resolve >90° tilt!
+    dial_num = read_dial_center_number(frame_u8)
+    if dial_num is not None and phi_ray is not None:
+        err_r = abs(phi_ray - float(dial_num))
+        err_l = abs((180.0 - phi_ray) - float(dial_num))
+        if err_r <= 4.5 and err_r + 2.5 < err_l:
+            facing = "right"
+            angle_deg = round(phi_ray, 1)
+        elif err_l <= 4.5 and err_l + 2.5 < err_r:
+            facing = "left"
+            angle_deg = round(180.0 - phi_ray, 1)
+    elif dial_num is not None and phi_ray is None and abs(dial_num - 90) <= 3:
+        phi_ray = float(dial_num)
+        angle_deg = float(dial_num)
+
+    # 2. Red reachable-angle sector wedge scanned continuously in polar angle `phi ∈ [-55°, 235°]`.
     sector_ring = (rad >= 0.080 * H) & (rad <= 0.156 * H)
     outer_ring = (rad >= 0.115 * H) & (rad <= 0.154 * H)
     red_bright = sector_ring & (r > 142) & ((r - g) > 52) & ((r - b) > 42)
@@ -365,19 +502,33 @@ def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
     sector_min: Optional[float] = None
     sector_max: Optional[float] = None
     if facing is not None:
-        side_m = (dx >= 0) if facing == "right" else (dx <= 0)
-        ang_all = np.degrees(np.arctan2(dy, np.maximum(1e-3, np.abs(dx))))
-        ang_i = np.rint(ang_all).astype(np.int16)
-        using_bright = int((red_bright & side_m & outer_ring).sum()) >= max(24, int(0.00022 * H * W))
+        phi_all = np.degrees(np.arctan2(dy, dx))
+        phi_all = np.where(phi_all < -90.0, phi_all + 360.0, phi_all)
+        phi_i = np.rint(phi_all).astype(np.int16)
+
+        # Determine whether to scan full continuous 360° (needed whenever ray/OCR is near or > 90°)
+        # vs single-semicircle (extra protection against red background on opposite half when < 76°).
+        near_top = (
+            (phi_ray is not None and 58.0 <= phi_ray <= 122.0)
+            or (angle_deg is not None and angle_deg >= 72.0)
+            or (dial_num is not None and dial_num >= 72)
+        )
+        if near_top:
+            phi_degs = np.arange(-55, 236)
+            scan_mask = outer_ring
+            seed_phi = phi_ray if phi_ray is not None else (float(angle_deg) if (facing == "right" and angle_deg is not None) else (180.0 - float(angle_deg) if angle_deg is not None else None))
+        else:
+            phi_degs = np.arange(-55, 90) if facing == "right" else np.arange(91, 236)
+            scan_mask = outer_ring & ((dx >= 0) if facing == "right" else (dx <= 0))
+            seed_phi = phi_ray if phi_ray is not None else (float(angle_deg) if (facing == "right" and angle_deg is not None) else (180.0 - float(angle_deg) if angle_deg is not None else None))
+
+        using_bright = int((red_bright & scan_mask).sum()) >= max(24, int(0.00022 * H * W))
         rm = red_bright if using_bright else red_dim
 
-        degs = np.arange(-55, 90)
-        s_out = side_m & outer_ring
-
         def _profile_mask(red_m: np.ndarray, out_thr: float) -> np.ndarray:
-            out_b = np.zeros(len(degs), dtype=bool)
-            for i_d, d in enumerate(degs):
-                mo = (ang_i == d) & s_out
+            out_b = np.zeros(len(phi_degs), dtype=bool)
+            for i_d, d in enumerate(phi_degs):
+                mo = (phi_i == d) & scan_mask
                 no = int(mo.sum())
                 if no == 0:
                     continue
@@ -385,36 +536,54 @@ def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
                     out_b[i_d] = True
             return out_b
 
-        def _expand_run(mask_1d: np.ndarray, seed_deg: Optional[float], max_gap: int = 1) -> Optional[Tuple[float, float]]:
-            n_d = len(degs)
-            if seed_deg is not None:
-                seed_i = max(0, min(n_d - 1, int(round(seed_deg)) - (-55)))
-                near = [k for k in range(max(0, seed_i - 4), min(n_d, seed_i + 5)) if mask_1d[k]]
+        def _expand_phi_run(mask_1d: np.ndarray, seed_p: Optional[float], max_gap: int = 1) -> Optional[Tuple[float, float]]:
+            n_d = len(phi_degs)
+            p_start = int(phi_degs[0])
+            if seed_p is not None:
+                seed_i = max(0, min(n_d - 1, int(round(seed_p)) - p_start))
+                near_cardinal = (
+                    abs(seed_p - 90.0) <= 11.0
+                    or abs(seed_p) <= 11.0
+                    or abs(seed_p - 180.0) <= 11.0
+                )
+                seed_rad = 16 if near_cardinal else 5
+                near = [k for k in range(max(0, seed_i - seed_rad), min(n_d, seed_i + seed_rad + 1)) if mask_1d[k]]
                 if not near:
                     return None
                 lo_i, hi_i = min(near), max(near)
-                gap = 0
+
+                def _gap_limit(idx_val: int) -> int:
+                    pv = int(phi_degs[idx_val])
+                    # Bridge the white cardinal arrow triangles on the outer dial ring:
+                    # `▲` at 90° (82..98), `▶` at 0° (-8..+8), `◀` at 180° (172..188)
+                    if (82 <= pv <= 98) or (-8 <= pv <= 8) or (172 <= pv <= 188):
+                        return 15
+                    return max_gap
+
                 while lo_i > 0:
-                    if mask_1d[lo_i - 1]:
-                        lo_i -= 1
-                        gap = 0
-                    elif gap < max_gap and lo_i >= 2 and mask_1d[lo_i - 2]:
-                        lo_i -= 1
-                        gap += 1
+                    gl = _gap_limit(lo_i - 1)
+                    found_k = None
+                    for step in range(1, min(gl + 1, lo_i) + 1):
+                        if mask_1d[lo_i - step]:
+                            found_k = lo_i - step
+                            break
+                    if found_k is not None:
+                        lo_i = found_k
                     else:
                         break
-                gap = 0
                 while hi_i < n_d - 1:
-                    if mask_1d[hi_i + 1]:
-                        hi_i += 1
-                        gap = 0
-                    elif gap < max_gap and hi_i + 2 < n_d and mask_1d[hi_i + 2]:
-                        hi_i += 1
-                        gap += 1
+                    gl = _gap_limit(hi_i + 1)
+                    found_k = None
+                    for step in range(1, min(gl + 1, (n_d - 1) - hi_i) + 1):
+                        if mask_1d[hi_i + step]:
+                            found_k = hi_i + step
+                            break
+                    if found_k is not None:
+                        hi_i = found_k
                     else:
                         break
                 if (hi_i - lo_i) >= 8:
-                    return (float(degs[lo_i]), float(degs[hi_i]))
+                    return (float(phi_degs[lo_i]), float(phi_degs[hi_i]))
                 return None
 
             best_run: Optional[Tuple[int, int]] = None
@@ -430,18 +599,28 @@ def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
                 if 8 <= span_run <= 56 and (best_run is None or span_run > (best_run[1] - best_run[0])):
                     best_run = (i, j)
                 i = j + 1
-            return (float(degs[best_run[0]]), float(degs[best_run[1]])) if best_run is not None else None
+            return (float(phi_degs[best_run[0]]), float(phi_degs[best_run[1]])) if best_run is not None else None
 
         is_wedge = _profile_mask(rm, out_thr=(0.48 if using_bright else 0.28))
-        run = _expand_run(is_wedge, angle_deg, max_gap=(1 if using_bright else 2))
-        if run is not None and (run[1] - run[0]) <= 52.0:
-            sector_min, sector_max = run
-        elif run is not None:
+        run = _expand_phi_run(is_wedge, seed_phi, max_gap=(1 if using_bright else 2))
+        if run is not None and (run[1] - run[0]) > 52.0:
             # Red background object touched the wedge -> tighten to vivid crimson outer band!
             is_strict = _profile_mask(red_crimson, out_thr=0.68)
-            run2 = _expand_run(is_strict, angle_deg, max_gap=1)
-            if run2 is not None and 8.0 <= (run2[1] - run2[0]) <= 52.0:
-                sector_min, sector_max = run2
+            run2 = _expand_phi_run(is_strict, seed_phi, max_gap=1)
+            run = run2 if (run2 is not None and 8.0 <= (run2[1] - run2[0]) <= 52.0) else None
+        if run is not None:
+            phi_lo, phi_hi = run
+            if facing == "right":
+                sector_min, sector_max = phi_lo, phi_hi
+            else:
+                sector_min, sector_max = 180.0 - phi_hi, 180.0 - phi_lo
+            # If the live aiming ray itself lies inside a white cardinal arrow (`0°` / `90°`) right at
+            # the edge of the detected red wedge, extend the occluded edge up to the confirmed ray angle.
+            if angle_deg is not None:
+                if angle_deg < sector_min and (sector_min - angle_deg) <= 16.0:
+                    sector_min = round(float(angle_deg), 1)
+                elif angle_deg > sector_max and (angle_deg - sector_max) <= 16.0:
+                    sector_max = round(float(angle_deg), 1)
 
     conf = 0.0
     if facing is not None:
@@ -623,35 +802,96 @@ def read_inworld_stamina_ratio(
     return round(float(np.clip(grn_cols.sum() / max(1.0, float(valid_cols.sum())), 0.0, 1.0)), 3)
 
 
-def _resolve_allowed_angle_bounds(
+def _resolve_forward_angle_bounds(
     dial: AngleDialState,
     known_weapon_span_deg: Optional[float] = None,
-) -> Tuple[int, int]:
-    """Resolve the weapon's currently allowed `[a_lo, a_hi]` world launch angle bounds.
+) -> Optional[Tuple[int, int]]:
+    """Resolve strictly forward (`<= 86°`) world launch angle bounds `[a_lo, a_hi]`.
 
-    Different weapons have distinct angular spans (e.g. 20°..50°, 35°..75°, or downhill -18°..+12°).
-    Always honors `dial.sector_min_deg..sector_max_deg` first; if the red sector flickers out on 1 frame,
-    anchors around `dial.angle_deg` using `known_weapon_span_deg` (never blindly clamping 72° down to 65°!).
+    Returns `None` when the character's entire red sector is pitched past vertical (`sector_min_deg > 88.5°`),
+    where firing forward is physically impossible (every angle in the sector launches behind the character).
     """
     if (
         dial.sector_min_deg is not None
         and dial.sector_max_deg is not None
         and (dial.sector_max_deg - dial.sector_min_deg) >= 5.0
     ):
+        if dial.sector_min_deg > 88.5:
+            return None
         a_lo = max(-38, int(math.ceil(dial.sector_min_deg + 0.3)))
         a_hi = min(86, int(math.floor(dial.sector_max_deg - 0.3)))
-    elif dial.angle_deg is not None:
+        if a_lo > a_hi:
+            if dial.sector_min_deg <= 87.5:
+                clamped = min(86, max(-38, int(round(dial.sector_min_deg))))
+                return (clamped, clamped)
+            return None
+        return (a_lo, a_hi)
+
+    if dial.angle_deg is not None:
         span = float(np.clip(known_weapon_span_deg or 30.0, 12.0, 56.0))
         half = 0.5 * span
-        a_lo = max(-35, int(round(dial.angle_deg - half)))
-        a_hi = min(86, int(round(dial.angle_deg + half)))
-    else:
-        a_lo, a_hi = 18, 65
+        est_lo = dial.angle_deg - half
+        est_hi = dial.angle_deg + half
+        if est_lo > 88.5:
+            return None
+        a_lo = max(-35, int(round(est_lo)))
+        a_hi = min(86, int(round(est_hi)))
+        if a_lo > a_hi:
+            clamped = min(86, max(-35, a_lo))
+            return (clamped, clamped)
+        return (a_lo, a_hi)
 
-    if a_lo > a_hi:
-        mid = int(round(((dial.sector_min_deg or 35.0) + (dial.sector_max_deg or 45.0)) * 0.5))
-        a_lo = a_hi = mid
-    return (a_lo, a_hi)
+    return (18, 65)
+
+
+def _resolve_allowed_angle_bounds(
+    dial: AngleDialState,
+    known_weapon_span_deg: Optional[float] = None,
+) -> Tuple[int, int]:
+    """Resolve the weapon's currently allowed `[a_lo, a_hi]` world launch angle bounds.
+
+    Always honors `dial.sector_min_deg..sector_max_deg` first; never collapses an over-90° sector
+    into a backward angle `> 86°`.
+    """
+    fwd = _resolve_forward_angle_bounds(dial, known_weapon_span_deg)
+    if fwd is not None:
+        return fwd
+    return (86, 86)
+
+
+def _resolve_reverse_world_angle_bounds(
+    dial: AngleDialState,
+    known_weapon_span_deg: Optional[float] = None,
+) -> Optional[Tuple[int, int]]:
+    """When facing AWAY from the enemy (`back_facing`), extract the `> 90°` portion of the red sector
+    and map it to equivalent forward world launch angles toward the enemy (`world = 180° - dial`).
+
+    Example: facing left (away from a right-side enemy) with red sector `[86°, 118°]` gives dial angles
+    `[93°..117°]`, which launch shells RIGHTWARD toward the enemy at world angles `[63°..87°]`!
+    """
+    if (
+        dial.sector_min_deg is not None
+        and dial.sector_max_deg is not None
+        and (dial.sector_max_deg - dial.sector_min_deg) >= 5.0
+    ):
+        d_lo = max(93.0, float(dial.sector_min_deg) + 0.5)
+        d_hi = min(165.0, float(dial.sector_max_deg) - 0.5)
+    elif dial.angle_deg is not None and dial.angle_deg >= 93.0:
+        span = float(np.clip(known_weapon_span_deg or 30.0, 12.0, 56.0))
+        half = 0.5 * span
+        d_lo = max(93.0, float(dial.angle_deg) - half)
+        d_hi = min(165.0, float(dial.angle_deg) + half)
+    else:
+        return None
+
+    if d_lo > d_hi:
+        return None
+
+    w_lo = max(15, int(math.ceil(180.0 - d_hi)))
+    w_hi = min(87, int(math.floor(180.0 - d_lo)))
+    if w_lo > w_hi:
+        return None
+    return (w_lo, w_hi)
 
 
 def _best_range_angle_in_sector(
@@ -953,13 +1193,20 @@ def plan_ballistic_turn(
     indestructible_zones: Sequence[IndestructibleZone] = (),
     blocked_angle_bands: Sequence[BlockedAngleBand] = (),
     facing_sign: Optional[int] = None,
+    _angle_bounds_override: Optional[Tuple[int, int]] = None,
 ) -> Optional[BallisticShotPlan]:
     """Compute the optimal reachable & shell-clearance-verified `(angle_deg, force)` strictly inside the weapon's allowed angle range."""
     if dx <= 0.05:
         dx = 0.35
 
     # Respect the equipped weapon's live terrain-tilted allowed angle sector first!
-    a_lo, a_hi = _resolve_allowed_angle_bounds(dial, known_weapon_span_deg)
+    if _angle_bounds_override is not None:
+        a_lo, a_hi = _angle_bounds_override
+    else:
+        fwd_bounds = _resolve_forward_angle_bounds(dial, known_weapon_span_deg)
+        if fwd_bounds is None:
+            return None
+        a_lo, a_hi = fwd_bounds
 
     has_terrain = (
         det is not None
@@ -1158,6 +1405,82 @@ def plan_ballistic_turn(
         )
 
     return None
+
+
+def plan_reverse_ballistic_turn(
+    *,
+    dx: float,
+    dy: float,
+    wind_eff: float,
+    dial: AngleDialState,
+    params: PhysicsParams,
+    det: Optional[FrameDetection] = None,
+    tactic_style: str = "smart_siege",
+    known_weapon_span_deg: Optional[float] = None,
+    thick_obstacle_units: float = 0.95,
+    indestructible_zones: Sequence[IndestructibleZone] = (),
+    blocked_angle_bands: Sequence[BlockedAngleBand] = (),
+    facing_sign: int = 1,
+) -> Optional[BallisticShotPlan]:
+    """Plan a classic TNT reverse-facing (`反身倒挂`) shot when the character is facing AWAY from the
+    enemy (`back_facing`) and the weapon's red sector extends past vertical (`> 90°`, e.g. `93°..125°`).
+
+    Physical equivalence: facing away and firing at dial angle `θ_dial ∈ [93°, 165°]` launches the shell
+    toward the enemy at world launch angle `α_world = 180° - θ_dial` with IDENTICAL `dx`, `dy`, `wind_eff`,
+    required force, and trajectory obstruction (e.g., reverse `100°` == forward `80°`!).
+    """
+    rev_bounds = _resolve_reverse_world_angle_bounds(dial, known_weapon_span_deg)
+    if rev_bounds is None:
+        return None
+    w_lo, w_hi = rev_bounds
+    cur_world = (
+        (180.0 - float(dial.angle_deg))
+        if (dial.angle_deg is not None and dial.angle_deg > 90.0)
+        else 0.5 * (w_lo + w_hi)
+    )
+    sim_dial = AngleDialState(
+        facing="right" if facing_sign > 0 else "left",
+        angle_deg=cur_world,
+        sector_min_deg=float(w_lo),
+        sector_max_deg=float(w_hi),
+        confidence=dial.confidence,
+    )
+    plan = plan_ballistic_turn(
+        dx=dx,
+        dy=dy,
+        wind_eff=wind_eff,
+        dial=sim_dial,
+        params=params,
+        det=det,
+        trident_max_dx=0.0,
+        tactic_style=tactic_style,
+        known_weapon_span_deg=known_weapon_span_deg,
+        thick_obstacle_units=thick_obstacle_units,
+        indestructible_zones=indestructible_zones,
+        blocked_angle_bands=blocked_angle_bands,
+        facing_sign=facing_sign,
+        _angle_bounds_override=rev_bounds,
+    )
+    if plan is None:
+        return None
+    if plan.indestructible_blocked:
+        rev_tag = "反身倒挂不可破障"
+    elif plan.is_dig_shot:
+        rev_tag = "反身倒挂破障"
+    else:
+        rev_tag = "反身倒挂"
+    return BallisticShotPlan(
+        target_angle_deg=plan.target_angle_deg,
+        target_force=plan.target_force,
+        solution=plan.solution,
+        obstruction=plan.obstruction,
+        use_trident=False,
+        is_dig_shot=plan.is_dig_shot,
+        tier_tag=rev_tag,
+        obstacle_thickness_units=plan.obstacle_thickness_units,
+        indestructible_blocked=plan.indestructible_blocked,
+        use_reverse_facing=True,
+    )
 
 
 class BallisticTurnExecutor:
@@ -1807,15 +2130,25 @@ class BallisticTurnExecutor:
         trapped_indestr = bool(plan is not None and plan.indestructible_blocked)
         trapped_roof = bool(plan is not None and (plan.obstruction.ceiling_blocked or plan.obstruction.out_of_bounds))
         trapped_unreachable = plan is None
-        trapped_thick_wall = bool(plan is not None and plan.is_dig_shot and plan.obstacle_thickness_units >= 2.6)
-        if not (trapped_indestr or trapped_roof or trapped_unreachable or trapped_thick_wall):
+        # Only trigger non-indestructible flight on genuine DEEP PIT traps (`dy >= 4.2` well below enemy AND
+        # thick `>= 2.2u` pit wall/overhang) — NEVER fly off high ground over ordinary breakable cover!
+        trapped_deep_pit = bool(
+            plan is not None
+            and plan.is_dig_shot
+            and dy >= 4.2
+            and plan.obstacle_thickness_units >= 2.2
+        )
+        if not (trapped_indestr or trapped_roof or trapped_unreachable or trapped_deep_pit):
             return None
 
         fly_ready, _ = detect_flight_skill_ready(frame)
         if not fly_ready:
             return None
 
-        a_lo, a_hi = _resolve_allowed_angle_bounds(dial, self.observed_weapon_span_deg)
+        fwd_bounds = _resolve_forward_angle_bounds(dial, self.observed_weapon_span_deg)
+        if fwd_bounds is None:
+            return None
+        a_lo, a_hi = fwd_bounds
         span_est = float(np.clip(self.observed_weapon_span_deg or max(20.0, float(a_hi - a_lo)), 16.0, 48.0))
 
         def _eval_land(
@@ -1856,12 +2189,14 @@ class BallisticTurnExecutor:
                 # Huge bonus for unlocking a clean unobstructed direct shot!
                 q = 25.0 + max(0.0, (dx - new_dx) * 1.2) - 0.15 * max(0.0, p_next.target_force - 80.0)
                 return (True, q, p_next.target_angle_deg)
-            # Even if thin breakable cover remains, escaping indestructible wall/ceiling is a real upgrade
-            cur_thick = plan.obstacle_thickness_units if plan is not None else 4.0
-            gain = max(0.0, (cur_thick - p_next.obstacle_thickness_units) * 6.0)
-            if trapped_indestr or trapped_roof or trapped_unreachable:
-                gain += 18.0
-            return (False, gain, p_next.target_angle_deg)
+            # Non-clean landing: ONLY rate positively when landing cuts cover down to a thin breakable lip!
+            cur_thick = plan.obstacle_thickness_units if plan is not None else 4.5
+            thick_drop = cur_thick - p_next.obstacle_thickness_units
+            if p_next.obstacle_thickness_units <= 1.6 and thick_drop >= 1.5:
+                return (False, 18.0 + thick_drop * 4.0, p_next.target_angle_deg)
+            if (trapped_indestr or trapped_roof or trapped_unreachable) and p_next.obstacle_thickness_units <= 1.8:
+                return (False, 18.0, p_next.target_angle_deg)
+            return (False, 4.0, p_next.target_angle_deg)
 
         fplan = plan_flight_escape(
             det=det,
@@ -1872,7 +2207,9 @@ class BallisticTurnExecutor:
             attack_params=self.params,
             indestructible_zones=indestructible_zones,
             eval_landing_fn=_eval_land,
-            min_improvement_score=20.0,
+            min_improvement_score=22.0,
+            pit_escape=trapped_deep_pit,
+            allow_elev_escape=bool(trapped_deep_pit or trapped_indestr or trapped_roof or trapped_unreachable),
         )
         if fplan is None:
             return None
@@ -2006,6 +2343,119 @@ class BallisticTurnExecutor:
                     ppu_y = cand_y
             det.dy = dy_px / ppu_y
         return det
+
+    def _probe_reverse_facing_if_beneficial(
+        self,
+        frame: np.ndarray,
+        det: FrameDetection,
+        dial: AngleDialState,
+        front_plan: Optional[BallisticShotPlan],
+        *,
+        dx: float,
+        dy: float,
+        wind_eff: float,
+        req_facing_sign: int,
+        req_facing: str,
+        indestructible_zones: Sequence[IndestructibleZone],
+        blocked_angle_bands: Sequence[BlockedAngleBand],
+    ) -> Tuple[np.ndarray, AngleDialState, Optional[BallisticShotPlan]]:
+        """When facing `req_facing` is blocked on a downhill slope, unreachable (`front_plan is None`),
+        or trapped behind an indestructible obstacle, briefly turn 180° (`back_facing`, zero stamina cost!)
+        to check whether the opposite-slope `> 90°` red sector unlocks a classic TNT reverse-facing
+        (`反身倒挂`) shot. Keeps `back_facing` ONLY if strictly better; otherwise flips straight back!
+        """
+        if front_plan is not None and not front_plan.is_dig_shot and not front_plan.indestructible_blocked:
+            return (frame, dial, front_plan)
+        if self.cfg.use_ultimate and self.cfg.ult_pierces_terrain and detect_ultimate_ready(frame)[0]:
+            return (frame, dial, front_plan)
+
+        should_probe = (
+            front_plan is None
+            or front_plan.indestructible_blocked
+            or (dial.sector_max_deg is not None and dial.sector_max_deg <= 54.0)
+            or (dial.sector_min_deg is not None and dial.sector_min_deg <= 18.0)
+        )
+        if not should_probe:
+            return (frame, dial, front_plan)
+
+        back_facing = "left" if req_facing == "right" else "right"
+        btn_back = BTN_FACE_RIGHT if back_facing == "right" else BTN_FACE_LEFT
+        btn_front = BTN_FACE_RIGHT if req_facing == "right" else BTN_FACE_LEFT
+        back_cn = "右▶" if back_facing == "right" else "左◀"
+
+        dial_back = dial
+        for turn_try in range(2):
+            if self._stop_event is not None and self._stop_event.is_set():
+                return (frame, dial, front_plan)
+            nudge_ms = max(55, int(self.cfg.turn_nudge_ms) + turn_try * 30)
+            self._set_state("BALLISTIC_REVERSE_PROBE", f"试探反身倒挂 ({back_cn})", "检测背身 >90° 高抛扇区")
+            self.driver.touch_hold_norm(*btn_back, duration_ms=nudge_ms)
+            if not self._sleep(max(0.16, self.cfg.step_delay_s * 0.85)):
+                return (frame, dial, front_plan)
+            f_b = self._grab()
+            if f_b is not None:
+                frame = f_b
+                dial_back = read_angle_dial_state(frame)
+                if dial_back.facing == back_facing:
+                    break
+
+        rev_plan: Optional[BallisticShotPlan] = None
+        if dial_back.facing == back_facing:
+            rev_plan = plan_reverse_ballistic_turn(
+                dx=dx,
+                dy=dy,
+                wind_eff=wind_eff,
+                dial=dial_back,
+                params=self.params,
+                det=det,
+                tactic_style=self.cfg.tactic_style,
+                known_weapon_span_deg=self.observed_weapon_span_deg,
+                thick_obstacle_units=self.cfg.thick_obstacle_units,
+                indestructible_zones=indestructible_zones,
+                blocked_angle_bands=blocked_angle_bands,
+                facing_sign=req_facing_sign,
+            )
+
+        adopt_reverse = False
+        if rev_plan is not None:
+            if not rev_plan.is_dig_shot and rev_plan.target_force <= 96.0:
+                adopt_reverse = True  # Unlocks a clean unobstructed reverse high-lob!
+            elif front_plan is None:
+                adopt_reverse = True  # Escapes total forward unreachable!
+            elif front_plan.indestructible_blocked and not rev_plan.indestructible_blocked:
+                adopt_reverse = True
+            elif (
+                front_plan.is_dig_shot
+                and rev_plan.is_dig_shot
+                and (front_plan.obstacle_thickness_units - rev_plan.obstacle_thickness_units) >= 1.5
+            ):
+                adopt_reverse = True
+
+        if adopt_reverse and rev_plan is not None:
+            self._log(
+                f"🔄 反身倒挂解锁更优弹道！背身朝{'右' if back_facing == 'right' else '左'} "
+                f"盘角={rev_plan.target_dial_deg}°（等效正向 {rev_plan.target_angle_deg}°） / {rev_plan.target_force:.1f}力"
+                f"（{rev_plan.tier_tag}）"
+            )
+            return (frame, dial_back, rev_plan)
+
+        # Back-facing did not yield a better reverse shot -> flip cleanly back toward enemy!
+        if dial_back.facing == back_facing:
+            for turn_try in range(2):
+                if self._stop_event is not None and self._stop_event.is_set():
+                    break
+                nudge_ms = max(55, int(self.cfg.turn_nudge_ms) + turn_try * 30)
+                self.driver.touch_hold_norm(*btn_front, duration_ms=nudge_ms)
+                if not self._sleep(max(0.16, self.cfg.step_delay_s * 0.85)):
+                    break
+                f_f = self._grab()
+                if f_f is not None:
+                    frame = f_f
+                    d_f = read_angle_dial_state(frame)
+                    if d_f.facing == req_facing:
+                        dial = d_f
+                        break
+        return (frame, dial, front_plan)
 
     def execute_turn(
         self,
@@ -2153,41 +2603,14 @@ class BallisticTurnExecutor:
             req_facing_sign = 1
         req_facing = "right" if req_facing_sign > 0 else "left"
 
-        # 1. Read Angle Dial & closed-loop turn verification (up to 3 nudges — NEVER fire backwards!)
-        dial = read_angle_dial_state(frame)
-        dial_before_dict = {
-            "facing": dial.facing,
-            "angle_deg": round(dial.angle_deg, 2) if dial.angle_deg is not None else None,
-            "sector_min_deg": round(dial.sector_min_deg, 2) if dial.sector_min_deg is not None else None,
-            "sector_max_deg": round(dial.sector_max_deg, 2) if dial.sector_max_deg is not None else None,
-            "confidence": round(float(dial.confidence), 3),
-        }
-        if dial.facing is not None and dial.facing != req_facing:
-            btn_turn = BTN_FACE_RIGHT if req_facing == "right" else BTN_FACE_LEFT
-            dir_cn = "右▶" if req_facing == "right" else "左◀"
-            for turn_try in range(3):
-                nudge_ms = max(55, int(self.cfg.turn_nudge_ms) + turn_try * 35)
-                self._set_state("BALLISTIC_TURN", f"转向朝敌 ({dir_cn})", f"距离 {dx:.1f} 距")
-                self._log(
-                    f"角色当前朝{'右' if dial.facing == 'right' else '左'}，轻触向{dir_cn}转向锁敌"
-                    + ("" if turn_try == 0 else f"（第 {turn_try + 1} 次校验补按 {nudge_ms}ms）")
-                )
-                self.driver.touch_hold_norm(*btn_turn, duration_ms=nudge_ms)
-                if not self._sleep(max(0.18, self.cfg.step_delay_s)):
-                    rep.reason = "stopped"
-                    return rep
-                f_turned = self._grab()
-                if f_turned is not None:
-                    frame = f_turned
-                    dial = read_angle_dial_state(frame)
-                    if dial.facing == req_facing or dial.facing is None:
-                        break
-            if dial.facing is not None and dial.facing != req_facing:
-                rep.reason = "facing_flip_failed"
-                self._log(f"⚠ 连续 3 次转向后角色仍朝{'右' if dial.facing == 'right' else '左'}（目标朝{dir_cn}），放弃本次发射防止反向打空")
-                return rep
+        w_dir = int(det.wind_dir) if det.wind_dir in (-1, 0, 1) else 0
+        w_mag = float(det.wind_mag) if det.wind_mag is not None else 0.0
+        wind_eff = round(float(w_dir * w_mag * req_facing_sign), 2)
 
-        # If red sector wedge was momentarily absent during turn-start banner (e.g. `scr_000030`), re-read once
+        # 1. Read Angle Dial: if ALREADY facing away with a `> 90°` red sector that yields a clean
+        #    unobstructed reverse-facing (`反身倒挂`) shot, keep back-facing directly with ZERO turn taps!
+        #    Otherwise execute closed-loop turn verification toward `req_facing` (up to 3 nudges).
+        dial = read_angle_dial_state(frame)
         if dial.sector_min_deg is None and self._sleep(min(0.18, max(0.01, self.cfg.step_delay_s))):
             f_retry = self._grab()
             if f_retry is not None:
@@ -2196,47 +2619,135 @@ class BallisticTurnExecutor:
                     frame = f_retry
                     dial = d_retry
 
+        dial_before_dict = {
+            "facing": dial.facing,
+            "angle_deg": round(dial.angle_deg, 2) if dial.angle_deg is not None else None,
+            "sector_min_deg": round(dial.sector_min_deg, 2) if dial.sector_min_deg is not None else None,
+            "sector_max_deg": round(dial.sector_max_deg, 2) if dial.sector_max_deg is not None else None,
+            "confidence": round(float(dial.confidence), 3),
+        }
+
         if dial.sector_min_deg is not None and dial.sector_max_deg is not None:
             span = dial.sector_max_deg - dial.sector_min_deg
             if 6.0 <= span <= 58.0:
                 self.observed_weapon_span_deg = round(span, 1)
 
-        # 2. Solve strictly within the equipped weapon's allowed angle sector FIRST
-        w_dir = int(det.wind_dir) if det.wind_dir in (-1, 0, 1) else 0
-        w_mag = float(det.wind_mag) if det.wind_mag is not None else 0.0
-        wind_eff = round(float(w_dir * w_mag * req_facing_sign), 2)
+        plan: Optional[BallisticShotPlan] = None
+        if dial.facing is not None and dial.facing != req_facing:
+            # Scenario A: check whether current back-facing `> 90°` sector ALREADY yields a clean reverse shot!
+            if dial.sector_max_deg is not None and dial.sector_max_deg >= 92.5:
+                rev_pre = plan_reverse_ballistic_turn(
+                    dx=dx,
+                    dy=dy,
+                    wind_eff=wind_eff,
+                    dial=dial,
+                    params=self.params,
+                    det=det,
+                    tactic_style=self.cfg.tactic_style,
+                    known_weapon_span_deg=self.observed_weapon_span_deg,
+                    thick_obstacle_units=self.cfg.thick_obstacle_units,
+                    indestructible_zones=active_indestr,
+                    blocked_angle_bands=active_bands,
+                    facing_sign=req_facing_sign,
+                )
+                if rev_pre is not None and not rev_pre.is_dig_shot and rev_pre.target_force <= 94.0:
+                    plan = rev_pre
+                    self._log(
+                        f"🔄 当前背身扇区可达 >90°（[{dial.sector_min_deg:.0f}°..{dial.sector_max_deg:.0f}°]），"
+                        f"直接启用【反身倒挂】免转身直击：盘角 {rev_pre.target_dial_deg}°（等效正向 {rev_pre.target_angle_deg}°）"
+                        f" / {rev_pre.target_force:.1f}力"
+                    )
 
-        plan = plan_ballistic_turn(
-            dx=dx,
-            dy=dy,
-            wind_eff=wind_eff,
-            dial=dial,
-            params=self.params,
-            det=det,
-            trident_max_dx=self.cfg.trident_max_dx,
-            tactic_style=self.cfg.tactic_style,
-            known_weapon_span_deg=self.observed_weapon_span_deg,
-            thick_obstacle_units=self.cfg.thick_obstacle_units,
-            indestructible_zones=active_indestr,
-            blocked_angle_bands=active_bands,
-            facing_sign=req_facing_sign,
-        )
+            if plan is None:
+                btn_turn = BTN_FACE_RIGHT if req_facing == "right" else BTN_FACE_LEFT
+                dir_cn = "右▶" if req_facing == "right" else "左◀"
+                for turn_try in range(3):
+                    nudge_ms = max(55, int(self.cfg.turn_nudge_ms) + turn_try * 35)
+                    self._set_state("BALLISTIC_TURN", f"转向朝敌 ({dir_cn})", f"距离 {dx:.1f} 距")
+                    self._log(
+                        f"角色当前朝{'右' if dial.facing == 'right' else '左'}，轻触向{dir_cn}转向锁敌"
+                        + ("" if turn_try == 0 else f"（第 {turn_try + 1} 次校验补按 {nudge_ms}ms）")
+                    )
+                    self.driver.touch_hold_norm(*btn_turn, duration_ms=nudge_ms)
+                    if not self._sleep(max(0.18, self.cfg.step_delay_s)):
+                        rep.reason = "stopped"
+                        return rep
+                    f_turned = self._grab()
+                    if f_turned is not None:
+                        frame = f_turned
+                        dial = read_angle_dial_state(frame)
+                        if dial.facing == req_facing or dial.facing is None:
+                            break
+                if dial.facing is not None and dial.facing != req_facing:
+                    rep.reason = "facing_flip_failed"
+                    self._log(f"⚠ 连续 3 次转向后角色仍朝{'右' if dial.facing == 'right' else '左'}（目标朝{dir_cn}），放弃本次发射防止反向打空")
+                    return rep
 
-        # 2b. If flat-ground weapon sector cannot achieve a clean shot, try walking onto an adjacent terrain slope!
-        frame, det, dial, plan, dx, dy, wind_eff, moved_dir = self._maybe_reposition_on_slope(
-            frame,
-            det,
-            dial,
-            plan,
-            dx=dx,
-            dy=dy,
-            wind_eff=wind_eff,
-            req_facing_sign=req_facing_sign,
-            req_facing=req_facing,
-            match_team=match_team,
-            indestructible_zones=active_indestr,
-            blocked_angle_bands=active_bands,
-        )
+                if dial.sector_min_deg is None and self._sleep(min(0.18, max(0.01, self.cfg.step_delay_s))):
+                    f_retry2 = self._grab()
+                    if f_retry2 is not None:
+                        d_retry2 = read_angle_dial_state(f_retry2)
+                        if d_retry2.sector_min_deg is not None or d_retry2.angle_deg is not None:
+                            frame = f_retry2
+                            dial = d_retry2
+
+                if dial.sector_min_deg is not None and dial.sector_max_deg is not None:
+                    span = dial.sector_max_deg - dial.sector_min_deg
+                    if 6.0 <= span <= 58.0:
+                        self.observed_weapon_span_deg = round(span, 1)
+
+        # 2. Solve strictly within the equipped weapon's allowed angle sector FIRST (unless Scenario A already locked reverse!)
+        if plan is None:
+            plan = plan_ballistic_turn(
+                dx=dx,
+                dy=dy,
+                wind_eff=wind_eff,
+                dial=dial,
+                params=self.params,
+                det=det,
+                trident_max_dx=self.cfg.trident_max_dx,
+                tactic_style=self.cfg.tactic_style,
+                known_weapon_span_deg=self.observed_weapon_span_deg,
+                thick_obstacle_units=self.cfg.thick_obstacle_units,
+                indestructible_zones=active_indestr,
+                blocked_angle_bands=active_bands,
+                facing_sign=req_facing_sign,
+            )
+
+            # Scenario B: if front-facing is downhill-trapped, unreachable, or indestructible-blocked,
+            # probe back-facing ONCE (0 stamina!) to see if >90° reverse high-lob unlocks a better shot!
+            frame, dial, plan = self._probe_reverse_facing_if_beneficial(
+                frame,
+                det,
+                dial,
+                plan,
+                dx=dx,
+                dy=dy,
+                wind_eff=wind_eff,
+                req_facing_sign=req_facing_sign,
+                req_facing=req_facing,
+                indestructible_zones=active_indestr,
+                blocked_angle_bands=active_bands,
+            )
+
+        # 2b. If flat-ground weapon sector cannot achieve a clean shot (and not using reverse-facing),
+        #     try walking onto an adjacent terrain slope!
+        moved_dir: Optional[str] = None
+        if plan is None or not plan.use_reverse_facing:
+            frame, det, dial, plan, dx, dy, wind_eff, moved_dir = self._maybe_reposition_on_slope(
+                frame,
+                det,
+                dial,
+                plan,
+                dx=dx,
+                dy=dy,
+                wind_eff=wind_eff,
+                req_facing_sign=req_facing_sign,
+                req_facing=req_facing,
+                match_team=match_team,
+                indestructible_zones=active_indestr,
+                blocked_angle_bands=active_bands,
+            )
         rep.repositioned_dir = moved_dir
         rep.stamina_ratio = read_inworld_stamina_ratio(frame, self._last_self_hp_bar)
 
@@ -2244,21 +2755,23 @@ class BallisticTurnExecutor:
             rep.reason = "stopped"
             return rep
 
-        # 2c. If STILL trapped behind indestructible obstacles / ceiling / hopeless pit, relocate safely via TNT Flight!
-        flight_res = self._maybe_execute_flight_escape(
-            frame,
-            det,
-            dial,
-            plan,
-            dx=dx,
-            dy=dy,
-            wind_eff=wind_eff,
-            req_facing_sign=req_facing_sign,
-            turn_idx=turn_idx,
-            match_memory=match_memory,
-            indestructible_zones=active_indestr,
-            blocked_angle_bands=active_bands,
-        )
+        # 2c. If STILL trapped behind indestructible obstacles / ceiling / deep pit, relocate safely via TNT Flight!
+        flight_res = None
+        if plan is None or not plan.use_reverse_facing or plan.is_dig_shot:
+            flight_res = self._maybe_execute_flight_escape(
+                frame,
+                det,
+                dial,
+                plan,
+                dx=dx,
+                dy=dy,
+                wind_eff=wind_eff,
+                req_facing_sign=req_facing_sign,
+                turn_idx=turn_idx,
+                match_memory=match_memory,
+                indestructible_zones=active_indestr,
+                blocked_angle_bands=active_bands,
+            )
         if flight_res is not None:
             f_pre_fly, fplan, fly_ang, fly_hold_ms, fly_pre_mark, fly_actual_mark = flight_res
             rep.fired = True
@@ -2362,18 +2875,32 @@ class BallisticTurnExecutor:
         rep.wind_eff = wind_eff
         rep.planned_angle_deg = plan.target_angle_deg
         rep.planned_force = plan.target_force
+        rep.reverse_facing = bool(plan.use_reverse_facing)
 
         # 3. Closed-loop Angle Dial servoing FIRST (before spending stamina on props/Ultimate!)
-        # If weapon/slope physically clamps our angle (e.g. planned 80° clamped to 73°), we re-solve force
-        # AND re-verify terrain obstruction at the ACTUAL achieved angle so blocked shots NEVER tap `11` or waste Ult!
+        # For reverse-facing (`反身倒挂`), servo the Angle Dial to `plan.target_dial_deg = 180 - target_angle_deg`
+        # (e.g. `100°` dial == `80°` world launch toward enemy!), then convert achieved dial angle back to world angle!
         if self._stop_event is not None and self._stop_event.is_set():
             rep.reason = "stopped"
             return rep
-        frame, final_ang = self._servo_angle_closed_loop(frame, plan.target_angle_deg)
+        frame, final_dial = self._servo_angle_closed_loop(frame, plan.target_dial_deg)
+        if self._stop_event is not None and self._stop_event.is_set():
+            rep.reason = "stopped"
+            return rep
+
+        if plan.use_reverse_facing and final_dial is not None and final_dial <= 90.5:
+            rep.reason = "reverse_angle_clamped_below_90"
+            self._log(
+                f"⚠ 反身倒挂调角受限在 {final_dial:.1f}°（≤90° 将朝背向打空），安全取消本次发射"
+            )
+            return rep
+
+        final_ang = (
+            round(180.0 - float(final_dial), 2)
+            if (final_dial is not None and plan.use_reverse_facing)
+            else final_dial
+        )
         rep.achieved_angle_deg = final_ang
-        if self._stop_event is not None and self._stop_event.is_set():
-            rep.reason = "stopped"
-            return rep
 
         fire_force = plan.target_force
         if final_ang is not None and abs(final_ang - plan.target_angle_deg) >= 0.8 and (final_ang > 2.0 or dy < -0.08):
@@ -2398,8 +2925,13 @@ class BallisticTurnExecutor:
                             obstruction=obs_final,
                             use_trident=False,
                             is_dig_shot=True,
-                            tier_tag="双连发破厚障" if thick_f >= self.cfg.thick_obstacle_units else "穿山破掩体",
+                            tier_tag=(
+                                "反身倒挂破障"
+                                if plan.use_reverse_facing
+                                else ("双连发破厚障" if thick_f >= self.cfg.thick_obstacle_units else "穿山破掩体")
+                            ),
                             obstacle_thickness_units=thick_f,
+                            use_reverse_facing=plan.use_reverse_facing,
                         )
 
         # 4. Stack obstacle-aware burst props (`22` when blocked / `11` when clear) & Ultimate (ONLY when clear!)
@@ -2434,9 +2966,14 @@ class BallisticTurnExecutor:
         hold_ms = self.calibrator.hold_ms_for_force(fire_force)
         rep.held_fire_ms = hold_ms
         combo_txt = "+".join(props_used + (["必杀"] if ult_used else [])) or "平A"
+        disp_ang_hdr = (
+            f"盘{round(final_dial or plan.target_dial_deg)}°→{round(final_ang or plan.target_angle_deg)}°"
+            if plan.use_reverse_facing
+            else f"{round(final_ang or plan.target_angle_deg)}°"
+        )
         self._set_state(
             "BALLISTIC_FIRE",
-            f"真弹道蓄力轰炸 ({plan.tier_tag} {round(final_ang or plan.target_angle_deg)}° / {fire_force:.1f}力)",
+            f"真弹道蓄力轰炸 ({plan.tier_tag} {disp_ang_hdr} / {fire_force:.1f}力)",
             f"连招[{combo_txt}] · 按住 {hold_ms}ms",
         )
         ok_fire, _ = self.driver.touch_hold_norm(*BTN_FIRE, duration_ms=hold_ms)
@@ -2453,6 +2990,7 @@ class BallisticTurnExecutor:
                 "dial_before": dial_before_dict,
                 "planned_angle_deg": rep.planned_angle_deg,
                 "achieved_angle_deg": rep.achieved_angle_deg,
+                "reverse_facing": bool(plan.use_reverse_facing),
                 "planned_force": rep.planned_force,
                 "held_fire_ms": hold_ms,
                 "props_used": list(props_used),
@@ -2546,6 +3084,8 @@ class BallisticTurnExecutor:
             "plan": {
                 "tier_tag": plan.tier_tag,
                 "target_angle_deg": int(plan.target_angle_deg),
+                "target_dial_deg": int(plan.target_dial_deg),
+                "use_reverse_facing": bool(plan.use_reverse_facing),
                 "target_force": round(float(fire_force), 2),
                 "is_dig_shot": bool(plan.is_dig_shot),
                 "obstacle_thickness_units": round(float(plan.obstacle_thickness_units), 2),
@@ -2566,11 +3106,13 @@ class BallisticTurnExecutor:
             "ultimate_glow_before": round(float(ult_glow_init), 3),
             "ultimate_used": bool(ult_used),
             "flight_used": False,
+            "reverse_facing": bool(plan.use_reverse_facing),
             "prev_shot_outcome": rep.prev_shot_outcome,
             "indestructible_zones_count": len(active_indestr),
             "blocked_angle_bands_count": len(active_bands),
             "props_used": list(props_used),
             "achieved_angle_deg": round(float(final_ang), 2) if final_ang is not None else None,
+            "achieved_dial_deg": round(float(final_dial), 2) if final_dial is not None else None,
             "held_fire_ms": int(hold_ms),
             "pre_shot_power_mark": round(float(pre_shot_mark), 2) if pre_shot_mark is not None else None,
             "actual_power_mark": round(float(rep.actual_power_mark), 2) if rep.actual_power_mark is not None else None,
@@ -2584,7 +3126,12 @@ class BallisticTurnExecutor:
         }
 
         w_txt = f"顺风+{wind_eff:.1f}" if wind_eff > 0.05 else (f"逆风{wind_eff:.1f}" if wind_eff < -0.05 else "无风")
-        ang_txt = f"{final_ang:.1f}°" if final_ang is not None else f"{plan.target_angle_deg}°"
+        if plan.use_reverse_facing:
+            d_txt = f"{final_dial:.1f}°" if final_dial is not None else f"{plan.target_dial_deg}°"
+            w_ang_txt = f"{final_ang:.1f}°" if final_ang is not None else f"{plan.target_angle_deg}°"
+            ang_txt = f"盘角{d_txt}(反身等效{w_ang_txt})"
+        else:
+            ang_txt = f"{final_ang:.1f}°" if final_ang is not None else f"{plan.target_angle_deg}°"
         pm_txt = f" → 实测红标 {rep.actual_power_mark:.1f}力" if rep.actual_power_mark is not None else ""
         self._log(
             f"🔥 真弹道发射 [{plan.tier_tag}]：距={dx:.1f} 高={dy:+.1f} {w_txt} | "

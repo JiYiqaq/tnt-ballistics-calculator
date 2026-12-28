@@ -293,14 +293,13 @@ def test_flight_escape_relocates_over_indestructible_wall_respects_1_turn_cd_and
     from tests.test_ballistic_ai_phase3 import _SimulatedBallisticBattleDriver
 
     params = PhysicsParams()
-    # Map: self at (60, 145) in a pocket; giant indestructible wall at x=98..122 rising to y=18..150
-    # blocking all [28°..65°] shots; wide safe flat deck at x=135..260, y=148..190; enemy at (245, 145).
+    # Map: self at (68, 144) in a pocket; tall indestructible wall at x=98..118 rising to y=48..192.
+    # Under strong tailwind (`+6.0`), all [25°..76°] attack shots require lower force & arc right into
+    # the wall; wind-immune TNT Flight at 75°/58力 soars cleanly over y=48 onto the wide flat right deck!
     mask = np.zeros((198, 318), dtype=bool)
     mask[148:192, 30:100] = True     # Left pocket ground
-    mask[18:192, 98:118] = True      # Tall indestructible wall blocking low/mid shots (top cleared by high flight!)
+    mask[48:192, 98:118] = True      # Tall indestructible wall blocking attack shots (cleared by wind-immune 75° flight!)
     mask[148:192, 118:285] = True    # Wide safe plateau on right side!
-    # Wait: leave open sky above wall at y=0..42 so a high flight arc clears y=42 and lands safely on x=145..210!
-    mask[:44, 98:118] = False
 
     det = FrameDetection(
         self_dot=DotCandidate(x=68.0, y=144.0, score=9.5, ring_ratio=1.0),
@@ -314,22 +313,22 @@ def test_flight_escape_relocates_over_indestructible_wall_respects_1_turn_cd_and
         dx=12.0,
         dy=0.0,
         facing=1,
-        wind_dir=-1,
-        wind_mag=5.0,
+        wind_dir=1,
+        wind_mag=6.0,
         pass_visible=True,
     )
     # Mark upper + lower face of the steel wall as confirmed indestructible!
     wall_zones = [
         IndestructibleZone(
-            nx=minimap_point_to_norm((104.0, 82.0), det.minimap_bounds)[0],  # type: ignore[index]
-            ny=minimap_point_to_norm((104.0, 82.0), det.minimap_bounds)[1],  # type: ignore[index]
-            radius=0.16,
+            nx=minimap_point_to_norm((104.0, 62.0), det.minimap_bounds)[0],  # type: ignore[index]
+            ny=minimap_point_to_norm((104.0, 62.0), det.minimap_bounds)[1],  # type: ignore[index]
+            radius=0.18,
             confirmations=2,
         ),
         IndestructibleZone(
             nx=minimap_point_to_norm((104.0, 128.0), det.minimap_bounds)[0],  # type: ignore[index]
             ny=minimap_point_to_norm((104.0, 128.0), det.minimap_bounds)[1],  # type: ignore[index]
-            radius=0.16,
+            radius=0.18,
             confirmations=2,
         ),
     ]
@@ -339,7 +338,7 @@ def test_flight_escape_relocates_over_indestructible_wall_respects_1_turn_cd_and
             super().__init__(stamina=240)
             self.facing = "right"
             self.sector_min_deg = 25.0
-            self.sector_max_deg = 72.0
+            self.sector_max_deg = 76.0
             self.angle_deg = 45.0
             self.rage_ready = False
             self.flight_lit = True
@@ -480,3 +479,387 @@ def test_piercing_ultimate_toggle_fires_ult_directly_through_obstacle_and_ui_exp
     assert "飞行换位 1" in panel.lbl_counters.text()
     panel.close()
     app.processEvents()
+
+
+def _paint_synthetic_dial_with_center_digits(
+    frame: np.ndarray,
+    *,
+    facing: str,
+    dial_angle_deg: float,
+    sector_min_deg: float,
+    sector_max_deg: float,
+) -> None:
+    """Paint a realistic Angle Dial supporting `> 90°` sectors + white-on-black center digits for testing."""
+    from tnt_calc.ballistic_ai import DIAL_CENTER_XY, _DIAL_DIGIT_TEMPLATES
+
+    H, W, _ = frame.shape
+    cx, cy = DIAL_CENTER_XY[0] * W, DIAL_CENTER_XY[1] * H
+    yy, xx = np.mgrid[0:H, 0:W]
+    dx = xx - cx
+    dy = cy - yy
+    rad = np.sqrt(dx * dx + dy * dy)
+    phi = np.degrees(np.arctan2(dy, dx))
+    phi = np.where(phi < -90.0, phi + 360.0, phi)
+
+    # Dark dial disc
+    disc = rad <= 0.160 * H
+    frame[disc] = (34, 48, 62)
+
+    # Continuous red wedge across 12 o'clock (exact TNT convention!)
+    if facing == "right":
+        p_lo, p_hi = sector_min_deg, sector_max_deg
+        phi_ray = dial_angle_deg
+    else:
+        p_lo, p_hi = 180.0 - sector_max_deg, 180.0 - sector_min_deg
+        phi_ray = 180.0 - dial_angle_deg
+
+    wedge = (rad >= 0.036 * H) & (rad <= 0.155 * H) & (phi >= p_lo) & (phi <= p_hi)
+    frame[wedge] = (210, 38, 36)
+
+    # White dotted aiming ray along `phi_ray`
+    ray_r = math.radians(phi_ray)
+    for k in range(4, 15):
+        rr = (0.038 + k * 0.008) * H
+        px = int(round(cx + rr * math.cos(ray_r)))
+        py = int(round(cy - rr * math.sin(ray_r)))
+        frame[max(0, py - 3) : min(H, py + 4), max(0, px - 3) : min(W, px + 4)] = (248, 248, 248)
+
+    # Paint crisp center integer digits with black outline using `_DIAL_DIGIT_TEMPLATES`
+    num_str = str(int(round(dial_angle_deg)))
+    is_neg = num_str.startswith("-")
+    digits = num_str[1:] if is_neg else num_str
+    gh = max(14, int(round(0.019 * H)))
+    gap = max(2, int(round(gh * 0.14)))
+    minus_w = max(7, int(round(gh * 0.55))) if is_neg else 0
+    gws = [max(4, int(round(gh * _DIAL_DIGIT_TEMPLATES[ch][1]))) for ch in digits]
+    total_w = minus_w + (gap if is_neg else 0) + sum(gws) + max(0, len(digits) - 1) * gap
+    cur_x = int(round(cx - total_w * 0.5))
+    top_y = int(round(cy - gh * 0.5))
+    # Dark backing box around digits
+    frame[max(0, top_y - 4) : min(H, top_y + gh + 4), max(0, cur_x - 4) : min(W, cur_x + total_w + 4)] = (18, 20, 24)
+    if is_neg:
+        my0 = top_y + gh // 2 - 1
+        frame[my0 : my0 + 3, cur_x : cur_x + minus_w] = (245, 245, 245)
+        cur_x += minus_w + gap
+    for ch, gw in zip(digits, gws):
+        tpl, _ = _DIAL_DIGIT_TEMPLATES[ch]
+        ys = np.clip(np.round(np.linspace(0, 11, gh)).astype(int), 0, 11)
+        xs = np.clip(np.round(np.linspace(0, 7, gw)).astype(int), 0, 7)
+        bmp = tpl[np.ix_(ys, xs)]
+        patch = frame[top_y : top_y + gh, cur_x : cur_x + gw]
+        patch[bmp] = (245, 245, 245)
+        cur_x += gw + gap
+
+
+def test_over_90_angle_dial_ocr_disambiguation_and_reverse_facing_physics_equivalence():
+    """Verify v2.9.1 >90° Angle Dial OCR disambiguation (`106°` right vs `112°` left) AND exact
+    physical equivalence of reverse-facing (`反身倒挂`: `100°` reverse == `80°` forward!)."""
+    from tnt_calc.ballistic_ai import (
+        _resolve_forward_angle_bounds,
+        _resolve_reverse_world_angle_bounds,
+        plan_reverse_ballistic_turn,
+        read_angle_dial_state,
+        read_dial_center_number,
+    )
+    from tnt_calc.physics import solve_force_for_angle
+
+    # 1. Right-facing dial pitched past vertical at 106° (ray sits LEFT of 12 o'clock!)
+    f_r106 = np.full((1080, 1920, 3), 42, dtype=np.uint8)
+    _paint_synthetic_dial_with_center_digits(f_r106, facing="right", dial_angle_deg=106.0, sector_min_deg=74.0, sector_max_deg=107.0)
+    assert read_dial_center_number(f_r106) == 106
+    d_r106 = read_angle_dial_state(f_r106)
+    assert d_r106.facing == "right"
+    assert d_r106.angle_deg is not None and abs(d_r106.angle_deg - 106.0) <= 1.2
+    assert d_r106.sector_min_deg is not None and abs(d_r106.sector_min_deg - 74.0) <= 2.0
+    assert d_r106.sector_max_deg is not None and abs(d_r106.sector_max_deg - 107.0) <= 2.0
+    fwd_r106 = _resolve_forward_angle_bounds(d_r106)
+    assert fwd_r106 is not None and 74 <= fwd_r106[0] <= 76 and fwd_r106[1] == 86
+
+    # 2. Left-facing dial pitched completely past vertical [96°..118°] at 112° (ray sits RIGHT of 12 o'clock!)
+    f_l112 = np.full((1080, 1920, 3), 42, dtype=np.uint8)
+    _paint_synthetic_dial_with_center_digits(f_l112, facing="left", dial_angle_deg=112.0, sector_min_deg=96.0, sector_max_deg=118.0)
+    assert read_dial_center_number(f_l112) == 112
+    d_l112 = read_angle_dial_state(f_l112)
+    assert d_l112.facing == "left"
+    assert d_l112.angle_deg is not None and abs(d_l112.angle_deg - 112.0) <= 1.2
+    assert _resolve_forward_angle_bounds(d_l112) is None  # Cannot fire forward when sector_min > 88.5°!
+    rev_b = _resolve_reverse_world_angle_bounds(d_l112)
+    assert rev_b is not None and 60 <= rev_b[0] <= 65 and 80 <= rev_b[1] <= 85
+
+    # 3. Reverse-facing physical equivalence: 100° back-facing == 80° forward under non-zero wind!
+    params = PhysicsParams()
+    d_back_100 = AngleDialState(facing="left", angle_deg=100.0, sector_min_deg=99.2, sector_max_deg=100.8, confidence=1.0)
+    rplan = plan_reverse_ballistic_turn(
+        dx=6.8,
+        dy=1.2,
+        wind_eff=-3.5,
+        dial=d_back_100,
+        params=params,
+        det=None,
+        facing_sign=1,
+    )
+    assert rplan is not None
+    assert rplan.use_reverse_facing is True
+    assert rplan.target_angle_deg == 80
+    assert rplan.target_dial_deg == 100
+    fwd_sol = solve_force_for_angle(6.8, 1.2, -3.5, 80.0, params)
+    assert fwd_sol is not None
+    assert abs(rplan.target_force - fwd_sol.force) <= 0.15
+
+
+def test_reverse_facing_execution_direct_back_facing_and_downhill_flip_probe():
+    """End-to-end closed-loop reverse-facing (`反身倒挂`) tests:
+    A. Already facing away (`left`, enemy on `right`) with `> 90°` sector `[86°..118°]` -> keeps back-facing
+       with 0 facing flips, servos Angle Dial past 90° to `180 - target_world`, and lands on enemy!
+    B. Facing enemy (`right`) on a steep downhill slope `[5°..31°]` blocked by a hill, where turning left
+       flips slope to `[86°..118°]` -> probes back-facing ONCE, discovers clean `反身倒挂` over the hill,
+       stays left, servos to `> 90°`, and hits enemy cleanly!
+    """
+    from tests.test_ballistic_ai_phase3 import _SimulatedBallisticBattleDriver
+
+    params = PhysicsParams()
+
+    class _ReverseDialSimDriver(_SimulatedBallisticBattleDriver):
+        def __init__(self, *, init_facing: str, right_sector: Tuple[float, float], left_sector: Tuple[float, float], init_ang: float) -> None:
+            super().__init__(stamina=240)
+            self.facing = init_facing
+            self.right_sector = right_sector
+            self.left_sector = left_sector
+            self.sector_min_deg, self.sector_max_deg = right_sector if init_facing == "right" else left_sector
+            self.angle_deg = init_ang
+            self.rage_ready = False
+            self.turn_flips = 0
+
+        def capture_frame(self) -> np.ndarray:
+            f = super().capture_frame()
+            _paint_synthetic_dial_with_center_digits(
+                f,
+                facing=self.facing,
+                dial_angle_deg=self.angle_deg,
+                sector_min_deg=self.sector_min_deg,
+                sector_max_deg=self.sector_max_deg,
+            )
+            return f
+
+        def touch_hold_norm(self, rx: float, ry: float, duration_ms: int = 80) -> Tuple[bool, Tuple[int, int]]:
+            from tnt_calc.ballistic_ai import BTN_FACE_LEFT, BTN_FACE_RIGHT
+
+            prev_f = self.facing
+            ok, pt = super().touch_hold_norm(rx, ry, duration_ms=duration_ms)
+            if abs(rx - BTN_FACE_RIGHT[0]) < 0.03 and abs(ry - BTN_FACE_RIGHT[1]) < 0.03:
+                if prev_f != "right":
+                    self.turn_flips += 1
+                self.sector_min_deg, self.sector_max_deg = self.right_sector
+                self.angle_deg = float(np.clip(self.angle_deg, self.sector_min_deg, self.sector_max_deg))
+            elif abs(rx - BTN_FACE_LEFT[0]) < 0.03 and abs(ry - BTN_FACE_LEFT[1]) < 0.03:
+                if prev_f != "left":
+                    self.turn_flips += 1
+                self.sector_min_deg, self.sector_max_deg = self.left_sector
+                self.angle_deg = float(np.clip(self.angle_deg, self.sector_min_deg, self.sector_max_deg))
+            return (ok, pt)
+
+    # Scenario A: already facing left (away from right-side enemy), left sector [88°..118°]
+    det_open = FrameDetection(
+        self_dot=DotCandidate(x=75.0, y=140.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=185.0, y=140.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=np.zeros((198, 318), dtype=bool),
+        terrain_scale=1.0,
+        dx=7.3,
+        dy=0.0,
+        facing=1,
+        wind_dir=1,
+        wind_mag=2.0,
+        pass_visible=True,
+    )
+    sim_a = _ReverseDialSimDriver(init_facing="left", right_sector=(5.0, 31.0), left_sector=(88.0, 118.0), init_ang=112.0)
+    ex_a = BallisticTurnExecutor(
+        driver=sim_a,  # type: ignore[arg-type]
+        params=params,
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(use_ultimate=False, allow_slope_walk=False, allow_flight_escape=False, step_delay_s=0.01),
+    )
+    rep_a = ex_a.execute_turn(sim_a.capture_frame(), det_open, match_team="red")
+    assert rep_a.fired is True
+    assert rep_a.reverse_facing is True
+    assert sim_a.facing == "left"
+    assert sim_a.turn_flips == 0  # ZERO wasted turns!
+    assert sim_a.angle_deg > 92.0  # Servoed past 90°!
+    assert rep_a.achieved_angle_deg is not None
+    assert abs(rep_a.achieved_angle_deg - (180.0 - sim_a.angle_deg)) <= 1.2
+    hit_a = landing_x(rep_a.achieved_angle_deg, rep_a.planned_force or 0.0, 0.0, 2.0, params)
+    assert hit_a is not None and abs(hit_a[0] - 7.3) <= 0.35
+
+    # Scenario B: facing enemy right on steep downhill slope [5°..31°], hill blocks low shots ->
+    # probe flips left ONCE to [88°..118°], unlocks clean reverse high-lob over the hill!
+    mask_hill = np.zeros((198, 318), dtype=bool)
+    mask_hill[145:192, 20:290] = True
+    mask_hill[95:146, 120:145] = True  # Mid-height hill blocking all [5°..31°] low shots, cleared by 65°..82° lob!
+    det_hill = FrameDetection(
+        self_dot=DotCandidate(x=75.0, y=140.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=185.0, y=140.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=mask_hill,
+        terrain_scale=1.0,
+        dx=7.3,
+        dy=0.0,
+        facing=1,
+        wind_dir=0,
+        wind_mag=0.0,
+        pass_visible=True,
+    )
+    sim_b = _ReverseDialSimDriver(init_facing="right", right_sector=(5.0, 31.0), left_sector=(88.0, 118.0), init_ang=22.0)
+    ex_b = BallisticTurnExecutor(
+        driver=sim_b,  # type: ignore[arg-type]
+        params=params,
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(use_ultimate=False, allow_slope_walk=False, allow_flight_escape=False, step_delay_s=0.01),
+    )
+    rep_b = ex_b.execute_turn(sim_b.capture_frame(), det_hill, match_team="red")
+    assert rep_b.fired is True
+    assert rep_b.reverse_facing is True
+    assert sim_b.facing == "left"
+    assert sim_b.turn_flips == 1
+    assert sim_b.angle_deg > 92.0
+    assert rep_b.telemetry["plan"]["is_dig_shot"] is False
+
+
+def test_flight_escape_v291_refuses_high_ground_breakable_cover_and_steep_shoulder_while_escaping_deep_pit():
+    """Verify v2.9.1 flight trigger & landing-pad safety hardening:
+    1. High ground (`dy=-0.6`) behind ordinary breakable cover -> MUST NOT fly (attack/22 instead!).
+    2. Steep cliff shoulder landing pad (~42° slope) -> `_trace_flight_landing` strictly REJECTS it!
+    3. Deep narrow pit (`dy=+6.2`) with 2px closing-artifact bridge at pit mouth -> `pit_escape=True`
+       clears the pit mouth and lands safely on the flat high plateau!
+    """
+    from tests.test_ballistic_ai_phase3 import _SimulatedBallisticBattleDriver
+    from tnt_calc.battle_learning import _trace_flight_landing
+
+    params = PhysicsParams()
+
+    # 1. High ground (`dy=-0.6`) with ordinary breakable cover (not indestructible) -> NO flight!
+    mask_hi = np.zeros((198, 318), dtype=bool)
+    mask_hi[110:192, 30:290] = True
+    mask_hi[45:112, 125:165] = True  # Thick ordinary breakable cover (~2.7u)
+    det_hi = FrameDetection(
+        self_dot=DotCandidate(x=75.0, y=106.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=220.0, y=115.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=mask_hi,
+        terrain_scale=1.0,
+        dx=9.6,
+        dy=-0.6,
+        facing=1,
+        wind_dir=0,
+        wind_mag=0.0,
+        pass_visible=True,
+    )
+    sim_hi = _SimulatedBallisticBattleDriver(stamina=240)
+    sim_hi.facing = "right"
+    sim_hi.sector_min_deg, sim_hi.sector_max_deg, sim_hi.angle_deg = 30.0, 62.0, 42.0
+    sim_hi.rage_ready = False
+
+    orig_cap = sim_hi.capture_frame
+
+    def _cap_with_flight() -> np.ndarray:
+        f = orig_cap()
+        _paint_flight_button(f, lit=True)
+        return f
+
+    sim_hi.capture_frame = _cap_with_flight  # type: ignore[method-assign]
+    ex_hi = BallisticTurnExecutor(
+        driver=sim_hi,  # type: ignore[arg-type]
+        params=params,
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(use_ultimate=False, allow_slope_walk=False, allow_flight_escape=True, step_delay_s=0.01),
+    )
+    rep_hi = ex_hi.execute_turn(sim_hi.capture_frame(), det_hi, match_team="red")
+    assert rep_hi.fired is True
+    assert rep_hi.flight_used is False  # Stays on high ground and digs/attacks!
+
+    # 2. Steep ~45° shoulder slope landing pad -> REJECTED by slope flatness guard!
+    mask_slope = np.zeros((198, 318), dtype=bool)
+    mask_slope[148:192, 40:95] = True  # Launch pad
+    for x_col in range(110, 220):
+        surf_y = min(190, 90 + (x_col - 110))  # 45° sheer cliff slope!
+        mask_slope[surf_y:192, x_col] = True
+    det_slope = FrameDetection(
+        self_dot=DotCandidate(x=68.0, y=144.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=248.0, y=144.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=mask_slope,
+        terrain_scale=1.0,
+        dx=12.0,
+        dy=0.0,
+        facing=1,
+    )
+    fp = get_flight_physics_params(12.0)
+    slope_hits = [
+        _trace_flight_landing(det_slope, angle_deg=float(a), force=float(f), facing_sign=1, flight_params=fp, ppu_x=15.0, ppu_y=15.0)
+        for a in range(35, 76, 5)
+        for f in (26, 32, 38, 44, 50)
+    ]
+    assert all(h is None for h in slope_hits)
+
+    # 3. Deep pit with thin closing-artifact bridge at pit mouth (`t > 0.28s`, `rise_u ≈ 2.2`):
+    #    - `pit_escape=False` rejects it (`None`);
+    #    - `pit_escape=True` clears the thin pit-mouth artifact onto the flat high plateau;
+    #    - A genuinely thick solid roof (`>= 4` climb samples) is STILL rejected even with `pit_escape=True`!
+    mask_pit = np.zeros((198, 318), dtype=bool)
+    mask_pit[165:192, 55:115] = True   # Deep pit floor
+    mask_pit[118:131, 70:120] = True   # Thin pit-mouth bridge (`rise_u ≈ 2.0..2.8`, 1-2 climb samples)
+    mask_pit[110:192, 130:275] = True  # Wide flat safe high plateau!
+    det_pit = FrameDetection(
+        self_dot=DotCandidate(x=80.0, y=161.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=245.0, y=106.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=mask_pit,
+        terrain_scale=1.0,
+        dx=11.0,
+        dy=+3.7,
+        facing=1,
+    )
+    esc_no_grace = plan_flight_escape(
+        det=det_pit, wind_eff=0.0, a_lo=62, a_hi=74, req_facing_sign=1, attack_params=params, pit_escape=False
+    )
+    esc_with_grace = plan_flight_escape(
+        det=det_pit, wind_eff=0.0, a_lo=62, a_hi=74, req_facing_sign=1, attack_params=params, pit_escape=True, allow_elev_escape=True
+    )
+    assert esc_no_grace is None
+    assert esc_with_grace is not None
+    assert esc_with_grace.land_xy_orig[0] >= 135.0
+    assert esc_with_grace.land_xy_orig[1] <= 115.0
+
+    # Genuine thick solid overhead roof MUST still be rejected even with `pit_escape=True`!
+    mask_roof = mask_pit.copy()
+    mask_roof[70:136, 60:128] = True
+    det_roof = FrameDetection(
+        self_dot=det_pit.self_dot,
+        enemy_dot=det_pit.enemy_dot,
+        box_width=det_pit.box_width,
+        box_height=det_pit.box_height,
+        viewport_aspect=det_pit.viewport_aspect,
+        minimap_bounds=det_pit.minimap_bounds,
+        terrain_mask=mask_roof,
+        terrain_scale=1.0,
+        dx=11.0,
+        dy=+3.7,
+        facing=1,
+    )
+    assert plan_flight_escape(
+        det=det_roof, wind_eff=0.0, a_lo=62, a_hi=74, req_facing_sign=1, attack_params=params, pit_escape=True, allow_elev_escape=True
+    ) is None

@@ -503,11 +503,15 @@ def _trace_flight_landing(
     flight_params: PhysicsParams,
     ppu_x: float,
     ppu_y: float,
+    pit_escape: bool = False,
 ) -> Optional[Tuple[float, float, float]]:
-    """Trace wind-immune TNT flight arc on `det.terrain_mask` and verify cliff-safe landing pad.
+    """Trace wind-immune TNT flight arc on `det.terrain_mask` and verify thick, gentle-slope, cliff-free landing pad.
 
     Returns `(land_x_orig, land_y_orig, dist_units)` ONLY if the character lands safely from above
-    (`vy < 0`) onto thick, cliff-free solid ground well inside the minimap edges; else `None`!
+    (`vy < 0`) onto thick, gentle-slope, cliff-free solid ground well inside the minimap edges; else `None`!
+    When `pit_escape=True` and launching steeply upward (`>= 58°`) out of a blasted pit shaft, tolerates
+    up to 3 consecutive solid samples of morphological-closing artifact right above the pit mouth while
+    still rejecting real thick ceilings (`>= 4` consecutive solid samples).
     """
     mask = det.terrain_mask
     if mask is None or det.self_dot is None or det.minimap_bounds is None:
@@ -532,6 +536,8 @@ def _trace_flight_landing(
     max_t = 18.0
     prev_t = 0.0
     t = dt
+    climb_solid_streak = 0
+    climb_solid_total = 0
     while t <= max_t:
         x_u, y_u = position_at(t, angle_deg, force, 0.0, flight_params)
         mx = sx + float(facing_sign) * x_u * ppu_x
@@ -554,6 +560,24 @@ def _trace_flight_landing(
                 # Must be descending (`vy < 0`) so we land ON TOP of ground, never slamming into a roof/wall!
                 _, vy = velocity_at(t, angle_deg, force, 0.0, flight_params)
                 if vy >= -0.05:
+                    # Deep-pit vertical takeoff grace: narrow blasted pit mouths often get bridged by 1-3px
+                    # morphological closing right above `self_dot`. Tolerate <=3 consecutive solid samples
+                    # during steep upward takeoff (`>= 58°`, within 2.8u of launch pit), while rejecting real roofs!
+                    rise_u = (sy - my) / max(1e-3, ppu_y)
+                    horiz_u = abs(mx - sx) / max(1e-3, ppu_x)
+                    if (
+                        pit_escape
+                        and angle_deg >= 58.0
+                        and vy > 0.15
+                        and 0.0 <= rise_u <= 2.8
+                        and horiz_u <= 2.0
+                    ):
+                        climb_solid_streak += 1
+                        climb_solid_total += 1
+                        if climb_solid_streak <= 3 and climb_solid_total <= 4:
+                            prev_t = t
+                            t += dt
+                            continue
                     return None
                 # Refine impact point to surface pixel by stepping back slightly
                 land_mx, land_my = mx, my
@@ -576,34 +600,57 @@ def _trace_flight_landing(
                 if dist_u < 2.2:
                     return None
 
-                # Verify thick solid floor underneath + clear headroom above + cliff-free left/right pad!
+                # Verify thick solid floor underneath + clear headroom above + wide gentle-slope cliff-free pad!
                 lcx = int(round(land_mx * sc))
                 lcy = int(round(land_my * sc))
                 head_h = max(6, int(round(8.0 * sc)))
                 if lcy - head_h < 0:
                     return None
                 # Headroom must be mostly open air (reject landing inside a solid wall or under a low roof)
-                if float(mask[lcy - head_h : max(lcy - 1, lcy - head_h + 1), max(0, lcx - 2) : min(W, lcx + 3)].mean()) > 0.20:
+                if float(mask[lcy - head_h : max(lcy - 1, lcy - head_h + 1), max(0, lcx - 2) : min(W, lcx + 3)].mean()) > 0.18:
                     return None
-                # Thick ground directly underneath (>= 5px solid depth so we never land on a tiny floating speck)
-                foot_d = max(5, int(round(6.0 * sc)))
+                # Thick ground directly underneath (>= 8px solid depth & >= 78% solid so thin specks/shoulders fail)
+                foot_d = max(7, int(round(8.0 * sc)))
                 if lcy + foot_d >= H:
                     return None
-                if float(mask[lcy : lcy + foot_d, max(0, lcx - 2) : min(W, lcx + 3)].mean()) < 0.72:
+                if float(mask[lcy : lcy + foot_d, max(0, lcx - 3) : min(W, lcx + 4)].mean()) < 0.78:
                     return None
-                # Cliff-free lateral pad check (±5px left & right must have solid ground within ±5px vertically)
-                pad_w = max(4, int(round(5.0 * sc)))
+                # Wide cliff-free lateral pad check (±7px left & right must have >=92% continuous solid ground)
+                pad_w = max(6, int(round(7.0 * sc)))
                 if lcx - pad_w < 1 or lcx + pad_w >= W - 1:
                     return None
-                y_pad_lo = max(0, lcy - max(3, int(round(4.0 * sc))))
-                y_pad_hi = min(H, lcy + max(6, int(round(8.0 * sc))))
+                y_pad_lo = max(0, lcy - max(4, int(round(5.0 * sc))))
+                y_pad_hi = min(H, lcy + max(7, int(round(9.0 * sc))))
                 pad_strip = mask[y_pad_lo:y_pad_hi, lcx - pad_w : lcx + pad_w + 1]
-                if pad_strip.size == 0 or float(pad_strip.any(axis=0).mean()) < 0.90:
+                if pad_strip.size == 0 or float(pad_strip.any(axis=0).mean()) < 0.92:
+                    return None
+
+                # Slope flatness guard: reject steep cliff shoulders (e.g. sloping statue arm/head) where
+                # the character slides off into the pit right after touchdown!
+                def _flank_surface_y(col_indices: Sequence[int]) -> Optional[float]:
+                    ys: List[int] = []
+                    for col_x in col_indices:
+                        col_slice = mask[y_pad_lo:y_pad_hi, col_x]
+                        hits = np.where(col_slice)[0]
+                        if len(hits) > 0:
+                            ys.append(int(y_pad_lo + hits[0]))
+                    return float(np.median(ys)) if ys else None
+
+                left_y = _flank_surface_y(range(lcx - pad_w, min(lcx, lcx - pad_w + 3)))
+                right_y = _flank_surface_y(range(max(lcx + 1, lcx + pad_w - 2), lcx + pad_w + 1))
+                if left_y is None or right_y is None:
+                    return None
+                max_slope_dy = max(5.0, 6.0 * sc)
+                if abs(left_y - right_y) > max_slope_dy:
                     return None
 
                 # Place landed character dot slightly above the surface (matches minimap dot height)
                 stand_y_orig = land_my - max(1.5, 0.14 * ppu_y)
                 return (land_mx, stand_y_orig, dist_u)
+            else:
+                climb_solid_streak = 0
+        else:
+            climb_solid_streak = 0
         prev_t = t
         t += dt
 
@@ -621,12 +668,16 @@ def plan_flight_escape(
     indestructible_zones: Sequence[IndestructibleZone] = (),
     eval_landing_fn: Optional[Callable[[FrameDetection, float, float, float, int], Tuple[bool, float, Optional[int]]]] = None,
     min_improvement_score: float = 15.0,
+    pit_escape: bool = False,
+    allow_elev_escape: bool = False,
 ) -> Optional[FlightEscapePlan]:
     """Search for a 100%-cliff-safe TNT Flight relocation that escapes an indestructible/trapped spot.
 
     Uses the Q7-calibrated wind-immune TNT Flight Skill model (`FLIGHT_V_SCALE_BASE`, `FLIGHT_DRAG_BASE`).
-    Only approves takeoff when a verified thick, cliff-free landing pad clearly unlocks a better firing
-    solution (especially an unobstructed attack bypassing indestructible obstacles or overhead ceilings).
+    Only approves takeoff when a verified thick, gentle-slope, cliff-free landing pad either:
+    - Unlocks a clean unobstructed follow-up attack (`unlocks_clean_attack == True`), OR
+    - (Strictly when `allow_elev_escape=True`) climbs cleanly to high ground (`>= 2.2` units upward)
+      with substantially improved firing geometry (never retreating backwards onto a worse spot!).
     """
     if (
         det is None
@@ -655,19 +706,20 @@ def plan_flight_escape(
     ex, ey = float(det.enemy_dot.x), float(det.enemy_dot.y)
     cur_dx = float(det.dx) if det.dx is not None else abs(ex - det.self_dot.x) / max(1e-3, ppu_x)
 
-    # Search angles strictly inside the currently reachable weapon sector `[a_lo, a_hi]` (prefer 32°..78°)
+    # Search angles strictly inside the currently reachable weapon sector `[a_lo, a_hi]`
     ang_lo = max(18, int(a_lo))
-    ang_hi = min(82, int(a_hi))
+    ang_hi = min(84 if pit_escape else 82, int(a_hi))
     if ang_lo > ang_hi:
         return None
 
-    cand_angles = list(range(ang_lo, ang_hi + 1, 4))
+    ang_step = 3 if pit_escape else 4
+    cand_angles = list(range(ang_lo, ang_hi + 1, ang_step))
     if ang_hi not in cand_angles:
         cand_angles.append(ang_hi)
     cand_forces = [20.0, 26.0, 32.0, 38.0, 44.0, 50.0, 58.0, 66.0, 74.0, 82.0]
 
     best_plan: Optional[FlightEscapePlan] = None
-    # Prioritize flying toward enemy side (or backing up if enemy side is walled off)
+    # Prioritize flying toward enemy side (or backing up ONLY if it unlocks clean attack / high-ground pit escape)
     facing_candidates = [int(req_facing_sign), -int(req_facing_sign)]
 
     for f_sign in facing_candidates:
@@ -682,14 +734,16 @@ def plan_flight_escape(
                     flight_params=flight_params,
                     ppu_x=ppu_x,
                     ppu_y=ppu_y,
+                    pit_escape=pit_escape,
                 )
                 if land is None:
                     continue
                 lx, ly, fly_dist_u = land
-                # Avoid landing directly on top of the enemy (< 1.5 units) where self-blast risk is high
+                # Avoid landing directly on top of the enemy (< 1.6 units) where self-blast risk is high
                 new_dx_px = ex - lx
                 new_dx = abs(new_dx_px) / max(1e-3, ppu_x)
                 new_dy = (ly - ey) / max(1e-3, ppu_y)
+                climb_u = (float(det.self_dot.y) - ly) / max(1e-3, ppu_y)
                 if new_dx < 1.6:
                     continue
                 land_norm = minimap_point_to_norm((lx, ly), det.minimap_bounds)
@@ -718,16 +772,30 @@ def plan_flight_escape(
                     unlocks_clean, attack_quality, post_ang = eval_landing_fn(
                         det_land, new_dx, new_dy, new_wind_eff, new_facing_sign
                     )
+                    # Strict landing-value gate:
+                    # - Unobstructed clean follow-up shot (`unlocks_clean=True`) is always eligible.
+                    # - Otherwise ONLY accept if `allow_elev_escape=True` AND we genuinely climb to
+                    #   high ground (`>= 2.2u` upward) AND post-landing attack quality is strongly positive.
+                    if not unlocks_clean:
+                        if not (allow_elev_escape and climb_u >= 2.2 and attack_quality >= 16.0):
+                            continue
                 else:
                     # Fallback heuristic when no attack evaluator is passed: prefer closing distance & high ground
-                    attack_quality = max(0.0, (cur_dx - new_dx) * 2.5) + max(0.0, (det.self_dot.y - ly) / max(1e-3, ppu_y) * 2.0)
+                    attack_quality = max(0.0, (cur_dx - new_dx) * 2.5) + max(0.0, climb_u * 2.0)
 
-                # Total score favors clean unobstructed follow-up attack, safe mid-range, & same-facing takeoff
-                score = attack_quality
+                # Backward-facing flight safety gate: never fly AWAY from the enemy unless landing
+                # directly unlocks a clean unobstructed shot (or climbs straight out of a deep pit
+                # >= 2.5u upward without retreating far from the enemy)!
+                if f_sign != req_facing_sign and not unlocks_clean:
+                    if not (allow_elev_escape and climb_u >= 2.5 and new_dx <= cur_dx + 3.0):
+                        continue
+
+                # Total score favors clean unobstructed follow-up attack, high-ground climb, safe mid-range, & same-facing takeoff
+                score = attack_quality + max(0.0, climb_u * 1.8)
                 if unlocks_clean:
                     score += 40.0
                 if f_sign == req_facing_sign:
-                    score += 4.0  # No extra facing flip needed before takeoff
+                    score += 5.0  # No extra facing flip needed before takeoff
                 if 3.5 <= new_dx <= 14.0:
                     score += 6.0  # Comfortable high-accuracy PvP firing distance
                 # Slight preference for moderate forces (safer against ±1.5 force charging jitter)
@@ -744,7 +812,7 @@ def plan_flight_escape(
                         unlocks_clean_attack=bool(unlocks_clean),
                         post_land_angle_deg=post_ang,
                         score=round(float(score), 2),
-                        reason="落地解锁无障碍直击" if unlocks_clean else "落地绕离死角/拉近有效射程",
+                        reason="落地解锁无障碍直击" if unlocks_clean else f"深坑爬高 +{climb_u:.1f}距脱困",
                     )
 
     return best_plan
