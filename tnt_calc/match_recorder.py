@@ -827,6 +827,7 @@ class MatchRecorder:
     SESSION_STATIC_HOLD_S = 10.0
     SHOT_BURST_WINDOW_S = 6.0
     INPUT_BURST_WINDOW_S = 3.5
+    INPUT_SCREEN_MIN_INTERVAL_S = 0.25
     TURN_START_BURST_S = 3.0
     POST_MATCH_BURST_S = 15.0
     MATCH_OPEN_BURST_S = 2.5
@@ -939,6 +940,7 @@ class MatchRecorder:
         self._session_matches: List[str] = []
         self._session_last_scene: Optional[str] = None
         self._session_last_screen_ts: float = -999.0
+        self._session_last_input_screen_ts: float = -999.0
         self._session_last_motion_ts: float = 0.0
         self._session_last_no_win_ts: float = -999.0
         self._session_burst_until_ts: float = 0.0
@@ -1046,6 +1048,7 @@ class MatchRecorder:
         self._session_matches = []
         self._session_last_scene = None
         self._session_last_screen_ts = -999.0
+        self._session_last_input_screen_ts = -999.0
         self._session_last_motion_ts = t_now
         self._session_last_no_win_ts = -999.0
         self._session_burst_until_ts = t_now + 2.0
@@ -1162,6 +1165,12 @@ class MatchRecorder:
     ) -> Optional[str]:
         if not self._session_active or self._session_screens_dir is None:
             return None
+        if self.max_session_screens is not None:
+            # Absolute per-segment hard cap (1.5x soft rotation threshold) so even a deferred
+            # mid-battle rotation or high-frequency auto-clicker burst can never bloat one segment.
+            hard_cap = max(self.max_session_screens + 2, int(round(self.max_session_screens * 1.5)))
+            if self._session_screen_count >= hard_cap:
+                return None
         idx = self._session_screen_count + 1
         safe_tag = "".join(c if (c.isalnum() or c in ("_", "-")) else "_" for c in tag)[:36] or "frame"
         fname = f"scr_{idx:06d}_{safe_tag}.jpg"
@@ -1460,6 +1469,10 @@ class MatchRecorder:
         if not self.enabled or not self._session_active:
             return None
         t_now = time.monotonic() if now is None else now
+        if not self._active:
+            self._maybe_rotate_session(t_now, region=region)
+            if not self._session_active:
+                return None
         self._trigger_session_burst(t_now, self.INPUT_BURST_WINDOW_S)
 
         vw_vh: Optional[Tuple[int, int]] = None
@@ -1484,7 +1497,7 @@ class MatchRecorder:
             power_mark = pm
 
         scr_rel: Optional[str] = None
-        if full_u8 is not None:
+        if full_u8 is not None and (t_now - self._session_last_input_screen_ts) >= self.INPUT_SCREEN_MIN_INTERVAL_S:
             if button is not None:
                 tag = f"{input_type}_{button}"
             elif key is not None:
@@ -1494,6 +1507,7 @@ class MatchRecorder:
             scr_rel = self._save_session_screen_async(full_u8=full_u8, tag=tag, droppable=False)
             if scr_rel is not None:
                 self._session_last_screen_ts = t_now
+                self._session_last_input_screen_ts = t_now
 
         self._session_input_events += 1
         my_turn = self._my_turn_active if self._active else bool(pass_visible)
@@ -2009,8 +2023,18 @@ class MatchRecorder:
         )
         if not self._active:
             if not is_battle_signal:
-                # Still record into continuous session if one is active!
+                # Still record into continuous session if one is active — and check rotation so a
+                # stuck `in_battle=True` screen without minimap box/dots can NEVER bypass rotation!
                 if self._session_active:
+                    self._maybe_rotate_session(
+                        t_now,
+                        window_label=window_label,
+                        region=region,
+                        profile_name=profile_name,
+                        params=params,
+                    )
+                    if not self._session_active:
+                        return
                     self._record_battle_session_tick(
                         t_now=t_now,
                         det=smooth_det,

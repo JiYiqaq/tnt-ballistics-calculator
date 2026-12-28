@@ -765,3 +765,130 @@ def test_disk_safety_fuses_phantom_battle_cap_auto_frame_cap_index_trim_and_glob
     assert not m_old.exists()
     assert not s_mid.exists()
     assert a_new.is_dir()
+
+
+def test_redteam_edge_cases_battle_wait_rotation_session_hard_cap_and_autoclicker_throttle(tmp_path: Path):
+    """Verify the final 2 red-team edge cases are completely sealed:
+    1. `record_frame(in_battle=True)` with `is_battle_signal=False` (no minimap box/dots) MUST still rotate
+       sessions and prune old segments instead of bypassing rotation forever.
+    2. Even while an active match defers rotation, `_save_session_screen_async` enforces an absolute 1.5x
+       hard screenshot ceiling (`max_session_screens=6` -> `<= 9`).
+    3. Rapid auto-clicker input spam (10 clicks/sec) throttles input snapshot JPGs to >=0.25s intervals
+       while still logging every click to `input_events.jsonl`.
+    """
+    _app()
+    mm = np.full((60, 100, 3), 0.3, dtype=np.float32)
+    wi = np.full((30, 50, 3), 0.4, dtype=np.float32)
+    full = np.full((180, 320, 3), 85, dtype=np.uint8)
+    empty_det = FrameDetection(scene="battle")  # No box_rect, no dots -> is_battle_signal=False!
+
+    # 1. `in_battle=True` + `is_battle_signal=False` bypass must still rotate & prune!
+    logs_a = tmp_path / "bypass_logs"
+    rec_a = MatchRecorder(
+        base_dir=logs_a,
+        enabled=True,
+        max_matches=5,
+        max_sessions=2,
+        max_session_duration_s=1800.0,
+        max_session_screens=3,
+        async_write=False,
+    )
+    s0 = rec_a.begin_session(now=0.0, window_label="雷电模拟器", profile_name="默认", params=PhysicsParams())
+    assert s0 is not None
+    seen = [s0]
+    for i in range(18):
+        rec_a.record_frame(
+            now=1.0 + i * 0.6,
+            mm_rgb=mm,
+            wind_rgb=wi,
+            pass_rgb=None,
+            raw_det=empty_det,
+            smooth_det=empty_det,
+            recs=[],
+            self_team="blue",
+            team_src="auto1",
+            hud_status="◐ 假战斗等待",
+            window_label="雷电模拟器",
+            region=(0, 0, 320, 180),
+            profile_name="默认",
+            params=PhysicsParams(),
+            frame_ms=6.0,
+            in_battle=True,
+            full_u8=full,
+        )
+        if rec_a.current_session_dir != seen[-1]:
+            seen.append(rec_a.current_session_dir)
+    rec_a.close(reason="stopped", now=20.0)
+    assert len(seen) >= 4, f"Expected multiple rotations on battle_wait bypass, got {len(seen)}"
+    assert len(list((logs_a / "sessions").glob("session_*"))) == 2
+
+    # 2. Active-match deferred rotation still respects 1.5x absolute per-segment hard screenshot cap
+    logs_b = tmp_path / "hardcap_logs"
+    rec_b = MatchRecorder(
+        base_dir=logs_b,
+        enabled=True,
+        max_matches=5,
+        max_sessions=2,
+        max_session_screens=6,  # hard_cap = 9
+        async_write=False,
+    )
+    s_b = rec_b.begin_session(now=0.0, window_label="雷电模拟器", profile_name="默认", params=PhysicsParams())
+    assert s_b is not None
+    det_b = FrameDetection(
+        scene="battle",
+        box_rect=(10.0, 10.0, 60.0, 40.0),
+        box_color="green",
+        box_width=50.0,
+        self_dot=DotCandidate(20.0, 25.0, 6.0, 0.9),
+        enemy_dot=DotCandidate(55.0, 25.0, 6.0, 0.9),
+        dx=10.0,
+        dy=0.0,
+    )
+    for k in range(20):
+        rec_b.record_frame(
+            now=3.0 + k * 0.6,
+            mm_rgb=mm,
+            wind_rgb=wi,
+            pass_rgb=None,
+            raw_det=det_b,
+            smooth_det=det_b,
+            recs=[],
+            self_team="blue",
+            team_src="auto2",
+            hud_status="● 10.0距",
+            window_label="雷电模拟器",
+            region=(0, 0, 320, 180),
+            profile_name="默认",
+            params=PhysicsParams(),
+            frame_ms=8.0,
+            in_battle=True,
+            full_u8=full,
+        )
+    assert rec_b.current_session_dir == s_b
+    assert rec_b._session_screen_count == 9
+    assert len(list((s_b / "screens").glob("*.jpg"))) == 9
+    rec_b.close(reason="stopped", now=30.0)
+
+    # 3. High-frequency auto-clicker (10 clicks/sec for 1.0s) throttles JPG snapshots while logging every click
+    logs_c = tmp_path / "click_logs"
+    rec_c = MatchRecorder(base_dir=logs_c, enabled=True, async_write=False)
+    s_c = rec_c.begin_session(now=0.0, window_label="雷电模拟器", profile_name="默认", params=PhysicsParams())
+    assert s_c is not None
+    for idx in range(10):
+        rec_c.record_input_event(
+            input_type="mouse_down",
+            now=5.0 + idx * 0.10,
+            button="left",
+            rx=0.5,
+            ry=0.5,
+            scene="lobby",
+            in_battle=False,
+            full_u8=full,
+            region=(0, 0, 320, 180),
+        )
+    rec_c.close(reason="stopped", now=7.0)
+    # 10 clicks at 0.10s spacing with 0.25s snapshot throttle -> only 3-4 JPGs saved, all 10 logged!
+    saved_cnt = len(list((s_c / "screens").glob("*.jpg")))
+    assert 3 <= saved_cnt <= 4, f"Expected 3-4 throttled click snapshots, got {saved_cnt}"
+    tl_lines = [ln for ln in (s_c / "input_events.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(tl_lines) == 10
