@@ -130,8 +130,10 @@ class AutoFarmConfig:
     combat_mode: str = "sniper_farm"      # "sniper_farm" (神枪手+血杯自伤速刷) | "ballistic_ai" (全程真弹道AI强杀)
     ballistic_tactic: str = "smart_siege" # "smart_siege" (智能越障+连发破掩体) | "high_lob" (高抛吊射压制优先)
     ballistic_allow_slope_walk: bool = True  # Auto-adjust left/right onto nearby slopes when flat weapon sector cannot hit
+    ballistic_allow_flight_escape: bool = True  # Auto-use TNT Flight skill to escape indestructible obstacles / trapped ledges
     ballistic_all_in_props: bool = True   # Auto-stack +2 / 43% / ×3 burst props within available stamina
     ballistic_use_ultimate: bool = True   # Auto-activate glowing Ultimate (必杀) when Rage is full
+    ballistic_ult_pierces_terrain: bool = False  # True = weapon Ultimate pierces/ignores obstacles (fire Ult directly)
     power_ms_per_force: float = 51.25     # Empirically fitted 51.25 ms/力 on 101 Q7 live shots, online self-calibrated
     power_offset_ms: float = 160.0        # Empirically fitted +160ms touch-down startup compensation
     auto_start_in_room: bool = True       # Automatically tap orange '开始游戏' when waiting in room
@@ -164,6 +166,9 @@ class AutoFarmStats:
     self_shots: int = 0
     pass_turns: int = 0
     ballistic_shots: int = 0
+    ballistic_hits: int = 0
+    ballistic_evaluated: int = 0
+    flight_escapes: int = 0
     popups_dismissed: int = 0
     last_power_mark: Optional[float] = None
     last_target_norm: Optional[Tuple[float, float]] = None
@@ -828,6 +833,10 @@ class SniperAutoFarmer:
             max_frames_per_match=(0 if dev_unlim else DEFAULT_MAX_FRAMES_PER_AUTO_MATCH),
             max_total_mb=(None if dev_unlim else DEFAULT_MAX_TOTAL_LOG_MB),
         )
+        from .battle_learning import BattleMemoryStore
+
+        mem_path = (self.debug_dir.parent / "battle_memory.json") if self.debug_dir is not None else None
+        self._battle_memory_store = BattleMemoryStore(mem_path)
 
         # Per-match state
         self._in_match: bool = False
@@ -1869,8 +1878,10 @@ class SniperAutoFarmer:
             turn_cfg=BallisticTurnConfig(
                 use_all_in_props=self.config.ballistic_all_in_props,
                 use_ultimate=self.config.ballistic_use_ultimate,
+                ult_pierces_terrain=self.config.ballistic_ult_pierces_terrain,
                 tactic_style=self.config.ballistic_tactic,
                 allow_slope_walk=self.config.ballistic_allow_slope_walk,
+                allow_flight_escape=self.config.ballistic_allow_flight_escape,
                 known_weapon_span_deg=known_span,
             ),
             stop_event=self._stop_event,
@@ -1878,6 +1889,7 @@ class SniperAutoFarmer:
             on_state=self._set_state,
             on_frame=self._emit_frame,
             analyze_fn=lambda f: self._analyze_battle_frame(f)[1],
+            memory_store=self._battle_memory_store,
         )
         rep = executor.execute_turn(
             frame,
@@ -1885,6 +1897,11 @@ class SniperAutoFarmer:
             match_team=self._match_team,
             match_memory=self._ballistic_match_memory,
         )
+        if rep.prev_shot_outcome == "hit":
+            self.stats.ballistic_evaluated += 1
+            self.stats.ballistic_hits += 1
+        elif rep.prev_shot_outcome in ("indestructible_detected", "invisible_obstacle"):
+            self.stats.ballistic_evaluated += 1
         if executor.observed_weapon_span_deg is not None:
             self._known_weapon_span_deg = executor.observed_weapon_span_deg
         self._match_recorder.record_ballistic_turn(
@@ -1894,13 +1911,18 @@ class SniperAutoFarmer:
             post_shot_frame=rep.post_shot_frame,
         )
         if rep.fired:
-            self.stats.ballistic_shots += 1
+            if rep.flight_used:
+                self.stats.flight_escapes += 1
+            else:
+                self.stats.ballistic_shots += 1
             if rep.actual_power_mark is not None:
                 self.stats.last_power_mark = rep.actual_power_mark
             # Anchor frozen countdown signature on the ACTUAL post-shot frame (never the stale pre-turn
-            # frame 5-8s earlier!), and wait longer for Ultimate cutscenes and double `+2` (5-shell) volleys!
+            # frame 5-8s earlier!), and wait longer for Ultimate cutscenes, flight animations, and 5-shell volleys!
             n_extra = rep.props_used.count("+2连发")
-            if rep.ultimate_used:
+            if rep.flight_used:
+                wait_s, max_wait_s = 4.2, 10.5
+            elif rep.ultimate_used:
                 wait_s, max_wait_s = 6.5, 14.5
             elif n_extra >= 2:
                 wait_s, max_wait_s = 5.5, 13.0
@@ -2066,8 +2088,10 @@ class SniperAutoFarmer:
                                 "afk_turn_action": str(self.config.afk_turn_action),
                                 "ballistic_tactic": str(self.config.ballistic_tactic),
                                 "ballistic_allow_slope_walk": bool(self.config.ballistic_allow_slope_walk),
+                                "ballistic_allow_flight_escape": bool(self.config.ballistic_allow_flight_escape),
                                 "ballistic_all_in_props": bool(self.config.ballistic_all_in_props),
                                 "ballistic_use_ultimate": bool(self.config.ballistic_use_ultimate),
+                                "ballistic_ult_pierces_terrain": bool(self.config.ballistic_ult_pierces_terrain),
                                 "units_per_screen": float(self.config.units_per_screen),
                             },
                             first_frame=frame,

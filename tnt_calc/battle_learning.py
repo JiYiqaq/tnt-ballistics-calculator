@@ -1,0 +1,750 @@
+# -*- coding: utf-8 -*-
+"""Online battle learning, indestructible-obstacle memory & TNT flight escape engine (v2.9.0).
+
+Pure NumPy + standard library (zero PIL/scipy/torch runtime dependencies):
+1. **TNT Flight Physics (`get_flight_physics_params`)**: Empirically fitted from 6 live Q7 flights
+   spanning 36°–80° and strong winds (-8.9..+9.5): wind-immune (`wind_accel=0.0`), RMSE = 0.125 units.
+2. **Post-Shot Outcome Observation (`evaluate_previous_shot`)**: Compares enemy HP bar fraction from
+   BattleInfo between turn N and turn N+1 (zero extra turn delay):
+   - Confirms hits (`hp_drop >= 0.012`).
+   - Detects **indestructible obstacles**: when a dig/breach shot yields 0 enemy damage AND the minimap
+     terrain density around the predicted impact point remains intact (no crater blasted), marks the
+     zone as indestructible both for the current match and in the persistent cross-match map store.
+   - Detects **invisible/unmapped obstacles**: when a supposedly unobstructed shot yields 0 enemy
+     damage, blacklists that `±4°` angle band from the same firing spot so the AI immediately pivots
+     to another trajectory instead of repeating 0-damage shots.
+3. **Cross-Match Map Fingerprint Store (`BattleMemoryStore`)**: Bounded (`<= 60` maps, `<= 8` zones/map,
+   `< 32 KB` JSON) local store remembering confirmed indestructible obstacles across matches without
+   storing any player names, accounts, or personal data.
+4. **Safe TNT Flight Escape (`plan_flight_escape`)**: When trapped behind an indestructible obstacle,
+   overhead ceiling, or hopeless out-of-range pit, searches wind-immune TNT flight arcs strictly onto
+   verified thick, cliff-free landing pads where a clean follow-up attack is unlocked.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import threading
+import time
+from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from .hud_detectors import detect_battle_info_rows
+from .physics import PhysicsParams, position_at, velocity_at
+from .vision import DotCandidate, FrameDetection
+
+# Empirically fitted Q7 TNT Flight Skill physics (6 live flights, 36°..80°, wind -8.9..+9.5):
+# - Wind-immune (`wind_accel = 0.0`)
+# - Clean 2-parameter air-drag parabola (`v_scale = 0.095386`, `drag = 0.108171`, `RMSE = 0.125 units`)
+FLIGHT_V_SCALE_BASE: float = 0.095386
+FLIGHT_DRAG_BASE: float = 0.108171
+FLIGHT_REF_UNITS_PER_SCREEN: float = 12.0
+
+_FP_W: int = 16
+_FP_H: int = 10
+_FP_BITS: int = _FP_W * _FP_H  # 160 bits
+_MAX_STORE_MAPS: int = 60
+_MAX_ZONES_PER_MAP: int = 8
+
+
+def get_flight_physics_params(units_per_screen: float = 12.0) -> PhysicsParams:
+    """Return TNT Flight Skill physics scaled consistently to `units_per_screen` (always wind-immune)."""
+    u = float(units_per_screen) if units_per_screen and units_per_screen > 1.0 else FLIGHT_REF_UNITS_PER_SCREEN
+    ratio = u / FLIGHT_REF_UNITS_PER_SCREEN
+    sr = math.sqrt(max(0.25, ratio))
+    return PhysicsParams(
+        gravity=1.0,
+        v_scale=FLIGHT_V_SCALE_BASE * sr,
+        v_offset=0.0,
+        drag=FLIGHT_DRAG_BASE / sr,
+        x_offset=0.0,
+        wind_accel=0.0,  # TNT Flight skill is wind-immune!
+        units_per_screen=u,
+    )
+
+
+@dataclass
+class IndestructibleZone:
+    """Normalized minimap region confirmed (or suspected) to resist artillery destruction."""
+
+    nx: float  # [0..1] inside minimap_bounds
+    ny: float  # [0..1] inside minimap_bounds
+    radius: float = 0.055  # Normalized radius inside minimap_bounds
+    confirmations: int = 1
+    last_seen_ts: float = 0.0
+
+    def contains_norm(self, x_norm: float, y_norm: float, pad: float = 0.0) -> bool:
+        r = max(0.015, float(self.radius) + float(pad))
+        return math.hypot(float(x_norm) - float(self.nx), float(y_norm) - float(self.ny)) <= r
+
+
+@dataclass
+class BlockedAngleBand:
+    """In-match angle band blacklisted after an allegedly clean shot produced 0 enemy damage."""
+
+    angle_deg: float
+    half_width_deg: float
+    facing_sign: int
+    self_nx: float
+    self_ny: float
+    misses: int = 1
+
+    def matches(
+        self,
+        angle_deg: float,
+        facing_sign: int,
+        self_nx: Optional[float],
+        self_ny: Optional[float],
+    ) -> bool:
+        if int(facing_sign) != int(self.facing_sign):
+            return False
+        if abs(float(angle_deg) - float(self.angle_deg)) > float(self.half_width_deg):
+            return False
+        if self_nx is not None and self_ny is not None:
+            # Automatically expires if the character moved significantly (> ~1.8 units) away from the spot
+            if math.hypot(float(self_nx) - float(self.self_nx), float(self_ny) - float(self.self_ny)) > 0.095:
+                return False
+        return True
+
+
+@dataclass
+class ShotOutcomeSnapshot:
+    """Snapshot stored at fire time and resolved on our next turn with zero extra turn latency."""
+
+    turn_idx: int
+    angle_deg: float
+    force: float
+    dx: float
+    dy: float
+    wind_eff: float
+    facing_sign: int
+    was_dig_shot: bool
+    was_flight: bool
+    was_ultimate: bool
+    enemy_hp_before: Optional[float]
+    self_xy_norm: Optional[Tuple[float, float]]
+    hit_point_norm: Optional[Tuple[float, float]]
+    hit_patch_solid_ratio: Optional[float]
+    map_fingerprint: str = ""
+    flight_expected_norm: Optional[Tuple[float, float]] = None
+
+
+@dataclass
+class ShotEvaluationResult:
+    """Outcome summary returned when evaluating the previous shot on the following turn."""
+
+    outcome: str  # "hit" | "indestructible_detected" | "invisible_obstacle" | "flight_landed" | "unknown"
+    hp_drop: Optional[float] = None
+    summary: str = ""
+    new_zone: Optional[IndestructibleZone] = None
+    new_band: Optional[BlockedAngleBand] = None
+
+
+@dataclass
+class FlightEscapePlan:
+    """Verified safe TNT Flight Skill relocation shot."""
+
+    target_facing: str  # "left" | "right"
+    target_angle_deg: int
+    target_force: float
+    land_xy_orig: Tuple[float, float]
+    land_xy_norm: Tuple[float, float]
+    unlocks_clean_attack: bool
+    post_land_angle_deg: Optional[int]
+    score: float
+    reason: str = ""
+
+
+def minimap_point_to_norm(
+    pt_orig: Optional[Tuple[float, float]],
+    bounds: Optional[Tuple[int, int, int, int]],
+) -> Optional[Tuple[float, float]]:
+    if pt_orig is None or bounds is None:
+        return None
+    bx1, by1, bx2, by2 = bounds
+    bw = max(1.0, float(bx2 - bx1))
+    bh = max(1.0, float(by2 - by1))
+    nx = (float(pt_orig[0]) - float(bx1)) / bw
+    ny = (float(pt_orig[1]) - float(by1)) / bh
+    if not (-0.05 <= nx <= 1.05 and -0.05 <= ny <= 1.05):
+        return None
+    return (round(float(np.clip(nx, 0.0, 1.0)), 4), round(float(np.clip(ny, 0.0, 1.0)), 4))
+
+
+def measure_solid_ratio_at_norm(
+    det: Optional[FrameDetection],
+    pt_norm: Optional[Tuple[float, float]],
+    radius_px: int = 6,
+) -> Optional[float]:
+    """Measure fraction of solid pixels inside a small disk around `pt_norm` in `det.terrain_mask`."""
+    if det is None or det.terrain_mask is None or det.minimap_bounds is None or pt_norm is None:
+        return None
+    mask = det.terrain_mask
+    H, W = mask.shape
+    sc = float(det.terrain_scale or 1.0)
+    bx1, by1, bx2, by2 = det.minimap_bounds
+    cx = int(round((bx1 + float(pt_norm[0]) * max(1.0, float(bx2 - bx1))) * sc))
+    cy = int(round((by1 + float(pt_norm[1]) * max(1.0, float(by2 - by1))) * sc))
+    r = max(3, int(round(float(radius_px) * sc)))
+    y1, y2 = max(0, cy - r), min(H, cy + r + 1)
+    x1, x2 = max(0, cx - r), min(W, cx + r + 1)
+    if y2 <= y1 or x2 <= x1:
+        return None
+    patch = mask[y1:y2, x1:x2]
+    return float(patch.mean()) if patch.size > 0 else None
+
+
+def compute_minimap_fingerprint(det: Optional[FrameDetection]) -> str:
+    """Compute a 160-bit (40-hex-char) structural terrain fingerprint invariant to dots & viewport boxes."""
+    if det is None or det.terrain_mask is None or det.minimap_bounds is None:
+        return ""
+    mask = det.terrain_mask
+    H, W = mask.shape
+    sc = float(det.terrain_scale or 1.0)
+    bx1 = max(0, min(W - 1, int(round(det.minimap_bounds[0] * sc))))
+    by1 = max(0, min(H - 1, int(round(det.minimap_bounds[1] * sc))))
+    bx2 = max(bx1 + 4, min(W, int(round(det.minimap_bounds[2] * sc))))
+    by2 = max(by1 + 4, min(H, int(round(det.minimap_bounds[3] * sc))))
+    roi = mask[by1:by2, bx1:bx2]
+    if roi.size < 64:
+        return ""
+
+    # Block-average into (_FP_H, _FP_W) cells so small craters never flip the map identity
+    rh, rw = roi.shape
+    y_edges = np.linspace(0, rh, _FP_H + 1).astype(np.int32)
+    x_edges = np.linspace(0, rw, _FP_W + 1).astype(np.int32)
+    bits = 0
+    for r in range(_FP_H):
+        ya, yb = int(y_edges[r]), max(int(y_edges[r]) + 1, int(y_edges[r + 1]))
+        for c in range(_FP_W):
+            xa, xb = int(x_edges[c]), max(int(x_edges[c]) + 1, int(x_edges[c + 1]))
+            cell = roi[ya:yb, xa:xb]
+            bits = (bits << 1) | (1 if (cell.size > 0 and float(cell.mean()) >= 0.35) else 0)
+    return f"{bits:040x}"
+
+
+def fingerprint_hamming(fp_a: str, fp_b: str) -> int:
+    if not fp_a or not fp_b or len(fp_a) != len(fp_b):
+        return _FP_BITS
+    try:
+        return (int(fp_a, 16) ^ int(fp_b, 16)).bit_count()
+    except ValueError:
+        return _FP_BITS
+
+
+def read_enemy_hp_ratio(frame: Optional[np.ndarray], match_team: str) -> Optional[float]:
+    """Read total enemy team HP bar green fraction from top-right BattleInfo rows (1v1/2v2 safe)."""
+    if frame is None or match_team not in ("red", "blue"):
+        return None
+    enemy_team = "blue" if match_team == "red" else "red"
+    try:
+        rows = detect_battle_info_rows(frame)
+    except Exception:
+        return None
+    enemy_rows = [r for i, r in enumerate(rows) if i > 0 and r.team == enemy_team]
+    if not enemy_rows:
+        enemy_rows = [r for r in rows if r.team == enemy_team]
+    if not enemy_rows:
+        return None
+    return round(float(sum(max(0.0, float(r.hp_green_frac)) for r in enemy_rows)), 4)
+
+
+class BattleMemoryStore:
+    """Thread-safe bounded cross-match persistence for confirmed indestructible obstacle zones.
+
+    Stores ONLY structural map fingerprints and normalized obstacle coordinates (zero PII, zero
+    player/account names, strictly capped at <= 60 maps and <= 8 zones per map -> < 32 KB on disk).
+    """
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self._maps: Dict[str, Dict[str, Any]] = {}
+        if path is not None:
+            self.load()
+
+    def load(self) -> None:
+        if self.path is None or not self.path.exists():
+            return
+        with self._lock:
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                maps = raw.get("maps", {})
+                if isinstance(maps, dict):
+                    self._maps = {str(k): v for k, v in list(maps.items())[:_MAX_STORE_MAPS] if isinstance(v, dict)}
+            except Exception:
+                self._maps = {}
+
+    def save(self) -> None:
+        if self.path is None:
+            return
+        with self._lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                # Enforce hard map cap (evict least-recently-used maps)
+                if len(self._maps) > _MAX_STORE_MAPS:
+                    ordered = sorted(
+                        self._maps.items(),
+                        key=lambda kv: float(kv[1].get("updated_ts", 0.0)),
+                        reverse=True,
+                    )
+                    self._maps = dict(ordered[:_MAX_STORE_MAPS])
+                payload = {
+                    "schema": "1.0",
+                    "maps": self._maps,
+                }
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, self.path)
+            except Exception:
+                pass
+
+    def _find_matching_key(self, fp: str, max_hamming: int = 22) -> Optional[str]:
+        if not fp:
+            return None
+        if fp in self._maps:
+            return fp
+        best_k: Optional[str] = None
+        best_d = max_hamming + 1
+        for k in self._maps.keys():
+            d = fingerprint_hamming(fp, k)
+            if d < best_d:
+                best_d = d
+                best_k = k
+        return best_k
+
+    def get_confirmed_zones(self, fp: str, *, min_confirmations: int = 2) -> List[IndestructibleZone]:
+        if not fp:
+            return []
+        with self._lock:
+            key = self._find_matching_key(fp)
+            if key is None:
+                return []
+            rec = self._maps.get(key, {})
+            out: List[IndestructibleZone] = []
+            for z in rec.get("zones", []):
+                try:
+                    conf = int(z.get("confirmations", 1))
+                    if conf >= min_confirmations:
+                        out.append(
+                            IndestructibleZone(
+                                nx=float(z["nx"]),
+                                ny=float(z["ny"]),
+                                radius=float(z.get("radius", 0.055)),
+                                confirmations=conf,
+                                last_seen_ts=float(z.get("last_seen_ts", 0.0)),
+                            )
+                        )
+                except Exception:
+                    continue
+            return out
+
+    def record_indestructible_zone(self, fp: str, zone: IndestructibleZone) -> None:
+        if not fp:
+            return
+        now = time.time()
+        with self._lock:
+            key = self._find_matching_key(fp) or fp
+            rec = self._maps.setdefault(key, {"updated_ts": now, "zones": []})
+            rec["updated_ts"] = now
+            zones: List[Dict[str, Any]] = rec.setdefault("zones", [])
+            merged = False
+            for z in zones:
+                if math.hypot(float(z["nx"]) - zone.nx, float(z["ny"]) - zone.ny) <= 0.065:
+                    c_old = int(z.get("confirmations", 1))
+                    w_old = float(min(c_old, 6))
+                    z["nx"] = round((float(z["nx"]) * w_old + zone.nx) / (w_old + 1.0), 4)
+                    z["ny"] = round((float(z["ny"]) * w_old + zone.ny) / (w_old + 1.0), 4)
+                    z["radius"] = round(max(float(z.get("radius", 0.055)), float(zone.radius)), 4)
+                    z["confirmations"] = min(20, c_old + 1)
+                    z["last_seen_ts"] = now
+                    merged = True
+                    break
+            if not merged:
+                zones.append(
+                    {
+                        "nx": round(float(zone.nx), 4),
+                        "ny": round(float(zone.ny), 4),
+                        "radius": round(float(zone.radius), 4),
+                        "confirmations": max(1, int(zone.confirmations)),
+                        "last_seen_ts": now,
+                    }
+                )
+                if len(zones) > _MAX_ZONES_PER_MAP:
+                    zones.sort(key=lambda item: (int(item.get("confirmations", 1)), float(item.get("last_seen_ts", 0.0))), reverse=True)
+                    del zones[_MAX_ZONES_PER_MAP:]
+        self.save()
+
+
+def evaluate_previous_shot(
+    *,
+    last_shot: Optional[ShotOutcomeSnapshot],
+    cur_frame: np.ndarray,
+    cur_det: FrameDetection,
+    match_team: str,
+    match_memory: Dict[str, Any],
+    memory_store: Optional[BattleMemoryStore] = None,
+) -> Optional[ShotEvaluationResult]:
+    """Compare turn N's shot snapshot against turn N+1's live HUD & minimap (zero extra delay!)."""
+    if last_shot is None:
+        return None
+
+    # 1. Flight relocation verification
+    if last_shot.was_flight:
+        cur_self_norm = (
+            minimap_point_to_norm((cur_det.self_dot.x, cur_det.self_dot.y), cur_det.minimap_bounds)
+            if cur_det.self_dot is not None
+            else None
+        )
+        msg = "✈ 上回合飞行位移完成"
+        if cur_self_norm is not None and last_shot.flight_expected_norm is not None:
+            err_norm = math.hypot(
+                cur_self_norm[0] - last_shot.flight_expected_norm[0],
+                cur_self_norm[1] - last_shot.flight_expected_norm[1],
+            )
+            msg = f"✈ 上回合飞行着陆核验完成（落点归一化偏差 {err_norm:.3f}）"
+        return ShotEvaluationResult(outcome="flight_landed", summary=msg)
+
+    # 2. Combat shot HP delta check
+    cur_enemy_hp = read_enemy_hp_ratio(cur_frame, match_team)
+    prev_enemy_hp = last_shot.enemy_hp_before
+    if cur_enemy_hp is None or prev_enemy_hp is None or prev_enemy_hp <= 0.005:
+        return ShotEvaluationResult(outcome="unknown")
+
+    hp_drop = round(float(prev_enemy_hp - cur_enemy_hp), 4)
+    if hp_drop >= 0.012:
+        match_memory["shots_evaluated"] = int(match_memory.get("shots_evaluated", 0)) + 1
+        match_memory["shots_hit"] = int(match_memory.get("shots_hit", 0)) + 1
+        return ShotEvaluationResult(
+            outcome="hit",
+            hp_drop=hp_drop,
+            summary=f"🎯 上回合命中确认（敌方血条下降 {hp_drop * 100:.1f}%）",
+        )
+
+    # Zero enemy damage (`hp_drop < 0.008`): diagnose indestructible obstacle vs invisible obstacle!
+    if hp_drop < 0.008:
+        match_memory["shots_evaluated"] = int(match_memory.get("shots_evaluated", 0)) + 1
+
+        # Case A: Previous shot was a dig/breach shot hitting a known obstacle point
+        if last_shot.was_dig_shot and last_shot.hit_point_norm is not None and last_shot.hit_patch_solid_ratio is not None:
+            cur_solid = measure_solid_ratio_at_norm(cur_det, last_shot.hit_point_norm, radius_px=6)
+            if (
+                cur_solid is not None
+                and cur_solid >= 0.42
+                and cur_solid >= float(last_shot.hit_patch_solid_ratio) - 0.12
+            ):
+                zone = IndestructibleZone(
+                    nx=float(last_shot.hit_point_norm[0]),
+                    ny=float(last_shot.hit_point_norm[1]),
+                    radius=0.058,
+                    confirmations=1,
+                    last_seen_ts=time.time(),
+                )
+                zones: List[IndestructibleZone] = match_memory.setdefault("indestructible_zones", [])
+                if not any(z.contains_norm(zone.nx, zone.ny, pad=0.01) for z in zones):
+                    zones.append(zone)
+                if memory_store is not None and last_shot.map_fingerprint:
+                    memory_store.record_indestructible_zone(last_shot.map_fingerprint, zone)
+                return ShotEvaluationResult(
+                    outcome="indestructible_detected",
+                    hp_drop=hp_drop,
+                    new_zone=zone,
+                    summary=(
+                        f"🛡 检测到不可破坏障碍物！上回合破障弹撞击点 ({zone.nx:.2f},{zone.ny:.2f}) "
+                        f"掩体几乎未损毁（实心率 {last_shot.hit_patch_solid_ratio:.2f}→{cur_solid:.2f}）且敌方 0 掉血，"
+                        "已标记为无敌区，后续禁止继续傻轰 22，优先绕角或飞行脱困"
+                    ),
+                )
+
+        # Case B: Allegedly unobstructed shot (or ultimate) yielded 0 damage -> blacklist angle band at this spot!
+        if (not last_shot.was_dig_shot) and last_shot.self_xy_norm is not None:
+            band = BlockedAngleBand(
+                angle_deg=float(last_shot.angle_deg),
+                half_width_deg=4.5,
+                facing_sign=int(last_shot.facing_sign),
+                self_nx=float(last_shot.self_xy_norm[0]),
+                self_ny=float(last_shot.self_xy_norm[1]),
+                misses=1,
+            )
+            bands: List[BlockedAngleBand] = match_memory.setdefault("blocked_angle_bands", [])
+            merged = False
+            for b in bands:
+                if b.matches(band.angle_deg, band.facing_sign, band.self_nx, band.self_ny):
+                    b.misses += 1
+                    b.half_width_deg = min(8.0, b.half_width_deg + 1.5)
+                    merged = True
+                    break
+            if not merged:
+                bands.append(band)
+            return ShotEvaluationResult(
+                outcome="invisible_obstacle",
+                hp_drop=hp_drop,
+                new_band=band,
+                summary=(
+                    f"⚠ 上回合 {last_shot.angle_deg:.0f}° 弹道疑似受隐形障碍/偏差影响造成 0 伤害，"
+                    f"本局已暂避该站位 {band.angle_deg:.0f}°±{band.half_width_deg:.0f}° 角度带"
+                ),
+            )
+
+    return ShotEvaluationResult(outcome="unknown", hp_drop=hp_drop)
+
+
+def _trace_flight_landing(
+    det: FrameDetection,
+    *,
+    angle_deg: float,
+    force: float,
+    facing_sign: int,
+    flight_params: PhysicsParams,
+    ppu_x: float,
+    ppu_y: float,
+) -> Optional[Tuple[float, float, float]]:
+    """Trace wind-immune TNT flight arc on `det.terrain_mask` and verify cliff-safe landing pad.
+
+    Returns `(land_x_orig, land_y_orig, dist_units)` ONLY if the character lands safely from above
+    (`vy < 0`) onto thick, cliff-free solid ground well inside the minimap edges; else `None`!
+    """
+    mask = det.terrain_mask
+    if mask is None or det.self_dot is None or det.minimap_bounds is None:
+        return None
+    H, W = mask.shape
+    sc = float(det.terrain_scale or 1.0)
+    bx1, by1, bx2, by2 = det.minimap_bounds
+    mm_w = max(1.0, float(bx2 - bx1))
+    mm_h = max(1.0, float(by2 - by1))
+
+    # Strict horizontal safety margin: never risk flying near map edges (8% inset on each side)
+    safe_x1 = bx1 + 0.08 * mm_w
+    safe_x2 = bx2 - 0.08 * mm_w
+    safe_y1 = by1 + 0.05 * mm_h
+    safe_y2 = by2 - 0.08 * mm_h
+
+    sx, sy = float(det.self_dot.x), float(det.self_dot.y)
+    # Launch point slightly above character feet so immediate ground pixels don't false-collide
+    start_y_orig = sy - max(3.0, 0.30 * ppu_y)
+
+    dt = 0.08
+    max_t = 18.0
+    prev_t = 0.0
+    t = dt
+    while t <= max_t:
+        x_u, y_u = position_at(t, angle_deg, force, 0.0, flight_params)
+        mx = sx + float(facing_sign) * x_u * ppu_x
+        my = start_y_orig - y_u * ppu_y
+
+        # Out of horizontal bounds or fell into bottom abyss -> REJECT immediately!
+        if mx < bx1 + 2.0 or mx > bx2 - 2.0 or my > by2 - 2.0:
+            return None
+
+        # Only check mask collision when inside vertical minimap range (open-sky top arc is allowed)
+        if my >= by1 + 1.0:
+            cx = int(round(mx * sc))
+            cy = int(round(my * sc))
+            if 0 <= cx < W and 0 <= cy < H and mask[cy, cx]:
+                # Ignore first 0.28s right next to launch feet
+                if t < 0.28:
+                    prev_t = t
+                    t += dt
+                    continue
+                # Must be descending (`vy < 0`) so we land ON TOP of ground, never slamming into a roof/wall!
+                _, vy = velocity_at(t, angle_deg, force, 0.0, flight_params)
+                if vy >= -0.05:
+                    return None
+                # Refine impact point to surface pixel by stepping back slightly
+                land_mx, land_my = mx, my
+                for sub in range(1, 5):
+                    ts = prev_t + (t - prev_t) * (sub / 4.0)
+                    xs, ys = position_at(ts, angle_deg, force, 0.0, flight_params)
+                    msx = sx + float(facing_sign) * xs * ppu_x
+                    msy = start_y_orig - ys * ppu_y
+                    csx, csy = int(round(msx * sc)), int(round(msy * sc))
+                    if 0 <= csx < W and 0 <= csy < H and mask[csy, csx]:
+                        land_mx, land_my = msx, msy
+                        break
+
+                # Enforce strict inset safe zone
+                if not (safe_x1 <= land_mx <= safe_x2 and safe_y1 <= land_my <= safe_y2):
+                    return None
+
+                # Distance check: must meaningfully relocate (>= 2.2 units away)
+                dist_u = math.hypot((land_mx - sx) / max(1e-3, ppu_x), (land_my - sy) / max(1e-3, ppu_y))
+                if dist_u < 2.2:
+                    return None
+
+                # Verify thick solid floor underneath + clear headroom above + cliff-free left/right pad!
+                lcx = int(round(land_mx * sc))
+                lcy = int(round(land_my * sc))
+                head_h = max(6, int(round(8.0 * sc)))
+                if lcy - head_h < 0:
+                    return None
+                # Headroom must be mostly open air (reject landing inside a solid wall or under a low roof)
+                if float(mask[lcy - head_h : max(lcy - 1, lcy - head_h + 1), max(0, lcx - 2) : min(W, lcx + 3)].mean()) > 0.20:
+                    return None
+                # Thick ground directly underneath (>= 5px solid depth so we never land on a tiny floating speck)
+                foot_d = max(5, int(round(6.0 * sc)))
+                if lcy + foot_d >= H:
+                    return None
+                if float(mask[lcy : lcy + foot_d, max(0, lcx - 2) : min(W, lcx + 3)].mean()) < 0.72:
+                    return None
+                # Cliff-free lateral pad check (±5px left & right must have solid ground within ±5px vertically)
+                pad_w = max(4, int(round(5.0 * sc)))
+                if lcx - pad_w < 1 or lcx + pad_w >= W - 1:
+                    return None
+                y_pad_lo = max(0, lcy - max(3, int(round(4.0 * sc))))
+                y_pad_hi = min(H, lcy + max(6, int(round(8.0 * sc))))
+                pad_strip = mask[y_pad_lo:y_pad_hi, lcx - pad_w : lcx + pad_w + 1]
+                if pad_strip.size == 0 or float(pad_strip.any(axis=0).mean()) < 0.90:
+                    return None
+
+                # Place landed character dot slightly above the surface (matches minimap dot height)
+                stand_y_orig = land_my - max(1.5, 0.14 * ppu_y)
+                return (land_mx, stand_y_orig, dist_u)
+        prev_t = t
+        t += dt
+
+    return None
+
+
+def plan_flight_escape(
+    *,
+    det: Optional[FrameDetection],
+    wind_eff: float,
+    a_lo: int,
+    a_hi: int,
+    req_facing_sign: int,
+    attack_params: PhysicsParams,
+    indestructible_zones: Sequence[IndestructibleZone] = (),
+    eval_landing_fn: Optional[Callable[[FrameDetection, float, float, float, int], Tuple[bool, float, Optional[int]]]] = None,
+    min_improvement_score: float = 15.0,
+) -> Optional[FlightEscapePlan]:
+    """Search for a 100%-cliff-safe TNT Flight relocation that escapes an indestructible/trapped spot.
+
+    Uses the Q7-calibrated wind-immune TNT Flight Skill model (`FLIGHT_V_SCALE_BASE`, `FLIGHT_DRAG_BASE`).
+    Only approves takeoff when a verified thick, cliff-free landing pad clearly unlocks a better firing
+    solution (especially an unobstructed attack bypassing indestructible obstacles or overhead ceilings).
+    """
+    if (
+        det is None
+        or det.terrain_mask is None
+        or det.self_dot is None
+        or det.enemy_dot is None
+        or det.minimap_bounds is None
+        or det.box_width is None
+        or det.box_width <= 15.0
+    ):
+        return None
+
+    ppu_x = det.box_width / max(1.0, attack_params.units_per_screen)
+    ppu_y = ppu_x
+    if (
+        det.box_height is not None
+        and det.box_height > 12.0
+        and det.viewport_aspect is not None
+        and 1.1 <= det.viewport_aspect <= 2.6
+    ):
+        cand_y = det.box_height / max(1.0, attack_params.units_per_screen / det.viewport_aspect)
+        if 0.55 * ppu_x <= cand_y <= 1.50 * ppu_x:
+            ppu_y = cand_y
+
+    flight_params = get_flight_physics_params(attack_params.units_per_screen)
+    ex, ey = float(det.enemy_dot.x), float(det.enemy_dot.y)
+    cur_dx = float(det.dx) if det.dx is not None else abs(ex - det.self_dot.x) / max(1e-3, ppu_x)
+
+    # Search angles strictly inside the currently reachable weapon sector `[a_lo, a_hi]` (prefer 32°..78°)
+    ang_lo = max(18, int(a_lo))
+    ang_hi = min(82, int(a_hi))
+    if ang_lo > ang_hi:
+        return None
+
+    cand_angles = list(range(ang_lo, ang_hi + 1, 4))
+    if ang_hi not in cand_angles:
+        cand_angles.append(ang_hi)
+    cand_forces = [20.0, 26.0, 32.0, 38.0, 44.0, 50.0, 58.0, 66.0, 74.0, 82.0]
+
+    best_plan: Optional[FlightEscapePlan] = None
+    # Prioritize flying toward enemy side (or backing up if enemy side is walled off)
+    facing_candidates = [int(req_facing_sign), -int(req_facing_sign)]
+
+    for f_sign in facing_candidates:
+        f_name = "right" if f_sign > 0 else "left"
+        for ang in cand_angles:
+            for force in cand_forces:
+                land = _trace_flight_landing(
+                    det,
+                    angle_deg=float(ang),
+                    force=float(force),
+                    facing_sign=f_sign,
+                    flight_params=flight_params,
+                    ppu_x=ppu_x,
+                    ppu_y=ppu_y,
+                )
+                if land is None:
+                    continue
+                lx, ly, fly_dist_u = land
+                # Avoid landing directly on top of the enemy (< 1.5 units) where self-blast risk is high
+                new_dx_px = ex - lx
+                new_dx = abs(new_dx_px) / max(1e-3, ppu_x)
+                new_dy = (ly - ey) / max(1e-3, ppu_y)
+                if new_dx < 1.6:
+                    continue
+                land_norm = minimap_point_to_norm((lx, ly), det.minimap_bounds)
+                if land_norm is None:
+                    continue
+                # Never land inside a known indestructible zone
+                if any(z.contains_norm(land_norm[0], land_norm[1], pad=0.01) for z in indestructible_zones):
+                    continue
+
+                new_facing_sign = 1 if new_dx_px >= 0.0 else -1
+                new_wind_eff = float(wind_eff) if new_facing_sign == req_facing_sign else -float(wind_eff)
+
+                # Simulate standing at `(lx, ly)` and evaluate whether our follow-up attack is unlocked!
+                det_land = replace(
+                    det,
+                    self_dot=DotCandidate(x=lx, y=ly, score=10.0, ring_ratio=1.0),
+                    dx=new_dx,
+                    dy=new_dy,
+                    facing=new_facing_sign,
+                )
+
+                unlocks_clean = False
+                post_ang: Optional[int] = None
+                attack_quality = 0.0
+                if eval_landing_fn is not None:
+                    unlocks_clean, attack_quality, post_ang = eval_landing_fn(
+                        det_land, new_dx, new_dy, new_wind_eff, new_facing_sign
+                    )
+                else:
+                    # Fallback heuristic when no attack evaluator is passed: prefer closing distance & high ground
+                    attack_quality = max(0.0, (cur_dx - new_dx) * 2.5) + max(0.0, (det.self_dot.y - ly) / max(1e-3, ppu_y) * 2.0)
+
+                # Total score favors clean unobstructed follow-up attack, safe mid-range, & same-facing takeoff
+                score = attack_quality
+                if unlocks_clean:
+                    score += 40.0
+                if f_sign == req_facing_sign:
+                    score += 4.0  # No extra facing flip needed before takeoff
+                if 3.5 <= new_dx <= 14.0:
+                    score += 6.0  # Comfortable high-accuracy PvP firing distance
+                # Slight preference for moderate forces (safer against ±1.5 force charging jitter)
+                score -= 0.08 * max(0.0, force - 60.0)
+                score -= 0.15 * max(0.0, fly_dist_u - 16.0)
+
+                if score >= min_improvement_score and (best_plan is None or score > best_plan.score):
+                    best_plan = FlightEscapePlan(
+                        target_facing=f_name,
+                        target_angle_deg=int(ang),
+                        target_force=round(float(force), 1),
+                        land_xy_orig=(round(lx, 1), round(ly, 1)),
+                        land_xy_norm=land_norm,
+                        unlocks_clean_attack=bool(unlocks_clean),
+                        post_land_angle_deg=post_ang,
+                        score=round(float(score), 2),
+                        reason="落地解锁无障碍直击" if unlocks_clean else "落地绕离死角/拉近有效射程",
+                    )
+
+    return best_plan

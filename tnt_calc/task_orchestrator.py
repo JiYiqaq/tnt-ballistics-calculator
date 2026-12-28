@@ -75,8 +75,10 @@ class AutomationPipelineConfig:
     afk_turn_action: str = "self_damage"   # "self_damage" (增伤自杀) | "dig_bury" (2+3挖坑自埋) | "pass_turn" (直接PASS)
     ballistic_tactic: str = "smart_siege"  # "smart_siege" | "high_lob"
     ballistic_allow_slope_walk: bool = True
+    ballistic_allow_flight_escape: bool = True
     ballistic_all_in_props: bool = True
     ballistic_use_ultimate: bool = True
+    ballistic_ult_pierces_terrain: bool = False
     auto_start_in_room: bool = True
     power_ms_per_force: float = 51.25
     power_offset_ms: float = 160.0
@@ -1333,8 +1335,10 @@ class TaskOrchestrator:
             afk_turn_action=self.cfg.afk_turn_action,
             ballistic_tactic=self.cfg.ballistic_tactic,
             ballistic_allow_slope_walk=self.cfg.ballistic_allow_slope_walk,
+            ballistic_allow_flight_escape=self.cfg.ballistic_allow_flight_escape,
             ballistic_all_in_props=self.cfg.ballistic_all_in_props,
             ballistic_use_ultimate=self.cfg.ballistic_use_ultimate,
+            ballistic_ult_pierces_terrain=self.cfg.ballistic_ult_pierces_terrain,
             auto_start_in_room=self.cfg.auto_start_in_room,
             power_ms_per_force=self.cfg.power_ms_per_force,
             power_offset_ms=self.cfg.power_offset_ms,

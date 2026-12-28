@@ -16,6 +16,7 @@ release/
 profiles.json
 automation_vault.json
 automation_state.json
+battle_memory.json
 dev_unlimited.flag
 debug_frames/
 battle_logs/

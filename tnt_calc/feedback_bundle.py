@@ -119,8 +119,10 @@ def sanitize_config_for_feedback(config: Optional[AppConfig]) -> Dict[str, Any]:
         "auto_post_action": config.auto_post_action,
         "pvp_tactic": config.pvp_tactic,
         "pvp_allow_slope_walk": config.pvp_allow_slope_walk,
+        "pvp_allow_flight_escape": config.pvp_allow_flight_escape,
         "pvp_use_props": config.pvp_use_props,
         "pvp_use_ult": config.pvp_use_ult,
+        "pvp_ult_pierces_terrain": config.pvp_ult_pierces_terrain,
         "pvp_max_matches": config.pvp_max_matches,
     }
 

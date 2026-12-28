@@ -303,6 +303,13 @@ class BattleAiPanel(QWidget):
         self.chk_slope_walk.setChecked(True)
         self.chk_slope_walk.setStyleSheet("font-size: 12px; font-weight: 600;")
 
+        self.chk_flight_escape = QCheckBox("遇不可破坏障碍/死角卡位时，自动用【飞行】安全换位（1回合冷却）")
+        self.chk_flight_escape.setChecked(True)
+        self.chk_flight_escape.setToolTip(
+            "使用 Q7 实测无风飞行物理公式校验厚实防坠崖落点，仅在落地能绕开障碍或解锁直击时起飞"
+        )
+        self.chk_flight_escape.setStyleSheet("font-size: 12px; font-weight: 600;")
+
         self.chk_use_props = QCheckBox("直击优先双 +43% 增伤，被掩体挡住自动切换 +2 / 双 +2 破掩体")
         self.chk_use_props.setChecked(True)
         self.chk_use_props.setStyleSheet("font-size: 12px; font-weight: 600;")
@@ -311,9 +318,16 @@ class BattleAiPanel(QWidget):
         self.chk_use_ult.setChecked(True)
         self.chk_use_ult.setStyleSheet("font-size: 12px; font-weight: 600;")
 
+        self.chk_ult_pierce = QCheckBox("当前武器大招可穿墙/无视地形（怒气满遇障碍也直接放大招）")
+        self.chk_ult_pierce.setChecked(False)
+        self.chk_ult_pierce.setToolTip("仅在装备了穿墙/天空轰炸/无视障碍类大招武器时勾选；普通炮弹武器请勿勾选")
+        self.chk_ult_pierce.setStyleSheet("font-size: 12px;")
+
         tac_lay.addWidget(self.chk_slope_walk)
+        tac_lay.addWidget(self.chk_flight_escape)
         tac_lay.addWidget(self.chk_use_props)
         tac_lay.addWidget(self.chk_use_ult)
+        tac_lay.addWidget(self.chk_ult_pierce)
 
         misc_row = QHBoxLayout()
         misc_row.setSpacing(12)
@@ -511,8 +525,10 @@ class BattleAiPanel(QWidget):
         if t_idx >= 0:
             self.cb_tactic.setCurrentIndex(t_idx)
         self.chk_slope_walk.setChecked(self._config.pvp_allow_slope_walk)
+        self.chk_flight_escape.setChecked(self._config.pvp_allow_flight_escape)
         self.chk_use_props.setChecked(self._config.pvp_use_props)
         self.chk_use_ult.setChecked(self._config.pvp_use_ult)
+        self.chk_ult_pierce.setChecked(self._config.pvp_ult_pierces_terrain)
         self.sp_max_matches.setValue(self._config.pvp_max_matches)
         self.chk_auto_start_room.setChecked(self._config.pvp_auto_start_room)
         self.chk_quick_flip.setChecked(self._config.pvp_quick_flip)
@@ -531,8 +547,10 @@ class BattleAiPanel(QWidget):
         self._config.pvp_post_action = str(self.cb_post_action.currentData() or "none")
         self._config.pvp_tactic = str(self.cb_tactic.currentData() or "smart_siege")
         self._config.pvp_allow_slope_walk = bool(self.chk_slope_walk.isChecked())
+        self._config.pvp_allow_flight_escape = bool(self.chk_flight_escape.isChecked())
         self._config.pvp_use_props = bool(self.chk_use_props.isChecked())
         self._config.pvp_use_ult = bool(self.chk_use_ult.isChecked())
+        self._config.pvp_ult_pierces_terrain = bool(self.chk_ult_pierce.isChecked())
         self._config.pvp_max_matches = int(self.sp_max_matches.value())
         self._config.pvp_auto_start_room = bool(self.chk_auto_start_room.isChecked())
         self._config.pvp_quick_flip = bool(self.chk_quick_flip.isChecked())
@@ -549,8 +567,10 @@ class BattleAiPanel(QWidget):
             combat_mode="ballistic_ai",
             ballistic_tactic=str(self.cb_tactic.currentData() or "smart_siege"),
             ballistic_allow_slope_walk=bool(self.chk_slope_walk.isChecked()),
+            ballistic_allow_flight_escape=bool(self.chk_flight_escape.isChecked()),
             ballistic_all_in_props=bool(self.chk_use_props.isChecked()),
             ballistic_use_ultimate=bool(self.chk_use_ult.isChecked()),
+            ballistic_ult_pierces_terrain=bool(self.chk_ult_pierce.isChecked()),
             auto_start_in_room=bool(self.chk_auto_start_room.isChecked()),
             power_ms_per_force=float(self._config.pvp_power_ms_per_force),
             power_offset_ms=float(self._config.pvp_power_offset_ms),
@@ -583,8 +603,10 @@ class BattleAiPanel(QWidget):
             combat_mode="ballistic_ai",
             ballistic_tactic=str(self.cb_tactic.currentData() or "smart_siege"),
             ballistic_allow_slope_walk=bool(self.chk_slope_walk.isChecked()),
+            ballistic_allow_flight_escape=bool(self.chk_flight_escape.isChecked()),
             ballistic_all_in_props=bool(self.chk_use_props.isChecked()),
             ballistic_use_ultimate=bool(self.chk_use_ult.isChecked()),
+            ballistic_ult_pierces_terrain=bool(self.chk_ult_pierce.isChecked()),
             auto_start_in_room=bool(self.chk_auto_start_room.isChecked()),
             power_ms_per_force=float(self._config.pvp_power_ms_per_force),
             power_offset_ms=float(self._config.pvp_power_offset_ms),
@@ -807,8 +829,10 @@ class BattleAiPanel(QWidget):
             self.chk_auto_start_room,
             self.cb_tactic,
             self.chk_slope_walk,
+            self.chk_flight_escape,
             self.chk_use_props,
             self.chk_use_ult,
+            self.chk_ult_pierce,
             self.chk_popups,
             self.chk_quick_flip,
             self.chk_debug_save,
@@ -863,9 +887,11 @@ class BattleAiPanel(QWidget):
         if st.detail:
             self.lbl_detail.setText(st.detail)
         pm_s = f"{st.last_power_mark:.1f}" if st.last_power_mark is not None else "--"
+        hit_s = f"（命中 {st.ballistic_hits}/{st.ballistic_evaluated}）" if st.ballistic_evaluated > 0 else ""
+        fly_s = f"  ·  飞行换位 {st.flight_escapes}" if st.flight_escapes > 0 else ""
         self.lbl_counters.setText(
-            f"已完成 {st.matches_completed} 局  ·  真弹道强攻 {st.ballistic_shots} 次  ·  "
-            f"关弹窗 {st.popups_dismissed}  ·  最近实测红标力度 {pm_s}"
+            f"已完成 {st.matches_completed} 局  ·  强攻 {st.ballistic_shots} 次{hit_s}{fly_s}  ·  "
+            f"关弹窗 {st.popups_dismissed}  ·  红标力度 {pm_s}"
         )
         self._refresh_elapsed_label()
 

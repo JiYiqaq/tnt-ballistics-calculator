@@ -217,8 +217,10 @@ class AppConfig:
     pvp_post_action: str = "none"           # "none" | "close_app" | "quit_emulator"
     pvp_tactic: str = "smart_siege"         # "smart_siege" | "high_lob"
     pvp_allow_slope_walk: bool = True       # 左右走位找斜坡拓展武器限制角度
+    pvp_allow_flight_escape: bool = True    # 不可破坏障碍/死角卡位时自动用【飞行】安全换位
     pvp_use_props: bool = True
     pvp_use_ult: bool = True
+    pvp_ult_pierces_terrain: bool = False   # 穿墙/无视地形类大招：遇障碍也直接放大招
     pvp_power_ms_per_force: float = 51.25
     pvp_power_offset_ms: float = 160.0
     pvp_max_matches: int = 1                # Default 1 match (win current match & stop; 0 = continuous PvP)
@@ -303,8 +305,10 @@ class AppConfig:
             "pvp_post_action": self.pvp_post_action,
             "pvp_tactic": self.pvp_tactic,
             "pvp_allow_slope_walk": self.pvp_allow_slope_walk,
+            "pvp_allow_flight_escape": self.pvp_allow_flight_escape,
             "pvp_use_props": self.pvp_use_props,
             "pvp_use_ult": self.pvp_use_ult,
+            "pvp_ult_pierces_terrain": self.pvp_ult_pierces_terrain,
             "pvp_power_ms_per_force": self.pvp_power_ms_per_force,
             "pvp_power_offset_ms": self.pvp_power_offset_ms,
             "pvp_max_matches": self.pvp_max_matches,
@@ -403,8 +407,10 @@ class AppConfig:
                     else "smart_siege"
                 ),
                 pvp_allow_slope_walk=bool(data.get("pvp_allow_slope_walk", True)),
+                pvp_allow_flight_escape=bool(data.get("pvp_allow_flight_escape", True)),
                 pvp_use_props=bool(data.get("pvp_use_props", True)),
                 pvp_use_ult=bool(data.get("pvp_use_ult", True)),
+                pvp_ult_pierces_terrain=bool(data.get("pvp_ult_pierces_terrain", False)),
                 pvp_power_ms_per_force=(
                     51.25
                     if (

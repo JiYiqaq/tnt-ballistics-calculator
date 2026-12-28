@@ -21,11 +21,24 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from .adb_driver import AdbDriver
+from .battle_learning import (
+    BattleMemoryStore,
+    BlockedAngleBand,
+    FlightEscapePlan,
+    IndestructibleZone,
+    ShotOutcomeSnapshot,
+    compute_minimap_fingerprint,
+    evaluate_previous_shot,
+    measure_solid_ratio_at_norm,
+    minimap_point_to_norm,
+    plan_flight_escape,
+    read_enemy_hp_ratio,
+)
 from .hud_detectors import (
     InWorldHpBar,
     detect_battle_chat_open,
@@ -60,6 +73,7 @@ SKILL_SLOT_XYS: Tuple[Tuple[float, float], ...] = (
 )
 
 BTN_ULTIMATE_RAGE: Tuple[float, float] = (0.7850, 0.7850)
+BTN_FLIGHT_SKILL: Tuple[float, float] = (0.7850, 0.9050)
 BTN_FIRE: Tuple[float, float] = (0.8910, 0.8620)
 BTN_CHAT_TOGGLE: Tuple[float, float] = (0.0470, 0.5600)
 BTN_BATTLE_INFO_TOGGLE: Tuple[float, float] = (0.8490, 0.0500)
@@ -99,6 +113,7 @@ class BallisticShotPlan:
     is_dig_shot: bool
     tier_tag: str
     obstacle_thickness_units: float = 0.0
+    indestructible_blocked: bool = False
 
 
 @dataclass
@@ -107,8 +122,10 @@ class BallisticTurnConfig:
 
     use_all_in_props: bool = True
     use_ultimate: bool = True
+    ult_pierces_terrain: bool = False  # True = weapon Ultimate penetrates/ignores terrain obstacles
     tactic_style: str = "smart_siege"  # "smart_siege" (智能越障+连发破掩体) | "high_lob" (高抛吊射压制优先)
     allow_slope_walk: bool = True      # Auto-walk left/right onto nearby slopes when flat weapon sector cannot hit
+    allow_flight_escape: bool = True   # Auto-use TNT Flight skill to relocate safely when trapped behind indestructible/ceiling cover
     slope_walk_ms: int = 300           # Single micro-walk duration onto adjacent slope (ms)
     thick_obstacle_units: float = 0.65 # Solid cover >= 0.65 距 (or blocked while Ult ready) triggers double `+2 连发` (`22`)
     known_weapon_span_deg: Optional[float] = None
@@ -133,6 +150,8 @@ class BallisticShotReport:
     actual_power_mark: Optional[float] = None
     props_used: List[str] = field(default_factory=list)
     ultimate_used: bool = False
+    flight_used: bool = False
+    prev_shot_outcome: str = ""
     repositioned_dir: Optional[str] = None
     stamina_ratio: Optional[float] = None
     reason: str = ""
@@ -545,6 +564,34 @@ def classify_skill_bar_slots(frame_u8: Optional[np.ndarray]) -> List[SkillSlotSt
     return out
 
 
+def detect_flight_skill_ready(frame_u8: Optional[np.ndarray]) -> Tuple[bool, float]:
+    """Detect whether the bottom-right TNT Flight Skill button (`(0.785, 0.905)`) is lit & usable.
+
+    Empirically verified on live 1920x1080 Q7 frames:
+    - Lit & ready: `cyan_hi ~= 0.178..0.182`, `v_p90 ~= 209..213`
+    - Active/cooldown/dimmed: `cyan_hi ~= 0.001..0.041`, `v_p90 ~= 136..173`
+    """
+    if frame_u8 is None or frame_u8.ndim != 3:
+        return (False, 0.0)
+    H, W, _ = frame_u8.shape
+    if H < 120 or W < 160:
+        return (False, 0.0)
+    cx = int(round(BTN_FLIGHT_SKILL[0] * W))
+    cy = int(round(BTN_FLIGHT_SKILL[1] * H))
+    r = max(10, int(round(0.022 * W)))
+    y1, y2 = max(0, cy - r), min(H, cy + r + 1)
+    x1, x2 = max(0, cx - r), min(W, cx + r + 1)
+    patch = frame_u8[y1:y2, x1:x2]
+    if patch.size == 0:
+        return (False, 0.0)
+    pf = patch.astype(np.float32)
+    vp = pf.max(axis=2)
+    v_p90 = float(np.percentile(vp, 90))
+    cyan_hi = float(((pf[:, :, 2] > 175.0) & (pf[:, :, 1] > 155.0)).mean())
+    ready = bool(cyan_hi >= 0.085 and v_p90 >= 188.0)
+    return (ready, round(cyan_hi, 3))
+
+
 def read_inworld_stamina_ratio(
     frame_u8: Optional[np.ndarray],
     iw_self: Optional[InWorldHpBar],
@@ -903,6 +950,9 @@ def plan_ballistic_turn(
     tactic_style: str = "smart_siege",
     known_weapon_span_deg: Optional[float] = None,
     thick_obstacle_units: float = 0.95,
+    indestructible_zones: Sequence[IndestructibleZone] = (),
+    blocked_angle_bands: Sequence[BlockedAngleBand] = (),
+    facing_sign: Optional[int] = None,
 ) -> Optional[BallisticShotPlan]:
     """Compute the optimal reachable & shell-clearance-verified `(angle_deg, force)` strictly inside the weapon's allowed angle range."""
     if dx <= 0.05:
@@ -931,9 +981,15 @@ def plan_ballistic_turn(
 
     cur_ang = dial.angle_deg if dial.angle_deg is not None else 0.5 * (a_lo + a_hi)
     close_for_trident = dx <= trident_max_dx
+    eff_facing = facing_sign if facing_sign in (-1, 1) else (1 if dial.facing == "right" else (-1 if dial.facing == "left" else 1))
+    self_norm = (
+        minimap_point_to_norm((det.self_dot.x, det.self_dot.y), det.minimap_bounds)
+        if (det is not None and det.self_dot is not None)
+        else None
+    )
 
     raw_clean: List[Tuple[int, ShotSolution, ObstructionResult]] = []
-    dig_candidates: List[Tuple[float, float, int, ShotSolution, ObstructionResult]] = []
+    dig_candidates: List[Tuple[float, float, bool, int, ShotSolution, ObstructionResult]] = []
     blocked_angles: List[int] = []
 
     for ang in range(a_lo, a_hi + 1):
@@ -979,11 +1035,20 @@ def plan_ballistic_turn(
             )
             solid_u = raw_obs.solid_distance_units if raw_obs.blocked else (obs.solid_distance_units * 0.35)
             ceil_pen = 28.0 if (obs.ceiling_blocked or raw_obs.ceiling_blocked) else 0.0
+            # Check if impact point lies inside a confirmed indestructible obstacle zone!
+            hit_indestructible = False
+            if indestructible_zones and det is not None and det.minimap_bounds is not None:
+                hp_pt = raw_obs.hit_point if raw_obs.hit_point is not None else obs.hit_point
+                hp_norm = minimap_point_to_norm(hp_pt, det.minimap_bounds)
+                if hp_norm is not None and any(z.contains_norm(hp_norm[0], hp_norm[1]) for z in indestructible_zones):
+                    hit_indestructible = True
+            indestr_pen = 140.0 if hit_indestructible else 0.0
             # On overhead-ceiling maps (e.g. Pirate Ship), never waste a turn firing steep high-lob angles
             # into the upper roof when lower corridor-hugging angles aim through the middle gap!
             roof_ang_pen = (0.45 * max(0.0, float(ang) - 56.0)) if has_ceiling else 0.0
             d_cost = (
                 (500.0 if (obs.out_of_bounds or raw_obs.out_of_bounds) else 0.0)
+                + indestr_pen
                 + ceil_pen
                 + roof_ang_pen
                 + solid_u * 3.2
@@ -991,7 +1056,7 @@ def plan_ballistic_turn(
                 + (0.8 * (18.0 - sol.force) if sol.force < 18.0 and dx > 2.5 else 0.0)
                 + 0.02 * abs(float(ang) - cur_ang)
             )
-            dig_candidates.append((d_cost, solid_u, ang, sol, obs))
+            dig_candidates.append((d_cost, solid_u, hit_indestructible, ang, sol, obs))
 
     had_blocked = len(blocked_angles) > 0
     if raw_clean:
@@ -1036,6 +1101,13 @@ def plan_ballistic_turn(
                 wind_w = 0.22 if had_blocked else 0.48
                 cost += wind_w * abs(sol.wind_drift_per_05) + 0.90 * abs(sol.force_sensitivity)
 
+            # Penalize angle bands that produced 0 enemy damage from this same spot earlier in the match
+            if blocked_angle_bands:
+                for band in blocked_angle_bands:
+                    if band.matches(float(ang), eff_facing, self_norm[0] if self_norm else None, self_norm[1] if self_norm else None):
+                        cost += 26.0 * float(min(3, band.misses))
+                        break
+
             cost += 0.022 * abs(float(ang) - cur_ang)
             scored_clean.append((cost, ang, sol, obs))
 
@@ -1066,8 +1138,13 @@ def plan_ballistic_turn(
 
     if dig_candidates:
         dig_candidates.sort(key=lambda item: item[0])
-        _, best_solid_u, best_ang, best_sol, best_obs = dig_candidates[0]
+        _, best_solid_u, best_indestr, best_ang, best_sol, best_obs = dig_candidates[0]
         is_thick = best_solid_u >= thick_obstacle_units
+        tier_lbl = (
+            "不可破坏障受阻"
+            if best_indestr
+            else ("双连发破厚障" if is_thick else "穿山破掩体")
+        )
         return BallisticShotPlan(
             target_angle_deg=best_ang,
             target_force=round(best_sol.force, 1),
@@ -1075,8 +1152,9 @@ def plan_ballistic_turn(
             obstruction=best_obs,
             use_trident=False,
             is_dig_shot=True,
-            tier_tag="双连发破厚障" if is_thick else "穿山破掩体",
+            tier_tag=tier_lbl,
             obstacle_thickness_units=round(float(best_solid_u), 2),
+            indestructible_blocked=bool(best_indestr),
         )
 
     return None
@@ -1097,6 +1175,7 @@ class BallisticTurnExecutor:
         on_state: Optional[Callable[[str, str, str], None]] = None,
         on_frame: Optional[Callable[[np.ndarray, Optional[Tuple[float, float]]], None]] = None,
         analyze_fn: Optional[Callable[[np.ndarray], FrameDetection]] = None,
+        memory_store: Optional[BattleMemoryStore] = None,
     ) -> None:
         self.driver = driver
         self.params = params
@@ -1107,6 +1186,7 @@ class BallisticTurnExecutor:
         self._on_state = on_state
         self._on_frame = on_frame
         self._analyze_fn = analyze_fn
+        self._memory_store = memory_store
         self._ms_per_deg = float(self.cfg.angle_hold_ms_per_deg)
         self.observed_weapon_span_deg: Optional[float] = self.cfg.known_weapon_span_deg
         self._last_self_hp_bar: Optional[InWorldHpBar] = None
@@ -1202,6 +1282,9 @@ class BallisticTurnExecutor:
         dial: AngleDialState,
         det: FrameDetection,
         cur_plan: Optional[BallisticShotPlan],
+        indestructible_zones: Sequence[IndestructibleZone] = (),
+        blocked_angle_bands: Sequence[BlockedAngleBand] = (),
+        facing_sign: Optional[int] = None,
     ) -> float:
         """Return desired world-angle shift (`+deg` uphill / `-deg` downhill) if nearby terrain slope
         could unlock a clean unobstructed shot that the current flat-ground weapon sector cannot reach.
@@ -1229,10 +1312,16 @@ class BallisticTurnExecutor:
             tactic_style=self.cfg.tactic_style,
             known_weapon_span_deg=self.observed_weapon_span_deg,
             thick_obstacle_units=self.cfg.thick_obstacle_units,
+            indestructible_zones=indestructible_zones,
+            blocked_angle_bands=blocked_angle_bands,
+            facing_sign=facing_sign,
         )
         if hypo_plan is not None:
             unlocks_from_unreachable = cur_plan is None
             unlocks_clean = not hypo_plan.is_dig_shot
+            escapes_indestructible = bool(
+                cur_plan is not None and cur_plan.indestructible_blocked and not hypo_plan.indestructible_blocked
+            )
             cur_roof_stuck = bool(
                 cur_plan is not None
                 and (cur_plan.obstruction.ceiling_blocked or cur_plan.obstruction.out_of_bounds)
@@ -1244,7 +1333,7 @@ class BallisticTurnExecutor:
                 and hypo_plan.obstacle_thickness_units <= max(0.55, cur_plan.obstacle_thickness_units * 0.45)
                 and (cur_plan.obstacle_thickness_units - hypo_plan.obstacle_thickness_units) >= 1.5
             )
-            if unlocks_from_unreachable or unlocks_clean or cur_roof_stuck or major_thinning:
+            if unlocks_from_unreachable or unlocks_clean or escapes_indestructible or cur_roof_stuck or major_thinning:
                 if hypo_plan.target_angle_deg > a_hi:
                     return float(hypo_plan.target_angle_deg - a_hi)
                 if hypo_plan.target_angle_deg < a_lo:
@@ -1279,6 +1368,8 @@ class BallisticTurnExecutor:
         req_facing_sign: int,
         req_facing: str,
         match_team: str,
+        indestructible_zones: Sequence[IndestructibleZone] = (),
+        blocked_angle_bands: Sequence[BlockedAngleBand] = (),
     ) -> Tuple[np.ndarray, FrameDetection, AngleDialState, Optional[BallisticShotPlan], float, float, float, Optional[str]]:
         """When the weapon's allowed angle sector at the current spot cannot shoot cleanly, walk 1-2 short
         cliff-safe steps onto an adjacent terrain slope to tilt the character's firing sector into range.
@@ -1287,7 +1378,15 @@ class BallisticTurnExecutor:
             return (frame, det, dial, plan, dx, dy, wind_eff, None)
 
         need_delta = self._compute_needed_slope_angle_delta(
-            dx=dx, dy=dy, wind_eff=wind_eff, dial=dial, det=det, cur_plan=plan
+            dx=dx,
+            dy=dy,
+            wind_eff=wind_eff,
+            dial=dial,
+            det=det,
+            cur_plan=plan,
+            indestructible_zones=indestructible_zones,
+            blocked_angle_bands=blocked_angle_bands,
+            facing_sign=req_facing_sign,
         )
         if abs(need_delta) < 1.5:
             return (frame, det, dial, plan, dx, dy, wind_eff, None)
@@ -1390,6 +1489,9 @@ class BallisticTurnExecutor:
                 tactic_style=self.cfg.tactic_style,
                 known_weapon_span_deg=self.observed_weapon_span_deg,
                 thick_obstacle_units=self.cfg.thick_obstacle_units,
+                indestructible_zones=indestructible_zones,
+                blocked_angle_bands=blocked_angle_bands,
+                facing_sign=req_facing_sign,
             )
             new_lo, new_hi = _resolve_allowed_angle_bounds(dial, self.observed_weapon_span_deg)
             self._log(f"📐 斜坡走位后武器允许角度更新为 [{new_lo}°..{new_hi}°] (距={dx:.1f}, 高={dy:+.1f})")
@@ -1460,13 +1562,22 @@ class BallisticTurnExecutor:
         tap_gap = min(0.14, max(0.01, self.cfg.step_delay_s * 0.7))
         path_blocked = bool(plan.is_dig_shot or plan.obstruction.blocked)
 
-        # 1. Ultimate check: ONLY fire Ultimate directly when trajectory is verified obstacle-free!
+        # 1. Ultimate check:
+        # - If trajectory is clear OR weapon Ultimate pierces/ignores terrain -> fire Ultimate directly!
+        # - Otherwise hold Ultimate and clear breakable cover with `22` first!
         holding_ult_for_obstacle = False
         if self.cfg.use_ultimate:
             ult_ready, glow = detect_ultimate_ready(frame)
             if ult_ready:
-                if not path_blocked:
-                    self._set_state("BALLISTIC_ULT", "怒气已满 · 无障直放必杀大招", f"glow={glow:.2f}（跳过道具省体力）")
+                if (not path_blocked) or self.cfg.ult_pierces_terrain:
+                    ult_desc = (
+                        "怒气已满 · 穿墙必杀直放"
+                        if (path_blocked and self.cfg.ult_pierces_terrain)
+                        else "怒气已满 · 无障直放必杀大招"
+                    )
+                    self._set_state("BALLISTIC_ULT", ult_desc, f"glow={glow:.2f}（跳过道具省体力）")
+                    if path_blocked and self.cfg.ult_pierces_terrain:
+                        self._log("⚡ 怒气已满且已启用【穿墙/无视地形大招】，直接穿透障碍释放必杀！")
                     self.driver.tap_norm(*BTN_ULTIMATE_RAGE)
                     ult_used = True
                     self._sleep(tap_gap)
@@ -1474,11 +1585,14 @@ class BallisticTurnExecutor:
                     if f_ult is not None:
                         frame = f_ult
                     return (frame, props_used, ult_used)
-                holding_ult_for_obstacle = True
-                self._log(
-                    f"🚧 怒气已满但弹道有障碍物（厚 {plan.obstacle_thickness_units:.2f} 距），"
-                    "暂留大招，先用 22（双 +2 连发）打通掩体，确保无障后再放大招"
-                )
+                if plan.indestructible_blocked:
+                    self._log("🛡 弹道受不可破坏障碍阻挡且飞行在冷却/不可用，保留大招怒气并避免浪费双+2连发")
+                else:
+                    holding_ult_for_obstacle = True
+                    self._log(
+                        f"🚧 怒气已满但弹道有障碍物（厚 {plan.obstacle_thickness_units:.2f} 距），"
+                        "暂留大招，先用 22（双 +2 连发）打通掩体，确保无障后再放大招"
+                    )
 
         label_map = {
             "extra_shots": ("+2连发", "激活 +2 连发"),
@@ -1486,7 +1600,7 @@ class BallisticTurnExecutor:
             "trident": ("×3三叉", "激活 ×3 三叉戟"),
         }
 
-        if self.cfg.use_all_in_props or holding_ult_for_obstacle:
+        if (self.cfg.use_all_in_props or holding_ult_for_obstacle) and not plan.indestructible_blocked:
             is_thick_dig = path_blocked and (
                 holding_ult_for_obstacle or plan.obstacle_thickness_units >= self.cfg.thick_obstacle_units
             )
@@ -1659,6 +1773,178 @@ class BallisticTurnExecutor:
 
         return (frame, None if moved_unverified else cur_deg)
 
+    def _maybe_execute_flight_escape(
+        self,
+        frame: np.ndarray,
+        det: FrameDetection,
+        dial: AngleDialState,
+        plan: Optional[BallisticShotPlan],
+        *,
+        dx: float,
+        dy: float,
+        wind_eff: float,
+        req_facing_sign: int,
+        turn_idx: int,
+        match_memory: Optional[Dict[str, Any]],
+        indestructible_zones: Sequence[IndestructibleZone],
+        blocked_angle_bands: Sequence[BlockedAngleBand],
+    ) -> Optional[Tuple[np.ndarray, FlightEscapePlan, Optional[float], int, Optional[float], Optional[float]]]:
+        """When trapped behind an indestructible obstacle, overhead roof, or hopeless pit/out-of-range spot,
+        use the Q7 wind-immune TNT Flight Skill (`BTN_FLIGHT_SKILL`, 1-turn cooldown, ends turn on launch)
+        to relocate onto a verified thick, cliff-free landing pad that unlocks a clean follow-up shot!
+        """
+        if not self.cfg.allow_flight_escape:
+            return None
+        # If piercing Ultimate is ready, nuke through the obstacle directly instead of spending a turn flying!
+        if self.cfg.use_ultimate and self.cfg.ult_pierces_terrain and detect_ultimate_ready(frame)[0]:
+            return None
+        # Respect TNT Flight Skill's 1-turn cooldown (`last_flight_turn` -> next turn is CD -> available at +2)
+        if match_memory is not None:
+            last_ft = match_memory.get("last_flight_turn")
+            if last_ft is not None and (int(turn_idx) - int(last_ft)) < 2:
+                return None
+
+        trapped_indestr = bool(plan is not None and plan.indestructible_blocked)
+        trapped_roof = bool(plan is not None and (plan.obstruction.ceiling_blocked or plan.obstruction.out_of_bounds))
+        trapped_unreachable = plan is None
+        trapped_thick_wall = bool(plan is not None and plan.is_dig_shot and plan.obstacle_thickness_units >= 2.6)
+        if not (trapped_indestr or trapped_roof or trapped_unreachable or trapped_thick_wall):
+            return None
+
+        fly_ready, _ = detect_flight_skill_ready(frame)
+        if not fly_ready:
+            return None
+
+        a_lo, a_hi = _resolve_allowed_angle_bounds(dial, self.observed_weapon_span_deg)
+        span_est = float(np.clip(self.observed_weapon_span_deg or max(20.0, float(a_hi - a_lo)), 16.0, 48.0))
+
+        def _eval_land(
+            det_land: FrameDetection,
+            new_dx: float,
+            new_dy: float,
+            new_weff: float,
+            new_facing: int,
+        ) -> Tuple[bool, float, Optional[int]]:
+            # Assume reasonably level landing pad sector centered around ~45° with weapon's observed span
+            sim_dial = AngleDialState(
+                facing="right" if new_facing > 0 else "left",
+                angle_deg=48.0,
+                sector_min_deg=max(10.0, 48.0 - 0.5 * span_est),
+                sector_max_deg=min(84.0, 48.0 + 0.5 * span_est),
+                confidence=1.0,
+            )
+            p_next = plan_ballistic_turn(
+                dx=new_dx,
+                dy=new_dy,
+                wind_eff=new_weff,
+                dial=sim_dial,
+                params=self.params,
+                det=det_land,
+                trident_max_dx=self.cfg.trident_max_dx,
+                tactic_style=self.cfg.tactic_style,
+                known_weapon_span_deg=self.observed_weapon_span_deg,
+                thick_obstacle_units=self.cfg.thick_obstacle_units,
+                indestructible_zones=indestructible_zones,
+                blocked_angle_bands=blocked_angle_bands,
+                facing_sign=new_facing,
+            )
+            if p_next is None:
+                return (False, -10.0, None)
+            if p_next.indestructible_blocked or p_next.obstruction.ceiling_blocked or p_next.obstruction.out_of_bounds:
+                return (False, -5.0, p_next.target_angle_deg)
+            if not p_next.is_dig_shot:
+                # Huge bonus for unlocking a clean unobstructed direct shot!
+                q = 25.0 + max(0.0, (dx - new_dx) * 1.2) - 0.15 * max(0.0, p_next.target_force - 80.0)
+                return (True, q, p_next.target_angle_deg)
+            # Even if thin breakable cover remains, escaping indestructible wall/ceiling is a real upgrade
+            cur_thick = plan.obstacle_thickness_units if plan is not None else 4.0
+            gain = max(0.0, (cur_thick - p_next.obstacle_thickness_units) * 6.0)
+            if trapped_indestr or trapped_roof or trapped_unreachable:
+                gain += 18.0
+            return (False, gain, p_next.target_angle_deg)
+
+        fplan = plan_flight_escape(
+            det=det,
+            wind_eff=wind_eff,
+            a_lo=a_lo,
+            a_hi=a_hi,
+            req_facing_sign=req_facing_sign,
+            attack_params=self.params,
+            indestructible_zones=indestructible_zones,
+            eval_landing_fn=_eval_land,
+            min_improvement_score=20.0,
+        )
+        if fplan is None:
+            return None
+
+        # 1. Flip facing if escape flies away from enemy
+        if dial.facing is not None and dial.facing != fplan.target_facing:
+            btn_turn = BTN_FACE_RIGHT if fplan.target_facing == "right" else BTN_FACE_LEFT
+            for turn_try in range(2):
+                if self._stop_event is not None and self._stop_event.is_set():
+                    return None
+                self.driver.touch_hold_norm(*btn_turn, duration_ms=max(55, int(self.cfg.turn_nudge_ms) + turn_try * 30))
+                if not self._sleep(max(0.16, self.cfg.step_delay_s * 0.85)):
+                    return None
+                f_t = self._grab()
+                if f_t is not None:
+                    frame = f_t
+                    dial = read_angle_dial_state(frame)
+                    if dial.facing == fplan.target_facing or dial.facing is None:
+                        break
+            if dial.facing is not None and dial.facing != fplan.target_facing:
+                return None
+
+        # 2. Closed-loop servo to takeoff angle BEFORE activating Flight Skill
+        if self._stop_event is not None and self._stop_event.is_set():
+            return None
+        frame, final_ang = self._servo_angle_closed_loop(frame, fplan.target_angle_deg)
+        if self._stop_event is not None and self._stop_event.is_set():
+            return None
+        # Abort flight if physical sector clamped us > 6° away from verified safe landing arc!
+        if final_ang is not None and abs(final_ang - fplan.target_angle_deg) > 6.0:
+            self._log(f"⚠ 飞行起飞角实测受限在 {final_ang:.1f}°（偏离安全落点角 {fplan.target_angle_deg}°），取消起飞防坠崖")
+            return None
+
+        # 3. Activate TNT Flight Skill button (`BTN_FLIGHT_SKILL`) and launch (no attack props!)
+        tap_gap = min(0.18, max(0.02, self.cfg.step_delay_s * 0.8))
+        self._set_state(
+            "BALLISTIC_FLIGHT",
+            f"✈ 飞行安全换位 ({fplan.target_angle_deg}° / {fplan.target_force:.1f}力)",
+            f"{fplan.reason}（飞行不受风力影响，飞后自动结束回合）",
+        )
+        self._log(
+            f"✈ 检测到卡位/不可破坏障碍，激活【飞行】技能安全换位：{fplan.target_facing} "
+            f"{fplan.target_angle_deg}° / {fplan.target_force:.1f}力（{fplan.reason}）"
+        )
+        self.driver.tap_norm(*BTN_FLIGHT_SKILL)
+        if not self._sleep(tap_gap):
+            return None
+        f_pre = self._grab()
+        if f_pre is not None:
+            frame = f_pre
+        if self._stop_event is not None and self._stop_event.is_set():
+            return None
+
+        _, pre_mark = estimate_power_bar_state(frame)
+        hold_ms = self.calibrator.hold_ms_for_force(fplan.target_force)
+        ok_fire, _ = self.driver.touch_hold_norm(*BTN_FIRE, duration_ms=hold_ms)
+        if not ok_fire:
+            return None
+
+        actual_mark: Optional[float] = None
+        if self._sleep(max(0.32, self.cfg.step_delay_s * 1.4)):
+            f_after = self._grab()
+            if f_after is not None:
+                _, actual_mark = estimate_power_bar_state(f_after)
+                self.calibrator.observe_actual_force(
+                    target_force=fplan.target_force,
+                    held_ms=hold_ms,
+                    actual_force=actual_mark,
+                    prev_force=pre_mark,
+                )
+        return (frame, fplan, final_ang, hold_ms, pre_mark, actual_mark)
+
     @staticmethod
     def _is_self_dot_in_viewport(det: FrameDetection) -> bool:
         """On our own turn start, camera snaps onto us so genuine `self_dot` lies inside `box_rect`."""
@@ -1806,6 +2092,42 @@ class BallisticTurnExecutor:
         frame, det = self._rescue_missing_enemy_geometry(frame, det, match_team)
         rep.start_frame = frame
 
+        # 0c. Zero-latency previous-shot outcome evaluation (enemy HP drop + indestructible obstacle detection)
+        turn_idx = int((match_memory or {}).get("turn_counter", 0)) + 1
+        if match_memory is not None:
+            match_memory["turn_counter"] = turn_idx
+            map_fp = str(match_memory.get("map_fingerprint") or "")
+            if not map_fp:
+                map_fp = compute_minimap_fingerprint(det)
+                if map_fp:
+                    match_memory["map_fingerprint"] = map_fp
+            prev_snap = match_memory.get("last_shot")
+            if isinstance(prev_snap, ShotOutcomeSnapshot):
+                ev = evaluate_previous_shot(
+                    last_shot=prev_snap,
+                    cur_frame=frame,
+                    cur_det=det,
+                    match_team=match_team,
+                    match_memory=match_memory,
+                    memory_store=self._memory_store,
+                )
+                if ev is not None:
+                    rep.prev_shot_outcome = ev.outcome
+                    if ev.summary:
+                        self._log(ev.summary)
+                match_memory["last_shot"] = None
+        else:
+            map_fp = compute_minimap_fingerprint(det)
+
+        # Combine in-match indestructible zones + cross-match confirmed zones for this map fingerprint
+        active_indestr: List[IndestructibleZone] = list((match_memory or {}).get("indestructible_zones", []))
+        if self._memory_store is not None and map_fp:
+            for kz in self._memory_store.get_confirmed_zones(map_fp, min_confirmations=2):
+                if not any(z.contains_norm(kz.nx, kz.ny, pad=0.01) for z in active_indestr):
+                    active_indestr.append(kz)
+        active_bands: List[BlockedAngleBand] = list((match_memory or {}).get("blocked_angle_bands", []))
+        enemy_hp_before = read_enemy_hp_ratio(frame, match_team)
+
         # Snapshot pre-turn HUD state (skill slots, ultimate readiness, calibrator) for full match telemetry
         slots_init = classify_skill_bar_slots(frame)
         ult_ready_init, ult_glow_init = detect_ultimate_ready(frame)
@@ -1895,6 +2217,9 @@ class BallisticTurnExecutor:
             tactic_style=self.cfg.tactic_style,
             known_weapon_span_deg=self.observed_weapon_span_deg,
             thick_obstacle_units=self.cfg.thick_obstacle_units,
+            indestructible_zones=active_indestr,
+            blocked_angle_bands=active_bands,
+            facing_sign=req_facing_sign,
         )
 
         # 2b. If flat-ground weapon sector cannot achieve a clean shot, try walking onto an adjacent terrain slope!
@@ -1909,12 +2234,89 @@ class BallisticTurnExecutor:
             req_facing_sign=req_facing_sign,
             req_facing=req_facing,
             match_team=match_team,
+            indestructible_zones=active_indestr,
+            blocked_angle_bands=active_bands,
         )
         rep.repositioned_dir = moved_dir
         rep.stamina_ratio = read_inworld_stamina_ratio(frame, self._last_self_hp_bar)
 
         if self._stop_event is not None and self._stop_event.is_set():
             rep.reason = "stopped"
+            return rep
+
+        # 2c. If STILL trapped behind indestructible obstacles / ceiling / hopeless pit, relocate safely via TNT Flight!
+        flight_res = self._maybe_execute_flight_escape(
+            frame,
+            det,
+            dial,
+            plan,
+            dx=dx,
+            dy=dy,
+            wind_eff=wind_eff,
+            req_facing_sign=req_facing_sign,
+            turn_idx=turn_idx,
+            match_memory=match_memory,
+            indestructible_zones=active_indestr,
+            blocked_angle_bands=active_bands,
+        )
+        if flight_res is not None:
+            f_pre_fly, fplan, fly_ang, fly_hold_ms, fly_pre_mark, fly_actual_mark = flight_res
+            rep.fired = True
+            rep.flight_used = True
+            rep.dx = round(dx, 2)
+            rep.dy = round(dy, 2)
+            rep.wind_eff = wind_eff
+            rep.planned_angle_deg = fplan.target_angle_deg
+            rep.achieved_angle_deg = fly_ang
+            rep.planned_force = fplan.target_force
+            rep.held_fire_ms = fly_hold_ms
+            rep.actual_power_mark = fly_actual_mark
+            rep.pre_fire_frame = f_pre_fly
+            if match_memory is not None:
+                match_memory["last_flight_turn"] = turn_idx
+                match_memory["last_shot"] = ShotOutcomeSnapshot(
+                    turn_idx=turn_idx,
+                    angle_deg=float(fly_ang if fly_ang is not None else fplan.target_angle_deg),
+                    force=float(fplan.target_force),
+                    dx=float(dx),
+                    dy=float(dy),
+                    wind_eff=float(wind_eff),
+                    facing_sign=1 if fplan.target_facing == "right" else -1,
+                    was_dig_shot=False,
+                    was_flight=True,
+                    was_ultimate=False,
+                    enemy_hp_before=enemy_hp_before,
+                    self_xy_norm=(
+                        minimap_point_to_norm((det.self_dot.x, det.self_dot.y), det.minimap_bounds)
+                        if det.self_dot is not None
+                        else None
+                    ),
+                    hit_point_norm=None,
+                    hit_patch_solid_ratio=None,
+                    map_fingerprint=map_fp,
+                    flight_expected_norm=fplan.land_xy_norm,
+                )
+            rep.telemetry = {
+                "match_team": match_team,
+                "dx": rep.dx,
+                "dy": rep.dy,
+                "wind_eff": wind_eff,
+                "prev_shot_outcome": rep.prev_shot_outcome,
+                "flight_used": True,
+                "flight_plan": {
+                    "target_facing": fplan.target_facing,
+                    "target_angle_deg": fplan.target_angle_deg,
+                    "target_force": fplan.target_force,
+                    "land_xy_norm": list(fplan.land_xy_norm),
+                    "unlocks_clean_attack": fplan.unlocks_clean_attack,
+                    "reason": fplan.reason,
+                },
+                "achieved_angle_deg": round(float(fly_ang), 2) if fly_ang is not None else None,
+                "held_fire_ms": int(fly_hold_ms),
+                "pre_shot_power_mark": round(float(fly_pre_mark), 2) if fly_pre_mark is not None else None,
+                "actual_power_mark": round(float(fly_actual_mark), 2) if fly_actual_mark is not None else None,
+                "fired": True,
+            }
             return rep
 
         if plan is None:
@@ -2062,6 +2464,36 @@ class BallisticTurnExecutor:
 
         rep.fired = True
 
+        # Save shot outcome snapshot for zero-latency evaluation on our next turn
+        if match_memory is not None:
+            hp_norm = (
+                minimap_point_to_norm(plan.obstruction.hit_point, det.minimap_bounds)
+                if (plan.is_dig_shot and plan.obstruction.hit_point is not None)
+                else None
+            )
+            hp_solid = measure_solid_ratio_at_norm(det, hp_norm, radius_px=6) if hp_norm is not None else None
+            match_memory["last_shot"] = ShotOutcomeSnapshot(
+                turn_idx=turn_idx,
+                angle_deg=float(final_ang if final_ang is not None else plan.target_angle_deg),
+                force=float(fire_force),
+                dx=float(dx),
+                dy=float(dy),
+                wind_eff=float(wind_eff),
+                facing_sign=int(req_facing_sign),
+                was_dig_shot=bool(plan.is_dig_shot),
+                was_flight=False,
+                was_ultimate=bool(ult_used),
+                enemy_hp_before=enemy_hp_before,
+                self_xy_norm=(
+                    minimap_point_to_norm((det.self_dot.x, det.self_dot.y), det.minimap_bounds)
+                    if det.self_dot is not None
+                    else None
+                ),
+                hit_point_norm=hp_norm,
+                hit_patch_solid_ratio=hp_solid,
+                map_fingerprint=map_fp,
+            )
+
         # 6. Post-shot crimson marker readout & online closed-loop calibrator update
         if self._sleep(max(0.32, self.cfg.step_delay_s * 1.4)):
             f_after = self._grab(det.inworld_enemy_norm)
@@ -2133,6 +2565,10 @@ class BallisticTurnExecutor:
             "ultimate_ready_before": bool(ult_ready_init),
             "ultimate_glow_before": round(float(ult_glow_init), 3),
             "ultimate_used": bool(ult_used),
+            "flight_used": False,
+            "prev_shot_outcome": rep.prev_shot_outcome,
+            "indestructible_zones_count": len(active_indestr),
+            "blocked_angle_bands_count": len(active_bands),
             "props_used": list(props_used),
             "achieved_angle_deg": round(float(final_ang), 2) if final_ang is not None else None,
             "held_fire_ms": int(hold_ms),
