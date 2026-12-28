@@ -27,14 +27,19 @@ import numpy as np
 
 from .match_recorder import (
     ARCHIVE_SCREEN_JPG_QUALITY,
+    DEFAULT_MAX_TOTAL_LOG_MB,
     DEFAULT_UNIFIED_MAX_MATCHES,
+    enforce_logs_disk_budget,
     prune_unified_matches,
     save_full_screen_jpg,
+    trim_log_file_if_needed,
 )
 from .version import APP_VERSION
 
 AUTO_MATCH_SCHEMA_VERSION = "1.0"
 DEFAULT_MAX_RECORDED_MATCHES = DEFAULT_UNIFIED_MAX_MATCHES
+DEFAULT_MAX_FRAMES_PER_AUTO_MATCH = 120
+_MAX_EVENTS_PER_AUTO_MATCH = 2000
 _MAX_PREBATTLE_IMAGES = 100
 
 
@@ -51,11 +56,17 @@ class AutoBattleMatchRecorder:
         *,
         enabled: bool = True,
         max_matches: Optional[int] = DEFAULT_MAX_RECORDED_MATCHES,
+        max_frames_per_match: int = DEFAULT_MAX_FRAMES_PER_AUTO_MATCH,
+        max_total_mb: Optional[float] = None,
     ) -> None:
         self.base_dir: Optional[Path] = Path(base_dir) if base_dir is not None else None
         self.enabled: bool = bool(enabled and self.base_dir is not None)
         self.max_matches: Optional[int] = (
             int(max_matches) if (max_matches is not None and int(max_matches) > 0) else None
+        )
+        self.max_frames_per_match: int = max(0, int(max_frames_per_match))
+        self.max_total_mb: Optional[float] = (
+            float(max_total_mb) if (max_total_mb is not None and float(max_total_mb) > 0) else None
         )
 
         self._seq: int = 0
@@ -70,6 +81,7 @@ class AutoBattleMatchRecorder:
         self._team: str = ""
         self._turn_seq: int = 0
         self._frame_seq: int = 0
+        self._event_seq: int = 0
         self._counts: Dict[str, int] = {}
 
     @property
@@ -83,37 +95,48 @@ class AutoBattleMatchRecorder:
     def _write_event(self, payload: Dict[str, Any]) -> None:
         if not self.enabled or not self._active or self._events_path is None:
             return
+        if self._event_seq >= _MAX_EVENTS_PER_AUTO_MATCH and payload.get("event") != "match_end":
+            return
         try:
             with self._events_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self._event_seq += 1
         except Exception:
             pass
 
     def _prune_old_matches(self) -> None:
-        if not self.enabled or self.base_dir is None or self.max_matches is None:
+        if not self.enabled or self.base_dir is None:
             return
         if not self.base_dir.is_dir():
             return
         try:
-            if self.base_dir.name == "auto_matches":
-                prune_unified_matches(
-                    self.base_dir.parent,
-                    self.max_matches,
-                    active_match_dir=self._match_dir,
-                    keep_slots_for_new=1,
+            if self.max_matches is not None:
+                if self.base_dir.name == "auto_matches":
+                    prune_unified_matches(
+                        self.base_dir.parent,
+                        self.max_matches,
+                        active_match_dir=self._match_dir,
+                        keep_slots_for_new=1,
+                    )
+                else:
+                    dirs = sorted(
+                        [
+                            p
+                            for p in self.base_dir.iterdir()
+                            if p.is_dir() and p.name.startswith("auto_match_") and p != self._match_dir
+                        ],
+                        key=lambda p: p.name,
+                    )
+                    while len(dirs) >= self.max_matches:
+                        oldest = dirs.pop(0)
+                        shutil.rmtree(oldest, ignore_errors=True)
+            if self.max_total_mb is not None:
+                logs_root = self.base_dir.parent if self.base_dir.name == "auto_matches" else self.base_dir
+                enforce_logs_disk_budget(
+                    logs_root,
+                    self.max_total_mb,
+                    active_dirs=[self._match_dir],
                 )
-            else:
-                dirs = sorted(
-                    [
-                        p
-                        for p in self.base_dir.iterdir()
-                        if p.is_dir() and p.name.startswith("auto_match_") and p != self._match_dir
-                    ],
-                    key=lambda p: p.name,
-                )
-                while len(dirs) >= self.max_matches:
-                    oldest = dirs.pop(0)
-                    shutil.rmtree(oldest, ignore_errors=True)
         except Exception:
             pass
 
@@ -191,6 +214,7 @@ class AutoBattleMatchRecorder:
         self._team = ""
         self._turn_seq = 0
         self._frame_seq = 0
+        self._event_seq = 0
         self._counts = {
             "ballistic_turns": 0,
             "sniper_turns": 0,
@@ -231,6 +255,8 @@ class AutoBattleMatchRecorder:
         if not self.enabled or not self._active or self._frames_dir is None or frame_u8 is None:
             return None
         if not isinstance(frame_u8, np.ndarray) or frame_u8.ndim != 3:
+            return None
+        if self.max_frames_per_match > 0 and self._frame_seq >= self.max_frames_per_match:
             return None
         self._frame_seq += 1
         safe = "".join(c if (c.isalnum() or c in ("_", "-")) else "_" for c in tag)[:40] or "frame"
@@ -398,6 +424,7 @@ class AutoBattleMatchRecorder:
                     encoding="utf-8",
                 )
             idx_path = self.base_dir / "index.jsonl"
+            trim_log_file_if_needed(idx_path)
             idx_row = {k: v for k, v in summary.items() if k != "event"}
             with idx_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(idx_row, ensure_ascii=False) + "\n")

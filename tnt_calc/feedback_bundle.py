@@ -33,13 +33,17 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .auto_match_recorder import DEFAULT_MAX_FRAMES_PER_AUTO_MATCH
 from .match_recorder import (
     ARCHIVE_SCREEN_JPG_QUALITY,
     ARCHIVE_SCREEN_MAX_HEIGHT,
     ARCHIVE_SCREEN_MAX_WIDTH,
+    DEFAULT_MAX_KEYFRAMES_PER_MATCH,
+    DEFAULT_MAX_MATCH_DURATION_S,
     DEFAULT_MAX_SESSION_DURATION_S,
     DEFAULT_MAX_SESSION_SCREENS,
     DEFAULT_MAX_SESSIONS,
+    DEFAULT_MAX_TOTAL_LOG_MB,
     DEFAULT_UNIFIED_MAX_MATCHES,
     save_full_screen_jpg,
 )
@@ -301,6 +305,10 @@ def export_feedback_bundle(
             "max_sessions": None if dev_unlim else DEFAULT_MAX_SESSIONS,
             "max_session_duration_s": None if dev_unlim else DEFAULT_MAX_SESSION_DURATION_S,
             "max_session_screens": None if dev_unlim else DEFAULT_MAX_SESSION_SCREENS,
+            "max_match_duration_s": None if dev_unlim else DEFAULT_MAX_MATCH_DURATION_S,
+            "max_keyframes_per_match": None if dev_unlim else DEFAULT_MAX_KEYFRAMES_PER_MATCH,
+            "max_frames_per_auto_match": None if dev_unlim else DEFAULT_MAX_FRAMES_PER_AUTO_MATCH,
+            "max_total_log_mb": None if dev_unlim else DEFAULT_MAX_TOTAL_LOG_MB,
             "archive_screen_max_res": f"{ARCHIVE_SCREEN_MAX_WIDTH}x{ARCHIVE_SCREEN_MAX_HEIGHT}",
             "archive_screen_jpg_quality": ARCHIVE_SCREEN_JPG_QUALITY,
         },

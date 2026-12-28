@@ -50,6 +50,9 @@ DEFAULT_UNIFIED_MAX_MATCHES = 100
 DEFAULT_MAX_SESSIONS = 10
 DEFAULT_MAX_SESSION_DURATION_S = 1800.0  # Auto-rotate long Assist sessions every 30 min
 DEFAULT_MAX_SESSION_SCREENS = 1500       # Or every 1,500 frames (~135 MB ceiling per segment)
+DEFAULT_MAX_MATCH_DURATION_S = 1200.0    # Hard 20-min ceiling per Assist match (breaks phantom-battle deadlock)
+DEFAULT_MAX_KEYFRAMES_PER_MATCH = 300    # Standard cap on non-forced periodic PNG keyframes per Assist match
+DEFAULT_MAX_TOTAL_LOG_MB = 1024.0        # Global 1.0 GB hard disk ceiling across entire battle_logs/
 ARCHIVE_SCREEN_MAX_WIDTH = 1280
 ARCHIVE_SCREEN_MAX_HEIGHT = 720
 ARCHIVE_SCREEN_JPG_QUALITY = 80
@@ -133,6 +136,118 @@ def _extract_auto_farm_img_ts(file_name: str) -> Optional[str]:
     if len(stem) >= 15 and stem[:8].isdigit() and stem[8] == "_" and stem[9:15].isdigit():
         return stem[:15]
     return None
+
+
+def trim_log_file_if_needed(
+    path: Path,
+    max_bytes: int = 1_048_576,
+    keep_bytes: int = 524_288,
+) -> None:
+    """Keep append-only `.jsonl` / `.log` index files strictly bounded on clean newline boundaries."""
+    try:
+        if path.exists() and path.stat().st_size > max_bytes:
+            tail = path.read_bytes()[-keep_bytes:]
+            nl = tail.find(b"\n")
+            path.write_bytes(tail[nl + 1 :] if nl >= 0 else tail)
+    except Exception:
+        pass
+
+
+def enforce_logs_disk_budget(
+    logs_root: Path,
+    max_total_mb: Optional[float],
+    *,
+    active_dirs: Optional[List[Optional[Path]]] = None,
+) -> int:
+    """Hard physical disk-budget circuit breaker across the ENTIRE `battle_logs/` directory tree.
+
+    Scans `match_*`, `auto_matches/auto_match_*`, and `sessions/session_*` chronologically and evicts
+    oldest non-active archives (then stale `auto_farm/*.jpg` if still over budget) until total disk
+    usage under `logs_root` is `<= max_total_mb`.
+    """
+    if max_total_mb is None or float(max_total_mb) <= 0.0 or not logs_root.is_dir():
+        return 0
+    max_bytes = int(float(max_total_mb) * 1024 * 1024)
+
+    protected: set[Path] = set()
+    for ad in active_dirs or ():
+        if ad is not None:
+            try:
+                protected.add(ad.resolve())
+            except Exception:
+                protected.add(ad)
+
+    def _dir_size(d: Path) -> int:
+        total_b = 0
+        try:
+            for f in d.rglob("*"):
+                if f.is_file():
+                    try:
+                        total_b += f.stat().st_size
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return total_b
+
+    def _ts_key(p: Path) -> Tuple[str, str]:
+        nm = p.name
+        for pref in ("auto_match_", "session_", "match_"):
+            if nm.startswith(pref):
+                return (nm[len(pref) :], nm)
+        return (nm, nm)
+
+    candidates: List[Path] = []
+    try:
+        for p in logs_root.iterdir():
+            if p.is_dir() and p.name.startswith("match_"):
+                if p.resolve() not in protected:
+                    candidates.append(p)
+        am_root = logs_root / "auto_matches"
+        if am_root.is_dir():
+            for p in am_root.iterdir():
+                if p.is_dir() and p.name.startswith("auto_match_"):
+                    if p.resolve() not in protected:
+                        candidates.append(p)
+        sess_root = logs_root / "sessions"
+        if sess_root.is_dir():
+            for p in sess_root.iterdir():
+                if p.is_dir() and p.name.startswith("session_"):
+                    if p.resolve() not in protected:
+                        candidates.append(p)
+    except Exception:
+        return 0
+
+    total = _dir_size(logs_root)
+    if total <= max_bytes:
+        return 0
+
+    candidates.sort(key=_ts_key)
+    removed = 0
+    for oldest in candidates:
+        if total <= max_bytes:
+            break
+        sz = _dir_size(oldest)
+        shutil.rmtree(oldest, ignore_errors=True)
+        total = max(0, total - sz)
+        removed += 1
+
+    # Final fallback: if still over budget after evicting non-active match/session dirs, trim oldest `auto_farm/*.jpg`
+    if total > max_bytes:
+        af_dir = logs_root / "auto_farm"
+        if af_dir.is_dir():
+            jpgs = sorted(af_dir.glob("*.jpg"), key=lambda p: p.name)
+            while total > max_bytes and len(jpgs) > 10:
+                old_j = jpgs.pop(0)
+                try:
+                    sz_j = old_j.stat().st_size
+                except Exception:
+                    sz_j = 0
+                old_j.unlink(missing_ok=True)
+                total = max(0, total - sz_j)
+                removed += 1
+
+    return removed
 
 
 def prune_unified_matches(
@@ -725,6 +840,7 @@ class MatchRecorder:
         max_sessions: Optional[int] = None,
         max_session_duration_s: Optional[float] = None,
         max_session_screens: Optional[int] = None,
+        max_match_duration_s: Optional[float] = None,
         max_total_mb: Optional[float] = None,
         max_keyframes_per_match: int = 0,
         async_write: bool = True,
@@ -741,6 +857,11 @@ class MatchRecorder:
         self.max_session_screens: Optional[int] = (
             int(max_session_screens)
             if (max_session_screens is not None and int(max_session_screens) > 0)
+            else None
+        )
+        self.max_match_duration_s: Optional[float] = (
+            float(max_match_duration_s)
+            if (max_match_duration_s is not None and float(max_match_duration_s) > 0)
             else None
         )
         self.max_total_mb: Optional[float] = float(max_total_mb) if (max_total_mb is not None and float(max_total_mb) > 0) else None
@@ -1497,6 +1618,7 @@ class MatchRecorder:
         try:
             idx_path = self.base_dir / "sessions" / "index.jsonl"
             idx_path.parent.mkdir(parents=True, exist_ok=True)
+            trim_log_file_if_needed(idx_path)
             idx_row = {k: v for k, v in summary.items() if k != "event"}
             with idx_path.open("a", encoding="utf-8") as fp:
                 fp.write(json.dumps(idx_row, ensure_ascii=False) + "\n")
@@ -1614,12 +1736,12 @@ class MatchRecorder:
     ) -> Tuple[Optional[str], Optional[str], Optional[Dict[str, Optional[List[int]]]]]:
         if self._frames_dir is None:
             return (None, None, None)
-        if (
-            not force
-            and self.max_keyframes_per_match > 0
-            and self._keyframe_count >= self.max_keyframes_per_match
-        ):
-            return (None, None, None)
+        if self.max_keyframes_per_match > 0:
+            # Stop routine periodic PNGs at `max_keyframes_per_match`; also enforce an absolute
+            # `+40` hard ceiling on forced keyframes so runaway anomaly loops cannot bloat a match.
+            hard_cap = self.max_keyframes_per_match + 40
+            if self._keyframe_count >= hard_cap or (not force and self._keyframe_count >= self.max_keyframes_per_match):
+                return (None, None, None)
 
         idx = self._keyframe_count + 1
         safe_tag = "".join(c if (c.isalnum() or c in ("_", "-")) else "_" for c in tag)[:36] or "kf"
@@ -1870,6 +1992,15 @@ class MatchRecorder:
             self._session_prev_small_rgb = motion_src
 
         power_fill, power_mark = estimate_power_bar_state(full_u8)
+
+        # Hard match-duration safety fuse: breaks any stuck/phantom-battle deadlock so single match & session
+        # can NEVER grow unbounded across hours of AFK or misclassified non-game windows!
+        if (
+            self._active
+            and self.max_match_duration_s is not None
+            and (t_now - self._start_ts) >= self.max_match_duration_s
+        ):
+            self.end_match(reason="max_duration_reached", now=t_now)
 
         # Do not open a match folder while idling in room / loading / lobby screen
         is_battle_signal = in_battle and (
@@ -2473,6 +2604,7 @@ class MatchRecorder:
 
         try:
             idx_path = self.base_dir / "index.jsonl"
+            trim_log_file_if_needed(idx_path)
             with idx_path.open("a", encoding="utf-8") as fp:
                 idx_row = {k: v for k, v in summary.items() if k != "event"}
                 fp.write(json.dumps(idx_row, ensure_ascii=False) + "\n")
@@ -2511,39 +2643,11 @@ class MatchRecorder:
     def _enforce_combined_disk_budget(self) -> None:
         if self.max_total_mb is None or not self.base_dir.is_dir():
             return
-        max_bytes = int(self.max_total_mb * 1024 * 1024)
-
-        def dir_size(d: Path) -> int:
-            return sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
-
-        candidates: List[Path] = []
-        for p in self.base_dir.iterdir():
-            if p.is_dir() and p.name.startswith("match_") and p != self._match_dir:
-                candidates.append(p)
-        sessions_root = self.base_dir / "sessions"
-        if sessions_root.is_dir():
-            for p in sessions_root.iterdir():
-                if p.is_dir() and p.name.startswith("session_") and p != self._session_dir:
-                    candidates.append(p)
-
-        def _ts_key(p: Path) -> str:
-            nm = p.name
-            for pref in ("session_", "match_"):
-                if nm.startswith(pref):
-                    return nm[len(pref) :]
-            return nm
-
-        candidates.sort(key=_ts_key)
-        sizes = [(d, dir_size(d)) for d in candidates]
-        total = sum(sz for _, sz in sizes)
-        if self._match_dir is not None and self._match_dir.is_dir():
-            total += dir_size(self._match_dir)
-        if self._session_dir is not None and self._session_dir.is_dir():
-            total += dir_size(self._session_dir)
-        while total > max_bytes and len(sizes) > 1:
-            oldest, sz = sizes.pop(0)
-            shutil.rmtree(oldest, ignore_errors=True)
-            total -= sz
+        enforce_logs_disk_budget(
+            self.base_dir,
+            self.max_total_mb,
+            active_dirs=[self._match_dir, self._session_dir],
+        )
 
     def _prune_old_matches(self) -> None:
         if self.max_matches is None and self.max_total_mb is None:

@@ -68,8 +68,17 @@ from .hud_detectors import (
     detect_start_game_button,
     detect_turn_countdown,
 )
-from .auto_match_recorder import AutoBattleMatchRecorder, DEFAULT_MAX_RECORDED_MATCHES
-from .match_recorder import ARCHIVE_SCREEN_JPG_QUALITY, estimate_power_bar_state, save_full_screen_jpg
+from .auto_match_recorder import (
+    AutoBattleMatchRecorder,
+    DEFAULT_MAX_FRAMES_PER_AUTO_MATCH,
+    DEFAULT_MAX_RECORDED_MATCHES,
+)
+from .match_recorder import (
+    ARCHIVE_SCREEN_JPG_QUALITY,
+    DEFAULT_MAX_TOTAL_LOG_MB,
+    estimate_power_bar_state,
+    save_full_screen_jpg,
+)
 from .physics import PhysicsParams
 from .profiles import is_dev_unlimited_recording
 from .version import APP_VERSION
@@ -809,10 +818,13 @@ class SniperAutoFarmer:
             ms_per_force=config.power_ms_per_force,
             offset_ms=config.power_offset_ms,
         )
+        dev_unlim = is_dev_unlimited_recording()
         self._match_recorder = AutoBattleMatchRecorder(
             base_dir=(self.debug_dir.parent / "auto_matches") if self.debug_dir is not None else None,
             enabled=bool(config.save_debug_screens and self.debug_dir is not None),
-            max_matches=(None if is_dev_unlimited_recording() else DEFAULT_MAX_RECORDED_MATCHES),
+            max_matches=(None if dev_unlim else DEFAULT_MAX_RECORDED_MATCHES),
+            max_frames_per_match=(0 if dev_unlim else DEFAULT_MAX_FRAMES_PER_AUTO_MATCH),
+            max_total_mb=(None if dev_unlim else DEFAULT_MAX_TOTAL_LOG_MB),
         )
 
         # Per-match state

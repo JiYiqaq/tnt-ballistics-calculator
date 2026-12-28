@@ -22,6 +22,7 @@ from tnt_calc import crash_guard, profiles
 from tnt_calc.account_vault import AccountVault
 from tnt_calc.auto_farm import AutoFarmConfig, SniperAutoFarmer
 from tnt_calc.auto_match_recorder import (
+    DEFAULT_MAX_FRAMES_PER_AUTO_MATCH,
     DEFAULT_MAX_RECORDED_MATCHES,
     AutoBattleMatchRecorder,
     record_prebattle_event,
@@ -33,13 +34,18 @@ from tnt_calc.feedback_bundle import (
     sanitize_config_for_feedback,
 )
 from tnt_calc.match_recorder import (
+    DEFAULT_MAX_KEYFRAMES_PER_MATCH,
+    DEFAULT_MAX_MATCH_DURATION_S,
     DEFAULT_MAX_SESSION_DURATION_S,
     DEFAULT_MAX_SESSION_SCREENS,
     DEFAULT_MAX_SESSIONS,
+    DEFAULT_MAX_TOTAL_LOG_MB,
     DEFAULT_UNIFIED_MAX_MATCHES,
     MatchRecorder,
+    enforce_logs_disk_budget,
     prune_unified_matches,
     save_full_screen_jpg,
+    trim_log_file_if_needed,
 )
 from tnt_calc.physics import PhysicsParams
 from tnt_calc.profiles import AppConfig, is_dev_unlimited_recording
@@ -390,7 +396,9 @@ def test_feedback_export_worker_thread_and_standard_100_match_10_session_default
     assert win._recorder.max_sessions == 10
     assert win._recorder.max_session_duration_s == DEFAULT_MAX_SESSION_DURATION_S
     assert win._recorder.max_session_screens == DEFAULT_MAX_SESSION_SCREENS
-    assert win._recorder.max_total_mb is None
+    assert win._recorder.max_match_duration_s == DEFAULT_MAX_MATCH_DURATION_S
+    assert win._recorder.max_keyframes_per_match == DEFAULT_MAX_KEYFRAMES_PER_MATCH
+    assert win._recorder.max_total_mb == DEFAULT_MAX_TOTAL_LOG_MB
     assert hasattr(win, "btn_feedback") and "📝" in win.btn_feedback.text()
     assert hasattr(win, "btn_settings") and "⚙" in win.btn_settings.text()
 
@@ -422,6 +430,10 @@ def test_feedback_export_worker_thread_and_standard_100_match_10_session_default
         assert m["retention_policy"]["max_sessions"] == 10
         assert m["retention_policy"]["max_session_duration_s"] == DEFAULT_MAX_SESSION_DURATION_S
         assert m["retention_policy"]["max_session_screens"] == DEFAULT_MAX_SESSION_SCREENS
+        assert m["retention_policy"]["max_match_duration_s"] == DEFAULT_MAX_MATCH_DURATION_S
+        assert m["retention_policy"]["max_keyframes_per_match"] == DEFAULT_MAX_KEYFRAMES_PER_MATCH
+        assert m["retention_policy"]["max_frames_per_auto_match"] == DEFAULT_MAX_FRAMES_PER_AUTO_MATCH
+        assert m["retention_policy"]["max_total_log_mb"] == DEFAULT_MAX_TOTAL_LOG_MB
 
     # Background QThread worker emits progress & succeeds off the main thread
     w_prog = []
@@ -459,6 +471,8 @@ def test_feedback_export_worker_thread_and_standard_100_match_10_session_default
     assert win_dev._recorder.max_sessions is None
     assert win_dev._recorder.max_session_duration_s is None
     assert win_dev._recorder.max_session_screens is None
+    assert win_dev._recorder.max_match_duration_s is None
+    assert win_dev._recorder.max_keyframes_per_match == 0
     assert win_dev._recorder.max_total_mb is None
 
     f_dev = AutoFarmPanel(cfg, registry=reg, vault=vault)
@@ -625,3 +639,129 @@ def test_non_battle_static_and_ambient_jitter_screen_throttling(tmp_path: Path):
     )
     assert rec._session_screen_count == calm_count + 1
     rec.close(reason="stopped", now=125.0)
+
+
+def test_disk_safety_fuses_phantom_battle_cap_auto_frame_cap_index_trim_and_global_budget(tmp_path: Path):
+    """Verify all 4 physical disk-safety fuses prevent unbounded growth under worst-case stuck/loop faults."""
+    _app()
+    assert DEFAULT_MAX_MATCH_DURATION_S == 1200.0
+    assert DEFAULT_MAX_KEYFRAMES_PER_MATCH == 300
+    assert DEFAULT_MAX_FRAMES_PER_AUTO_MATCH == 120
+    assert DEFAULT_MAX_TOTAL_LOG_MB == 1024.0
+
+    # 1. Phantom-battle deadlock fuse: match hitting max_match_duration_s force-closes AND unblocks session rotation,
+    #    while periodic keyframes respect max_keyframes_per_match!
+    logs1 = tmp_path / "fuse_match"
+    rec = MatchRecorder(
+        base_dir=logs1,
+        enabled=True,
+        max_matches=5,
+        max_sessions=3,
+        max_session_duration_s=100.0,
+        max_match_duration_s=60.0,
+        max_keyframes_per_match=3,
+        async_write=False,
+    )
+    s0 = rec.begin_session(now=0.0, window_label="雷电模拟器", profile_name="默认", params=PhysicsParams())
+    assert s0 is not None
+    mm = np.full((60, 100, 3), 0.3, dtype=np.float32)
+    wi = np.full((30, 50, 3), 0.4, dtype=np.float32)
+    full = np.full((180, 320, 3), 70, dtype=np.uint8)
+    det_b = FrameDetection(
+        scene="battle",
+        box_rect=(10.0, 10.0, 60.0, 40.0),
+        box_color="green",
+        box_width=50.0,
+        self_dot=DotCandidate(20.0, 25.0, 6.0, 0.9),
+        enemy_dot=DotCandidate(55.0, 25.0, 6.0, 0.9),
+        dx=10.0,
+        dy=0.0,
+    )
+    # Feed 8 periodic frames across t=10..18s -> match opens and periodic keyframes cap at 3!
+    for k in range(8):
+        rec.record_frame(
+            now=10.0 + k * 1.2,
+            mm_rgb=mm,
+            wind_rgb=wi,
+            pass_rgb=None,
+            raw_det=det_b,
+            smooth_det=det_b,
+            recs=[],
+            self_team="blue",
+            team_src="auto2",
+            hud_status="● 10.0距",
+            window_label="雷电模拟器",
+            region=(0, 0, 320, 180),
+            profile_name="默认",
+            params=PhysicsParams(),
+            frame_ms=8.0,
+            in_battle=True,
+            full_u8=full,
+        )
+    m1_dir = rec.current_match_dir
+    assert m1_dir is not None
+    assert rec._keyframe_count == 3  # Strictly capped at max_keyframes_per_match=3!
+
+    # Jump to t=130s (exceeds BOTH max_match_duration_s=60s AND max_session_duration_s=100s!)
+    rec.record_frame(
+        now=130.0,
+        mm_rgb=mm,
+        wind_rgb=wi,
+        pass_rgb=None,
+        raw_det=det_b,
+        smooth_det=det_b,
+        recs=[],
+        self_team="blue",
+        team_src="auto2",
+        hud_status="● 10.0距",
+        window_label="雷电模拟器",
+        region=(0, 0, 320, 180),
+        profile_name="默认",
+        params=PhysicsParams(),
+        frame_ms=8.0,
+        in_battle=True,
+        full_u8=full,
+    )
+    # Match 1 was force-closed with max_duration_reached, session rotated away from s0, and a fresh match opened!
+    assert rec.current_match_dir != m1_dir
+    assert rec.current_session_dir != s0
+    m1_last = json.loads((m1_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert m1_last["event"] == "match_end" and m1_last["end_reason"] == "max_duration_reached"
+    rec.close(reason="stopped", now=135.0)
+
+    # 2. AutoBattleMatchRecorder per-match frame cap fuse
+    am_dir = tmp_path / "fuse_auto" / "auto_matches"
+    arec = AutoBattleMatchRecorder(am_dir, enabled=True, max_matches=5, max_frames_per_match=4)
+    md = arec.begin_match(combat_mode="sniper_farm", first_frame=full)
+    assert md is not None
+    for idx in range(10):
+        arec.record_anomaly(tag=f"loop_{idx}", frame=full)
+    arec.end_match(reason="done")
+    saved_jpgs = list((md / "frames").glob("*.jpg"))
+    assert len(saved_jpgs) == 4  # Strictly capped at max_frames_per_match=4!
+
+    # 3. trim_log_file_if_needed keeps append-only index.jsonl strictly bounded on newline boundaries
+    idx_file = tmp_path / "big_index.jsonl"
+    idx_file.write_text(("{\"match\": 1, \"pad\": \"" + "x" * 200 + "\"}\n") * 80, encoding="utf-8")
+    assert idx_file.stat().st_size > 8192
+    trim_log_file_if_needed(idx_file, max_bytes=8192, keep_bytes=4096)
+    trimmed_text = idx_file.read_text(encoding="utf-8")
+    assert idx_file.stat().st_size <= 4096
+    # Every surviving line must be valid JSON (clean newline boundary!)
+    for ln in trimmed_text.splitlines():
+        assert json.loads(ln)["match"] == 1
+
+    # 4. Global hard disk budget circuit breaker (`enforce_logs_disk_budget`) evicts oldest across ALL 3 archive types
+    blog = tmp_path / "budget_logs"
+    m_old = blog / "match_20261227_100000_000_01"
+    s_mid = blog / "sessions" / "session_20261227_110000_000"
+    a_new = blog / "auto_matches" / "auto_match_20261227_120000_000_01"
+    for d in (m_old, s_mid, a_new):
+        d.mkdir(parents=True)
+        (d / "blob.bin").write_bytes(b"A" * (600 * 1024))  # 600 KB each -> 1.8 MB total
+
+    evicted = enforce_logs_disk_budget(blog, max_total_mb=1.0, active_dirs=[a_new])
+    assert evicted == 2
+    assert not m_old.exists()
+    assert not s_mid.exists()
+    assert a_new.is_dir()

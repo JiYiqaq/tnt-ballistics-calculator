@@ -64,26 +64,43 @@ def install_crash_handlers(
 
         orig_sys_hook = sys.excepthook
         orig_thr_hook = threading.excepthook
+        runtime_bytes_written = [0]
+        runtime_cap_notified = [False]
+        _RUNTIME_CAP_BYTES = 1_048_576  # Cap runaway runtime exception spam at 1 MB per process
 
-        def _sys_hook(exc_type, exc_value, exc_tb) -> None:
+        def _write_capped_exc(header: str, exc_type, exc_value, exc_tb) -> None:
             with _LOG_LOCK:
                 try:
-                    fh.write(f"\n[UNCAUGHT SYS EXCEPTION {time.strftime('%Y-%m-%d %H:%M:%S')}]\n")
-                    traceback.print_exception(exc_type, exc_value, exc_tb, file=fh)
+                    if runtime_bytes_written[0] >= _RUNTIME_CAP_BYTES:
+                        if not runtime_cap_notified[0]:
+                            fh.write("\n[crash.log runtime 1 MB safety cap reached; further exceptions muted]\n")
+                            fh.flush()
+                            runtime_cap_notified[0] = True
+                        return
+                    block = header + "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+                    fh.write(block)
                     fh.flush()
+                    runtime_bytes_written[0] += len(block.encode("utf-8", errors="ignore"))
                 except Exception:
                     pass
+
+        def _sys_hook(exc_type, exc_value, exc_tb) -> None:
+            _write_capped_exc(
+                f"\n[UNCAUGHT SYS EXCEPTION {time.strftime('%Y-%m-%d %H:%M:%S')}]\n",
+                exc_type,
+                exc_value,
+                exc_tb,
+            )
             orig_sys_hook(exc_type, exc_value, exc_tb)
 
         def _thr_hook(args: threading.ExceptHookArgs) -> None:
-            with _LOG_LOCK:
-                try:
-                    tname = args.thread.name if args.thread is not None else "unknown"
-                    fh.write(f"\n[UNCAUGHT THREAD EXCEPTION ({tname}) {time.strftime('%Y-%m-%d %H:%M:%S')}]\n")
-                    traceback.print_exception(args.exc_type, args.exc_value, args.exc_traceback, file=fh)
-                    fh.flush()
-                except Exception:
-                    pass
+            tname = args.thread.name if args.thread is not None else "unknown"
+            _write_capped_exc(
+                f"\n[UNCAUGHT THREAD EXCEPTION ({tname}) {time.strftime('%Y-%m-%d %H:%M:%S')}]\n",
+                args.exc_type,
+                args.exc_value,
+                args.exc_traceback,
+            )
             orig_thr_hook(args)
 
         sys.excepthook = _sys_hook
