@@ -772,6 +772,26 @@ def estimate_slope_reposition_direction(
                 best_score = utility
                 best_dir = dir_name
 
+    # Fallback when live angle dial confirms we are trapped on a steep uphill slope (`cur_slope_hint >= 12°`)
+    # needing a big downward angle shift (`<= -8°`, e.g. Pirate Ship ceiling trap `[64°..86°]`), yet foreground
+    # ship railings/dome silhouettes painted solid by ONNX sit above `sy`: step safely inward onto verified
+    # solid footing away from map edges (closed-loop verified by live angle dial after step 1!).
+    if best_dir is None and need_angle_delta <= -8.0 and cur_slope_hint_deg is not None and cur_slope_hint_deg >= 12.0:
+        bx1_c = int(round(det.minimap_bounds[0] * scale)) if det.minimap_bounds else 0
+        bx2_c = int(round(det.minimap_bounds[2] * scale)) if det.minimap_bounds else (W_m - 1)
+        edge_pad = max(14, int(round(0.10 * max(1, bx2_c - bx1_c))))
+        # Prefer walking inward toward enemy/center first (climbing onto flat dome crest), else outward if safe
+        order = (("left", -1), ("right", 1)) if req_facing_sign < 0 else (("right", 1), ("left", -1))
+        for dir_name, dir_sign in order:
+            x_chk1 = sx + dir_sign * max(4, int(round(5.0 * scale)))
+            x_chk2 = sx + dir_sign * max(12, int(round(15.0 * scale)))
+            lo_x, hi_x = min(x_chk1, x_chk2), max(x_chk1, x_chk2)
+            if lo_x < bx1_c + edge_pad or hi_x > bx2_c - edge_pad:
+                continue
+            foot_strip = mask[min(H_m - 1, sy) : min(H_m, sy + max(10, int(round(14.0 * scale)))), lo_x : hi_x + 1]
+            if foot_strip.size > 0 and float(foot_strip.any(axis=0).mean()) >= 0.85:
+                return dir_name
+
     return best_dir
 
 

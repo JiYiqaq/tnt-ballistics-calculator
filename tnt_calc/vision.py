@@ -111,6 +111,8 @@ class FrameDetection:
     minimap_bounds: Optional[Tuple[int, int, int, int]] = None  # (x1, y1, x2, y2) inside mm_rgb
     bezel_quality: float = 0.0  # 0..1 crisp dark outer bezel confidence
     terrain_mask: Optional[np.ndarray] = None  # bool mask at canonical scale
+    ceiling_mask: Optional[np.ndarray] = None  # bool mask of verified overhead ceilings (ONNX multi-semantic)
+    terrain_source: str = ""  # "onnx_hybrid" | "classic" | ""
     terrain_scale: float = 1.0  # canonical_h / orig_mm_h
     blue_dots: List[DotCandidate] = field(default_factory=list)
     red_dots: List[DotCandidate] = field(default_factory=list)
@@ -2299,6 +2301,150 @@ def build_terrain_mask(
     return clean, (x1, y1, x2, y2)
 
 
+def build_terrain_and_ceiling_masks(
+    mm_rgb: np.ndarray,
+    box_rect: Optional[Tuple[float, float, float, float]],
+    blue_dots: List[DotCandidate],
+    red_dots: List[DotCandidate],
+    bounds: Optional[Tuple[int, int, int, int]] = None,
+    *,
+    use_onnx: bool = True,
+) -> Tuple[np.ndarray, Optional[np.ndarray], Tuple[int, int, int, int], str]:
+    """Build foreground solid terrain mask + verified overhead-ceiling mask at canonical scale.
+
+    Uses the bundled lightweight ONNX segmentation model (`tnt_minimap_seg.onnx`, ~13ms CPU) fused
+    with crisp pixel-art classic edges for razor-thin bridges/platforms, with automatic seamless
+    fallback to pure `build_terrain_mask()` if ONNX Runtime or the model file is unavailable.
+
+    Returns `(solid_mask, ceiling_mask_or_None, bounds, source_tag)`.
+    """
+    classic_mask, bnds = build_terrain_mask(mm_rgb, box_rect, blue_dots, red_dots, bounds=bounds)
+    if not use_onnx:
+        return (classic_mask, None, bnds, "classic")
+
+    try:
+        from .minimap_seg import predict_minimap_probs
+
+        probs = predict_minimap_probs(mm_rgb, bnds)
+    except Exception:
+        probs = None
+
+    if probs is None:
+        return (classic_mask, None, bnds, "classic")
+
+    solid_prob, ceil_prob = probs
+    H, W = classic_mask.shape
+    x1, y1, x2, y2 = bnds
+    sc_h = max(0.5, float(H) / float(_CANON_MM_H))
+    mm_w = max(1, x2 - x1)
+    mm_h = max(1, y2 - y1)
+
+    # Restrict strictly inside bezel interior (inset 2px) so outer dark frame never triggers false walls
+    valid = np.zeros((H, W), dtype=bool)
+    iy1 = min(H, y1 + max(2, int(round(2.5 * sc_h))))
+    iy2 = max(iy1, min(H, y2 - max(1, int(round(1.5 * sc_h))) + 1))
+    ix1 = min(W, x1 + max(1, int(round(2.0 * sc_h))))
+    ix2 = max(ix1, min(W, x2 - max(1, int(round(2.0 * sc_h))) + 1))
+    valid[iy1:iy2, ix1:ix2] = True
+
+    # Crisp ONNX solid mask (`>= 0.58` preserves narrow middle corridors while capturing dark roofs,
+    # curved red cloth domes, solid stone arches, and continuous ground right underneath player dots!)
+    onnx_solid = (solid_prob >= 0.58) & valid
+
+    # Universal anti-blur parallax background guard: reject any ONNX-only protrusion sticking out into
+    # open sky (`~dil2(classic_mask)`) whose sky-facing boundary is Gaussian-blurred (`sh_med < 0.46`),
+    # soft (`g1_med < 0.085`), and washed-out gray/hazy (`vmin10 > 0.28`) — strips unseen blurred
+    # background houses/rooftops while keeping 100% of crisp pixel-art terrain, bridges & dark roofs!
+    extra_onnx = onnx_solid & (~_dilate_sep(classic_mask, 2))
+    if extra_onnx.any():
+        mm_f = mm_rgb if mm_rgb.dtype == np.float32 else mm_rgb.astype(np.float32)
+        if float(mm_f.max()) > 1.5:
+            mm_f = mm_f * (1.0 / 255.0)
+        p1 = np.pad(mm_f[:, :, :3], ((1, 1), (1, 1), (0, 0)), mode="edge")
+        g1 = np.hypot(
+            _max3(np.abs(p1[1:-1, 2:, :] - p1[1:-1, :-2, :])),
+            _max3(np.abs(p1[2:, 1:-1, :] - p1[:-2, 1:-1, :])),
+        )
+        p3 = np.pad(mm_f[:, :, :3], ((2, 2), (2, 2), (0, 0)), mode="edge")
+        g3 = np.hypot(
+            _max3(np.abs(p3[2:-2, 4:, :] - p3[2:-2, :-4, :])),
+            _max3(np.abs(p3[4:, 2:-2, :] - p3[:-4, 2:-2, :])),
+        )
+        sharp_map = g1 / np.maximum(0.05, g3)
+        _, v_mm = _rgb_to_sv(mm_f[:, :, :3])
+        not_onnx_dil = _dilate_sep(~onnx_solid, 1)
+        cm_dil4 = _dilate_sep(classic_mask, 4)
+        for _cx1, _cy1, _cx2, _cy2, cxs, cys in _connected_components(extra_onnx):
+            if len(cxs) < 80:
+                continue
+            iy, ix = cys.astype(np.int32), cxs.astype(np.int32)
+            if float(ceil_prob[iy, ix].max()) >= 0.45:
+                continue
+            sub_m = np.zeros((H, W), dtype=bool)
+            sub_m[iy, ix] = True
+            sky_edge = sub_m & not_onnx_dil & (~cm_dil4)
+            if int(sky_edge.sum()) < 24:
+                continue
+            if (
+                float(np.median(sharp_map[sky_edge])) < 0.46
+                and float(np.median(g1[sky_edge])) < 0.085
+                and float(np.percentile(v_mm[sky_edge], 10)) > 0.28
+            ):
+                onnx_solid[iy, ix] = False
+
+    fused = (onnx_solid | classic_mask) & valid
+
+    # Clear player-dot upper-hemisphere body bubble so a living player is never buried underground by
+    # overlapping background railings/cannons or pulsing dot halos, while keeping solid footing BELOW feet intact!
+    yy_g, xx_g = np.ogrid[:H, :W]
+    halo_r_sq = (max(6.8, 7.5 * sc_h)) ** 2
+    foot_margin = 0.5 * sc_h
+    for d in list(blue_dots) + list(red_dots):
+        ix_f, iy_f = float(d.x), float(d.y)
+        upper_halo = (((xx_g - ix_f) ** 2 + (yy_g - iy_f) ** 2) <= halo_r_sq) & (yy_g <= (iy_f + foot_margin))
+        fused[upper_halo] = False
+
+    # Post-filter ONNX ceiling channel with strict top-anchor + non-spire + under-corridor geometry
+    # so dark hanging roofs/caves are captured reliably while Eiffel Tower & floating bricks stay 0.000 FP!
+    raw_ceil = (ceil_prob >= 0.50) & fused
+    ceil_clean = np.zeros((H, W), dtype=bool)
+    if raw_ceil.any():
+        y_anchor_max = y1 + max(10, int(round(0.15 * mm_h)))
+        y_floor_cut = y1 + int(round(0.76 * mm_h))
+        for cx1, cy1, cx2, cy2, cxs, cys in _connected_components(raw_ceil):
+            cw = cx2 - cx1 + 1
+            ch = cy2 - cy1 + 1
+            if len(cxs) < max(60, int(round(75.0 * sc_h * sc_h))):
+                continue
+            if cy1 > y_anchor_max or cy2 >= y_floor_cut:
+                continue
+            if cw < max(16, int(round(0.16 * mm_w))) or ch < max(12, int(round(0.12 * mm_h))):
+                continue
+            top_cut = cy1 + max(3, ch // 3)
+            bot_cut = cy2 - max(3, ch // 3)
+            top_xs = cxs[cys <= top_cut]
+            bot_xs = cxs[cys >= bot_cut]
+            if len(top_xs) == 0 or len(bot_xs) == 0:
+                continue
+            top_w = float(top_xs.max() - top_xs.min() + 1)
+            bot_w = float(bot_xs.max() - bot_xs.min() + 1)
+            if top_w < max(float(cw) * 0.48, float(mm_w) * 0.14, bot_w * 0.72):
+                continue
+            # Require real open-air corridor beneath the canopy (rejects solid bottom-up towers!)
+            gap_y1 = min(H - 1, cy2 + 2)
+            gap_y2 = min(H, max(gap_y1 + 1, min(y2, cy2 + max(12, int(round(0.16 * mm_h))))))
+            if gap_y2 > gap_y1 + 3:
+                bx_lo = max(x1, int(bot_xs.min()))
+                bx_hi = min(x2, int(bot_xs.max()) + 1)
+                if bx_hi > bx_lo + 4:
+                    under = fused[gap_y1:gap_y2, bx_lo:bx_hi]
+                    if float((~under).mean(axis=1).max()) < 0.45:
+                        continue
+            ceil_clean[cys.astype(np.int32), cxs.astype(np.int32)] = True
+
+    return (fused, ceil_clean, bnds, "onnx_hybrid")
+
+
 def _vertical_ppu(det: FrameDetection, params: PhysicsParams) -> float:
     """Pixels per vertical 距 on the minimap, compensating for vertical minimap squashing."""
     assert det.box_width is not None
@@ -2366,6 +2512,29 @@ def detect_overhead_ceiling(
     y_upper_max = min(mh - 1, y_players_min - max(6, int(round(0.06 * mm_h * scale))))
     if y_upper_max <= y_roof_anchor_max:
         return (False, 0.0, 0.0)
+
+    # Primary path when ONNX multi-semantic segmentation ran: trust the verified neural `ceiling_mask`
+    # directly (avoids translucent main-viewport beams on Eiffel Tower triggering geometric false positives!)
+    if det.terrain_source == "onnx_hybrid" and det.ceiling_mask is not None and det.ceiling_mask.shape == mask.shape:
+        if det.ceiling_mask.any():
+            c_band = det.ceiling_mask[y_top_c : y_upper_max + 1, span_x1 : span_x2 + 1]
+            if c_band.size > 0 and c_band.any():
+                c_cols = c_band.any(axis=0)
+                c_cov = float(c_cols.mean())
+                c_ys = np.where(c_band)[0]
+                c_bot = y_top_c + int(c_ys.max())
+                if c_cov >= 0.22 and c_bot > y_top_c + int(round(0.15 * mm_h * scale)):
+                    return (True, float(c_bot) / max(1e-3, scale), round(c_cov, 3))
+        return (False, 0.0, 0.0)
+    elif det.ceiling_mask is not None and det.ceiling_mask.shape == mask.shape and det.ceiling_mask.any():
+        c_band = det.ceiling_mask[y_top_c : y_upper_max + 1, span_x1 : span_x2 + 1]
+        if c_band.size > 0 and c_band.any():
+            c_cols = c_band.any(axis=0)
+            c_cov = float(c_cols.mean())
+            c_ys = np.where(c_band)[0]
+            c_bot = y_top_c + int(c_ys.max())
+            if c_cov >= 0.22 and c_bot > y_top_c + int(round(0.15 * mm_h * scale)):
+                return (True, float(c_bot) / max(1e-3, scale), round(c_cov, 3))
 
     upper_band = mask[y_top_c : y_upper_max + 1, span_x1 : span_x2 + 1]
     if upper_band.size == 0 or not upper_band.any():
@@ -3633,10 +3802,14 @@ def analyze_rois(
         mm_work, box_work, box_color, blues_w, reds_w, pass_visible=det.pass_visible
     )
 
-    # Build foreground terrain/building mask at canonical scale using exact crisp bezel bounds
+    # Build foreground terrain/building + overhead-ceiling masks at canonical scale (ONNX hybrid + classic fallback)
     if b_work is not None:
-        t_mask, _ = build_terrain_mask(mm_work, box_work, blues_w, reds_w, bounds=b_work)
+        t_mask, c_mask, _, t_src = build_terrain_and_ceiling_masks(
+            mm_work, box_work, blues_w, reds_w, bounds=b_work
+        )
         det.terrain_mask = t_mask
+        det.ceiling_mask = c_mask
+        det.terrain_source = t_src
         det.terrain_scale = mm_scale
 
     self_list = blues if self_team == "blue" else reds

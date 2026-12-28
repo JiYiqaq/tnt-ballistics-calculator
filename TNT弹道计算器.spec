@@ -75,6 +75,7 @@ a = Analysis(
         ("assets/app_icon.ico", "assets"),
         ("assets/ui", "assets/ui"),
         ("assets/templates", "assets/templates"),
+        ("tnt_calc/assets/tnt_minimap_seg.onnx", "tnt_calc/assets"),
         *EXTRA_DATAS,
     ],
     hiddenimports=[],
