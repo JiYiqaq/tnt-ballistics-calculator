@@ -48,6 +48,8 @@ RECORDER_SCHEMA_VERSION = "2.1"
 # Unified rolling retention & archival defaults for standard users
 DEFAULT_UNIFIED_MAX_MATCHES = 100
 DEFAULT_MAX_SESSIONS = 10
+DEFAULT_MAX_SESSION_DURATION_S = 1800.0  # Auto-rotate long Assist sessions every 30 min
+DEFAULT_MAX_SESSION_SCREENS = 1500       # Or every 1,500 frames (~135 MB ceiling per segment)
 ARCHIVE_SCREEN_MAX_WIDTH = 1280
 ARCHIVE_SCREEN_MAX_HEIGHT = 720
 ARCHIVE_SCREEN_JPG_QUALITY = 80
@@ -702,11 +704,11 @@ class MatchRecorder:
 
     # Full-session native-resolution JPEG cadence (like a smart adaptive screen recorder)
     SESSION_BATTLE_SCREEN_INTERVAL_S = 0.5
-    SESSION_IDLE_SCREEN_INTERVAL_S = 1.0
-    SESSION_STATIC_SCREEN_INTERVAL_S = 5.0
+    SESSION_IDLE_SCREEN_INTERVAL_S = 2.5
+    SESSION_STATIC_SCREEN_INTERVAL_S = 30.0
     SESSION_MOTION_SCREEN_COOLDOWN_S = 0.45
     SESSION_MOTION_THRESHOLD = 0.042
-    SESSION_STATIC_THRESHOLD = 0.0025
+    SESSION_STATIC_THRESHOLD = 0.012
     SESSION_STATIC_HOLD_S = 10.0
     SHOT_BURST_WINDOW_S = 6.0
     INPUT_BURST_WINDOW_S = 3.5
@@ -721,6 +723,8 @@ class MatchRecorder:
         enabled: bool = True,
         max_matches: Optional[int] = None,
         max_sessions: Optional[int] = None,
+        max_session_duration_s: Optional[float] = None,
+        max_session_screens: Optional[int] = None,
         max_total_mb: Optional[float] = None,
         max_keyframes_per_match: int = 0,
         async_write: bool = True,
@@ -729,6 +733,16 @@ class MatchRecorder:
         self.enabled = enabled
         self.max_matches: Optional[int] = int(max_matches) if (max_matches is not None and int(max_matches) > 0) else None
         self.max_sessions: Optional[int] = int(max_sessions) if (max_sessions is not None and int(max_sessions) > 0) else None
+        self.max_session_duration_s: Optional[float] = (
+            float(max_session_duration_s)
+            if (max_session_duration_s is not None and float(max_session_duration_s) > 0)
+            else None
+        )
+        self.max_session_screens: Optional[int] = (
+            int(max_session_screens)
+            if (max_session_screens is not None and int(max_session_screens) > 0)
+            else None
+        )
         self.max_total_mb: Optional[float] = float(max_total_mb) if (max_total_mb is not None and float(max_total_mb) > 0) else None
         self.max_keyframes_per_match: int = max(0, int(max_keyframes_per_match))
 
@@ -811,6 +825,8 @@ class MatchRecorder:
         self._session_last_region: Optional[Tuple[int, int, int, int]] = None
         self._session_last_viewport_wh: Optional[Tuple[int, int]] = None
         self._session_last_window_label: str = ""
+        self._session_profile_name: str = ""
+        self._session_params: Optional[PhysicsParams] = None
 
     @property
     def is_recording_match(self) -> bool:
@@ -916,6 +932,8 @@ class MatchRecorder:
         self._session_last_region = region
         self._session_last_viewport_wh = None
         self._session_last_window_label = window_label
+        self._session_profile_name = profile_name
+        self._session_params = params
 
         payload: Dict[str, Any] = {
             "event": "session_start",
@@ -936,6 +954,68 @@ class MatchRecorder:
 
     def _trigger_session_burst(self, t_now: float, duration_s: float) -> None:
         self._session_burst_until_ts = max(self._session_burst_until_ts, t_now + duration_s)
+
+    def _session_needs_rotation(self, t_now: float) -> Optional[str]:
+        if not self._session_active:
+            return None
+        if (
+            self.max_session_duration_s is not None
+            and (t_now - self._session_start_ts) >= self.max_session_duration_s
+        ):
+            return "auto_rotate_duration"
+        if (
+            self.max_session_screens is not None
+            and self._session_screen_count >= self.max_session_screens
+        ):
+            return "auto_rotate_screens"
+        return None
+
+    def _maybe_rotate_session(
+        self,
+        t_now: float,
+        *,
+        window_label: Optional[str] = None,
+        region: Optional[Tuple[int, int, int, int]] = None,
+        profile_name: Optional[str] = None,
+        params: Optional[PhysicsParams] = None,
+    ) -> bool:
+        """Rotate an oversized/long-running continuous session into a fresh segment without splitting active matches.
+
+        Triggers rolling cleanup of expired sessions (`max_sessions`) so 24/7 idle or active Assist runs
+        always stay bounded on disk.
+        """
+        if not self.enabled or not self._session_active or self._active:
+            return False
+        rotate_reason = self._session_needs_rotation(t_now)
+        if rotate_reason is None:
+            return False
+
+        prev_sid = self._session_id
+        prev_label = window_label if window_label else self._session_last_window_label
+        prev_region = region if region is not None else self._session_last_region
+        prev_profile = profile_name if profile_name else self._session_profile_name
+        prev_params = params if params is not None else self._session_params
+        prev_scene = self._session_last_scene
+        prev_small_rgb = self._session_prev_small_rgb
+        prev_motion_ts = self._session_last_motion_ts
+
+        self.end_session(reason=rotate_reason, now=t_now)
+        new_dir = self.begin_session(
+            now=t_now,
+            window_label=prev_label,
+            region=prev_region,
+            profile_name=prev_profile,
+            params=prev_params,
+            extra={"continued_from": prev_sid, "rotate_reason": rotate_reason},
+        )
+        if new_dir is None:
+            return False
+        # Preserve idle/static continuity so silent background rotation doesn't spike burst screenshots
+        self._session_last_scene = prev_scene
+        self._session_prev_small_rgb = prev_small_rgb
+        self._session_last_motion_ts = prev_motion_ts
+        self._session_burst_until_ts = t_now
+        return True
 
     def _write_timeline_entry(self, entry_type: str, data: Dict[str, Any], *, t_now: float) -> None:
         """Append a compact high-signal entry to `sessions/session_*/input_events.jsonl`."""
@@ -1047,6 +1127,10 @@ class MatchRecorder:
         if not self.enabled or not self._session_active or self._session_events_path is None:
             return
         t_now = time.monotonic() if now is None else now
+        if not self._active:
+            self._maybe_rotate_session(t_now)
+            if not self._session_active or self._session_events_path is None:
+                return
         if (t_now - self._session_last_no_win_ts) < 5.0:
             return
         self._session_last_no_win_ts = t_now
@@ -1090,6 +1174,16 @@ class MatchRecorder:
         if not self._session_active:
             self.begin_session(
                 now=t_now,
+                window_label=window_label,
+                region=region,
+                profile_name=profile_name,
+                params=params,
+            )
+            if not self._session_active:
+                return
+        elif not self._active and not just_exited_battle:
+            self._maybe_rotate_session(
+                t_now,
                 window_label=window_label,
                 region=region,
                 profile_name=profile_name,
@@ -2384,6 +2478,10 @@ class MatchRecorder:
                 fp.write(json.dumps(idx_row, ensure_ascii=False) + "\n")
         except Exception:
             pass
+
+        # If a long-running Assist session hit its rotation threshold mid-battle, rotate cleanly now!
+        if self._session_active and reason not in ("app_closed", "stopped", "disabled"):
+            self._maybe_rotate_session(t_now)
         return summary
 
     def _prune_old_sessions(self) -> None:

@@ -33,6 +33,8 @@ from tnt_calc.feedback_bundle import (
     sanitize_config_for_feedback,
 )
 from tnt_calc.match_recorder import (
+    DEFAULT_MAX_SESSION_DURATION_S,
+    DEFAULT_MAX_SESSION_SCREENS,
     DEFAULT_MAX_SESSIONS,
     DEFAULT_UNIFIED_MAX_MATCHES,
     MatchRecorder,
@@ -386,6 +388,8 @@ def test_feedback_export_worker_thread_and_standard_100_match_10_session_default
     assert win._recorder.enabled is True
     assert win._recorder.max_matches == 100
     assert win._recorder.max_sessions == 10
+    assert win._recorder.max_session_duration_s == DEFAULT_MAX_SESSION_DURATION_S
+    assert win._recorder.max_session_screens == DEFAULT_MAX_SESSION_SCREENS
     assert win._recorder.max_total_mb is None
     assert hasattr(win, "btn_feedback") and "📝" in win.btn_feedback.text()
     assert hasattr(win, "btn_settings") and "⚙" in win.btn_settings.text()
@@ -416,6 +420,8 @@ def test_feedback_export_worker_thread_and_standard_100_match_10_session_default
         assert m["build_flavor"] == "standard_100_matches"
         assert m["retention_policy"]["unified_max_matches"] == 100
         assert m["retention_policy"]["max_sessions"] == 10
+        assert m["retention_policy"]["max_session_duration_s"] == DEFAULT_MAX_SESSION_DURATION_S
+        assert m["retention_policy"]["max_session_screens"] == DEFAULT_MAX_SESSION_SCREENS
 
     # Background QThread worker emits progress & succeeds off the main thread
     w_prog = []
@@ -451,6 +457,8 @@ def test_feedback_export_worker_thread_and_standard_100_match_10_session_default
     win_dev._battle_scanned_once = True
     assert win_dev._recorder.max_matches is None
     assert win_dev._recorder.max_sessions is None
+    assert win_dev._recorder.max_session_duration_s is None
+    assert win_dev._recorder.max_session_screens is None
     assert win_dev._recorder.max_total_mb is None
 
     f_dev = AutoFarmPanel(cfg, registry=reg, vault=vault)
@@ -469,3 +477,151 @@ def test_feedback_export_worker_thread_and_standard_100_match_10_session_default
     b_dev.close()
     win_dev.close()
     app.processEvents()
+
+
+def test_session_auto_rotation_duration_screens_and_midbattle_deferral(tmp_path: Path):
+    """Long-running Assist sessions MUST auto-rotate by duration or screen count & prune old segments,
+    while NEVER splitting an active in-progress match across two sessions."""
+    _app()
+    assert DEFAULT_MAX_SESSION_DURATION_S == 1800.0
+    assert DEFAULT_MAX_SESSION_SCREENS == 1500
+
+    # 1. Duration-based auto-rotation over a simulated long idle run -> strictly capped at max_sessions=3
+    logs1 = tmp_path / "dur_logs"
+    rec1 = MatchRecorder(
+        base_dir=logs1,
+        enabled=True,
+        max_matches=10,
+        max_sessions=3,
+        max_session_duration_s=60.0,
+        max_session_screens=1500,
+        async_write=False,
+    )
+    frame_a = np.full((180, 320, 3), 50, dtype=np.uint8)
+    s0 = rec1.begin_session(now=0.0, window_label="雷电模拟器", profile_name="默认", params=PhysicsParams())
+    assert s0 is not None
+    seen_dirs = [s0]
+    for step in range(1, 32):
+        t = step * 10.0  # 10s -> 310s (> 5 x 60s segments!)
+        rec1.record_non_battle_frame(
+            now=t,
+            scene="lobby",
+            full_u8=frame_a,
+            window_label="雷电模拟器",
+            profile_name="默认",
+            params=PhysicsParams(),
+        )
+        if rec1.current_session_dir is not None and rec1.current_session_dir != seen_dirs[-1]:
+            seen_dirs.append(rec1.current_session_dir)
+    rec1.close(reason="stopped", now=320.0)
+
+    assert len(seen_dirs) >= 5, f"Expected >=5 rotated segments over 310s, got {len(seen_dirs)}"
+    kept = sorted((logs1 / "sessions").glob("session_*"))
+    assert len(kept) == 3, f"Expected rolling prune to keep 3 sessions, got {len(kept)}"
+    # Latest rotated session must record continued_from & rotate_reason
+    first_ev = json.loads((kept[-1] / "session_events.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert first_ev["event"] == "session_start"
+    assert first_ev.get("continued_from")
+    assert first_ev.get("rotate_reason") == "auto_rotate_duration"
+
+    # 2. Screen-count threshold hit mid-battle MUST defer rotation until end_match()!
+    logs2 = tmp_path / "scr_logs"
+    rec2 = MatchRecorder(
+        base_dir=logs2,
+        enabled=True,
+        max_matches=10,
+        max_sessions=2,
+        max_session_duration_s=1800.0,
+        max_session_screens=3,
+        async_write=False,
+    )
+    s_init = rec2.begin_session(now=0.0, window_label="雷电模拟器", profile_name="默认", params=PhysicsParams())
+    assert s_init is not None
+    mm = np.full((60, 100, 3), 0.3, dtype=np.float32)
+    wi = np.full((30, 50, 3), 0.4, dtype=np.float32)
+    det_b = FrameDetection(
+        scene="battle",
+        box_rect=(10.0, 10.0, 60.0, 40.0),
+        box_color="green",
+        box_width=50.0,
+        self_dot=DotCandidate(20.0, 25.0, 6.0, 0.9),
+        enemy_dot=DotCandidate(55.0, 25.0, 6.0, 0.9),
+        dx=10.0,
+        dy=0.0,
+    )
+    for k in range(6):
+        rec2.record_frame(
+            now=5.0 + k * 0.6,
+            mm_rgb=mm,
+            wind_rgb=wi,
+            pass_rgb=None,
+            raw_det=det_b,
+            smooth_det=det_b,
+            recs=[],
+            self_team="blue",
+            team_src="auto2",
+            hud_status="● 10.0距",
+            window_label="雷电模拟器",
+            region=(0, 0, 320, 180),
+            profile_name="默认",
+            params=PhysicsParams(),
+            frame_ms=10.0,
+            in_battle=True,
+            full_u8=frame_a,
+        )
+        # Must NEVER rotate mid-match even after exceeding 3 screens!
+        assert rec2.current_session_dir == s_init
+
+    assert rec2._session_screen_count >= 4
+    rec2.end_match(reason="room_return", now=12.0)
+    # Immediately rotated to a fresh segment once match ended!
+    assert rec2.current_session_dir is not None and rec2.current_session_dir != s_init
+    s_next = rec2.current_session_dir
+    old_last = json.loads((s_init / "session_events.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    new_first = json.loads((s_next / "session_events.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert old_last["end_reason"] == "auto_rotate_screens"
+    assert new_first["continued_from"] == s_init.name
+    assert new_first["rotate_reason"] == "auto_rotate_screens"
+    rec2.close(reason="stopped", now=13.0)
+
+
+def test_non_battle_static_and_ambient_jitter_screen_throttling(tmp_path: Path):
+    """Outside battle, static or slight ambient-animation lobby screens (diff < 0.012) must throttle
+    to 30s/frame instead of spamming 1s/frame, while genuine UI/scene transitions still save immediately."""
+    _app()
+    logs = tmp_path / "throttle_logs"
+    rec = MatchRecorder(base_dir=logs, enabled=True, async_write=False)
+    sdir = rec.begin_session(now=0.0, window_label="雷电模拟器", profile_name="默认", params=PhysicsParams())
+    assert sdir is not None
+
+    base_u8 = np.full((180, 320, 3), 60, dtype=np.uint8)
+    # Simulate 2 minutes (t=3..123s, past initial 2s open burst) of calm lobby with mild +/-2px ambient sparkle jitter
+    for sec in range(3, 124):
+        jitter = 2 if (sec % 2 == 0) else 0  # mean abs diff ~ 2/255 = 0.0078 < 0.012 static threshold!
+        f = base_u8.copy()
+        f[:, :, 0] = np.clip(base_u8[:, :, 0].astype(np.int16) + jitter, 0, 255).astype(np.uint8)
+        rec.record_non_battle_frame(
+            now=float(sec),
+            scene="lobby",
+            full_u8=f,
+            window_label="雷电模拟器",
+            profile_name="默认",
+            params=PhysicsParams(),
+        )
+
+    calm_count = rec._session_screen_count
+    # Over 120s of calm lobby, should only save ~5-8 frames (initial + ~4 at 30s cadence), NEVER 120 frames!
+    assert 3 <= calm_count <= 10, f"Expected calm lobby throttling (~5-8 frames in 120s), got {calm_count}"
+
+    # Now trigger a real visual UI transition (diff >> 0.042) -> must capture immediately!
+    bright_u8 = np.full((180, 320, 3), 185, dtype=np.uint8)
+    rec.record_non_battle_frame(
+        now=124.0,
+        scene="lobby",
+        full_u8=bright_u8,
+        window_label="雷电模拟器",
+        profile_name="默认",
+        params=PhysicsParams(),
+    )
+    assert rec._session_screen_count == calm_count + 1
+    rec.close(reason="stopped", now=125.0)

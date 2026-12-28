@@ -56,6 +56,8 @@ from ..feedback_bundle import (
 )
 from ..input_observer import GameInputObserver
 from ..match_recorder import (
+    DEFAULT_MAX_SESSION_DURATION_S,
+    DEFAULT_MAX_SESSION_SCREENS,
     DEFAULT_MAX_SESSIONS,
     DEFAULT_UNIFIED_MAX_MATCHES,
     MatchRecorder,
@@ -279,6 +281,8 @@ class MainWindow(QMainWindow):
             enabled=(False if self._pure_release else self._config.record_matches),
             max_matches=(None if self._dev_unlimited else DEFAULT_UNIFIED_MAX_MATCHES),
             max_sessions=(None if self._dev_unlimited else DEFAULT_MAX_SESSIONS),
+            max_session_duration_s=(None if self._dev_unlimited else DEFAULT_MAX_SESSION_DURATION_S),
+            max_session_screens=(None if self._dev_unlimited else DEFAULT_MAX_SESSION_SCREENS),
             max_total_mb=None,
         )
         self._last_live_frame: Optional[Tuple[np.ndarray, np.ndarray, FrameDetection]] = None

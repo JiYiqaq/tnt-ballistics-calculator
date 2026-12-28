@@ -37,6 +37,8 @@ from .match_recorder import (
     ARCHIVE_SCREEN_JPG_QUALITY,
     ARCHIVE_SCREEN_MAX_HEIGHT,
     ARCHIVE_SCREEN_MAX_WIDTH,
+    DEFAULT_MAX_SESSION_DURATION_S,
+    DEFAULT_MAX_SESSION_SCREENS,
     DEFAULT_MAX_SESSIONS,
     DEFAULT_UNIFIED_MAX_MATCHES,
     save_full_screen_jpg,
@@ -297,6 +299,8 @@ def export_feedback_bundle(
         "retention_policy": {
             "unified_max_matches": None if dev_unlim else DEFAULT_UNIFIED_MAX_MATCHES,
             "max_sessions": None if dev_unlim else DEFAULT_MAX_SESSIONS,
+            "max_session_duration_s": None if dev_unlim else DEFAULT_MAX_SESSION_DURATION_S,
+            "max_session_screens": None if dev_unlim else DEFAULT_MAX_SESSION_SCREENS,
             "archive_screen_max_res": f"{ARCHIVE_SCREEN_MAX_WIDTH}x{ARCHIVE_SCREEN_MAX_HEIGHT}",
             "archive_screen_jpg_quality": ARCHIVE_SCREEN_JPG_QUALITY,
         },
