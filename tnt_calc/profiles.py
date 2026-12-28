@@ -199,7 +199,7 @@ class AppConfig:
     farm_afk_turn_action: str = "self_damage"  # "self_damage" | "dig_bury" | "pass_turn"
     farm_ballistic_props: bool = True
     farm_ballistic_ult: bool = True
-    farm_power_ms_per_force: float = 50.0
+    farm_power_ms_per_force: float = 51.25
     farm_self_buff_taps: int = 2
     farm_self_move_ms: int = 240
     farm_self_fire_hold_ms: int = 65
@@ -219,8 +219,8 @@ class AppConfig:
     pvp_allow_slope_walk: bool = True       # 左右走位找斜坡拓展武器限制角度
     pvp_use_props: bool = True
     pvp_use_ult: bool = True
-    pvp_power_ms_per_force: float = 50.0
-    pvp_power_offset_ms: float = 240.0
+    pvp_power_ms_per_force: float = 51.25
+    pvp_power_offset_ms: float = 160.0
     pvp_max_matches: int = 1                # Default 1 match (win current match & stop; 0 = continuous PvP)
     pvp_auto_start_room: bool = True
     pvp_quick_flip: bool = True
@@ -374,7 +374,11 @@ class AppConfig:
                 ),
                 farm_ballistic_props=bool(data.get("farm_ballistic_props", True)),
                 farm_ballistic_ult=bool(data.get("farm_ballistic_ult", True)),
-                farm_power_ms_per_force=max(42.0, min(60.0, float(data.get("farm_power_ms_per_force", 50.0)))),
+                farm_power_ms_per_force=(
+                    51.25
+                    if abs(float(data.get("farm_power_ms_per_force", 51.25)) - 50.0) < 1e-6
+                    else max(42.0, min(60.0, float(data.get("farm_power_ms_per_force", 51.25))))
+                ),
                 farm_self_buff_taps=max(1, min(3, int(data.get("farm_self_buff_taps", 2)))),
                 farm_self_move_ms=max(0, min(800, int(data.get("farm_self_move_ms", 240)))),
                 farm_self_fire_hold_ms=max(25, min(250, int(data.get("farm_self_fire_hold_ms", 65)))),
@@ -401,8 +405,22 @@ class AppConfig:
                 pvp_allow_slope_walk=bool(data.get("pvp_allow_slope_walk", True)),
                 pvp_use_props=bool(data.get("pvp_use_props", True)),
                 pvp_use_ult=bool(data.get("pvp_use_ult", True)),
-                pvp_power_ms_per_force=max(42.0, min(60.0, float(data.get("pvp_power_ms_per_force", 50.0)))),
-                pvp_power_offset_ms=max(-150.0, min(450.0, float(data.get("pvp_power_offset_ms", 240.0)))),
+                pvp_power_ms_per_force=(
+                    51.25
+                    if (
+                        abs(float(data.get("pvp_power_ms_per_force", 51.25)) - 50.0) < 1e-6
+                        and abs(float(data.get("pvp_power_offset_ms", 160.0)) - 240.0) < 1e-6
+                    )
+                    else max(42.0, min(60.0, float(data.get("pvp_power_ms_per_force", 51.25))))
+                ),
+                pvp_power_offset_ms=(
+                    160.0
+                    if (
+                        abs(float(data.get("pvp_power_ms_per_force", 51.25)) - 50.0) < 1e-6
+                        and abs(float(data.get("pvp_power_offset_ms", 160.0)) - 240.0) < 1e-6
+                    )
+                    else max(-150.0, min(450.0, float(data.get("pvp_power_offset_ms", 160.0))))
+                ),
                 pvp_max_matches=max(0, int(data.get("pvp_max_matches", 1))),
                 pvp_auto_start_room=bool(data.get("pvp_auto_start_room", True)),
                 pvp_quick_flip=bool(data.get("pvp_quick_flip", True)),

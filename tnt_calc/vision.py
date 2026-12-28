@@ -463,6 +463,14 @@ def _detect_colored_box(
                         + (vrcs_j[iy2 + 1] - vrcs_j[iy1]) / dy_len
                     )
                     sc = cov + 0.50 * min(1.0, mean_r * 3.0) + 0.08 * max(0.0, min(1.0, in_val * 4.0))
+                    # Penalize uncropped interior boxes with extreme non-16:9 aspect ratios (e.g. flat 2.44x
+                    # golden '福' tiles or tall 1.19x sky patches) so genuine 16:9 viewport boxes always win!
+                    touches_tb = (y1 <= 8.0) or (y2 >= float(H) - 8.0)
+                    touches_lr = (x1 <= 8.0) or (x2 >= float(W) - 8.0)
+                    if not touches_tb and ar > 2.08:
+                        sc -= 0.24 * min(1.0, (ar - 2.08) / 0.35)
+                    if not touches_lr and ar < 1.32:
+                        sc -= 0.24 * min(1.0, (1.32 - ar) / 0.22)
                     if sc > best_sc:
                         best_sc = sc
                         best_rect = (x1, y1, x2, y2)
@@ -517,7 +525,8 @@ def detect_viewport_box(
         if hit is not None:
             rect, sc = hit
             cands.append((sc + bias, rect, name))
-            if sc >= 1.28:
+            r_ar = (rect[2] - rect[0]) / max(1.0, rect[3] - rect[1])
+            if sc >= 1.28 and (1.32 <= r_ar <= 2.05):
                 return (rect, name)
         return None
 
@@ -2152,13 +2161,13 @@ def build_terrain_mask(
     valid[y1 : y1 + int(mm_h * 0.28), x1 : x1 + int(mm_w * 0.18)] = False
     grad = np.where(valid, grad, 0.0)
 
-    # Suppress player indicator dots themselves via a circular mask matching their 5px black outline ring
-    # (`r≈5.0px`, tighter on diagonals than an 11x11 square) so our own dot outline never self-collides
-    # while nearby walls & crater lips stay intact!
+    # Suppress player indicator dots themselves via a circular mask covering even large pulsing dot rings
+    # (`r≈7.6px` at canonical scale) so morphological closing NEVER grows a phantom radius-9px stone dome
+    # hovering above our own character's head while walls & crater lips stay intact!
     s_mm, v_mm = _rgb_to_sv(mm_rgb)
     pure_white = (s_mm < 0.18) & (v_mm > 0.88)
     pure_white_dil = _dilate_sep(pure_white, 2)
-    dot_r = max(4.8, 5.2 * sc_h)
+    dot_r = max(7.0, 7.6 * sc_h)
     yy_g, xx_g = np.ogrid[:H, :W]
     for d in list(blue_dots) + list(red_dots):
         ix_f, iy_f = float(d.x), float(d.y)
@@ -2276,6 +2285,15 @@ def build_terrain_mask(
                 disk = ((xx_g - float(d.x)) ** 2 + (yy_g - float(d.y)) ** 2) <= inner_r_sq
                 filled[disk] = False
             clean = clean | filled
+
+    # Clear residual post-closing white halo strictly in the upper hemisphere around each detected player dot
+    # (prevents `hit_progress=0.018` self-collision domes above our head while keeping footing solid!)
+    halo_r_sq = (max(7.2, 8.0 * sc_h)) ** 2
+    foot_margin = 1.0 * sc_h
+    for d in list(blue_dots) + list(red_dots):
+        ix_f, iy_f = float(d.x), float(d.y)
+        upper_halo = (((xx_g - ix_f) ** 2 + (yy_g - iy_f) ** 2) <= halo_r_sq) & (yy_g <= (iy_f + foot_margin))
+        clean[upper_halo] = False
 
     return clean, (x1, y1, x2, y2)
 
@@ -3409,9 +3427,16 @@ def analyze_rois(
                 )
                 det.border_dot_rescued = True
 
+    if pass_rgb is not None:
+        det.pass_visible = detect_pass_button(pass_rgb)
+
     # Camera-box anchor tiebreak: when the active turn camera (box_orig) exclusively frames strictly ONE
     # candidate of a team (with ZERO opposite-team dots inside), prioritize that real turn-anchored player
     # ahead of any distant static background decoys (e.g. astronaut glove / graveyard tree)!
+    # Guard 1: When PASS is visible (our own turn!), camera is centered on `self_team` — NEVER boost an
+    #          enemy-team blue/red background speck inside our own camera box just because our own dot blinked!
+    # Guard 2: Even outside PASS, require a genuine dark-ringed candidate (`ring_ratio >= 0.62`) close in score
+    #          to the team's best dot (`score >= best - 1.2`) so weak sky/crater specks never hijack a real dot!
     if box_orig is not None:
         bx1_o, by1_o, bx2_o, by2_o = box_orig
         bw_o = max(1.0, bx2_o - bx1_o)
@@ -3423,12 +3448,27 @@ def analyze_rois(
 
         b_in_o = [d for d in blues if _in_box_o(d)]
         r_in_o = [d for d in reds if _in_box_o(d)]
-        if len(b_in_o) == 1 and len(r_in_o) == 0 and len(blues) > 1:
+        own_turn_pass = bool(det.pass_visible is True)
+        if (
+            len(b_in_o) == 1
+            and len(r_in_o) == 0
+            and len(blues) > 1
+            and (not own_turn_pass or self_team == "blue")
+        ):
             anchor_b = b_in_o[0]
-            blues.sort(key=lambda d: -(d.score + (1.4 if d is anchor_b else 0.0)))
-        elif len(r_in_o) == 1 and len(b_in_o) == 0 and len(reds) > 1:
+            top_b_sc = max(d.score for d in blues)
+            if anchor_b.ring_ratio >= 0.62 and anchor_b.score >= top_b_sc - 1.2:
+                blues.sort(key=lambda d: -(d.score + (1.4 if d is anchor_b else 0.0)))
+        elif (
+            len(r_in_o) == 1
+            and len(b_in_o) == 0
+            and len(reds) > 1
+            and (not own_turn_pass or self_team == "red")
+        ):
             anchor_r = r_in_o[0]
-            reds.sort(key=lambda d: -(d.score + (1.4 if d is anchor_r else 0.0)))
+            top_r_sc = max(d.score for d in reds)
+            if anchor_r.ring_ratio >= 0.62 and anchor_r.score >= top_r_sc - 1.2:
+                reds.sort(key=lambda d: -(d.score + (1.4 if d is anchor_r else 0.0)))
 
         # Cross-validate / rescue minimap dots against live in-world segmented HP bars projected into box_orig!
         anchor_rad = max(14.0, bw_o * 0.14)
@@ -3469,8 +3509,6 @@ def analyze_rois(
     det.blue_dots = blues
     det.red_dots = reds
 
-    if pass_rgb is not None:
-        det.pass_visible = detect_pass_button(pass_rgb)
     det.inferred_team, det.inferred_team_tier = infer_self_team(
         mm_work, box_work, box_color, blues_w, reds_w, pass_visible=det.pass_visible
     )
@@ -3605,6 +3643,8 @@ def apply_inworld_hp_fusion(
         bx1_o, by1_o, bx2_o, by2_o = det.box_rect
         bw_o = max(1.0, bx2_o - bx1_o)
         bh_o = max(1.0, by2_o - by1_o)
+        box_ar = bw_o / bh_o
+        box_aspect_valid = 1.22 <= box_ar <= 2.15
         anchor_rad = max(14.0, bw_o * 0.14)
         for iw_bar, team_dots in ((inworld_blue, blues), (inworld_red, reds)):
             if iw_bar is None:
@@ -3622,14 +3662,23 @@ def apply_inworld_hp_fusion(
                     team_dots.sort(key=lambda d: -(d.score + (3.0 if d is anchor_d else 0.0)))
                     if not det.inworld_fusion_source:
                         det.inworld_fusion_source = "inworld_anchor"
-                elif iw_bar.score >= 3.2:
-                    # Our real minimap dot blinked off while an unrelated stray speck survived far outside
-                    # the viewport box (`near_dist > anchor_rad`): synthesize the confirmed in-world character
-                    # position at index 0 so stray off-screen specks NEVER steal self_dot and flip facing!
-                    team_dots.insert(0, DotCandidate(x=proj_x, y=proj_y, score=9.5, ring_ratio=0.75))
-                    if not det.inworld_fusion_source:
-                        det.inworld_fusion_source = "inworld_anchor"
-            else:
+                elif iw_bar.score >= 3.2 and box_aspect_valid:
+                    # Only prepend a synthesized in-world dot ahead of existing minimap dots when `box_rect`
+                    # has a valid 16:9 viewport aspect AND no strong real ringed dot (`score>=6.5, rr>=0.60`
+                    # inside `box_rect`, or unmistakable crisp player dot `score>=7.8, rr>=0.85` anywhere on map)
+                    # already exists — protects against blinking off-viewport specks WITHOUT letting a
+                    # distorted sky/福 box overwrite a real player dot and flip facing!
+                    top_d = team_dots[0]
+                    top_in_box = (bx1_o - 8.0) <= top_d.x <= (bx2_o + 8.0) and (by1_o - 8.0) <= top_d.y <= (by2_o + 8.0)
+                    top_is_strong_real = (
+                        (top_in_box and (top_d.score >= 6.5) and (top_d.ring_ratio >= 0.60))
+                        or ((top_d.score >= 7.8) and (top_d.ring_ratio >= 0.85))
+                    )
+                    if not top_is_strong_real:
+                        team_dots.insert(0, DotCandidate(x=proj_x, y=proj_y, score=9.5, ring_ratio=0.75))
+                        if not det.inworld_fusion_source:
+                            det.inworld_fusion_source = "inworld_anchor"
+            elif box_aspect_valid:
                 team_dots.append(DotCandidate(x=proj_x, y=proj_y, score=6.4, ring_ratio=0.75))
                 if not det.inworld_fusion_source:
                     det.inworld_fusion_source = "inworld_anchor"

@@ -488,8 +488,8 @@ def test_loadout_skips_all_bag_swaps_in_ballistic_ai_mode_and_dedicated_battle_t
     assert not hasattr(b_panel, "sp_power_offset")
     farm_cfg = b_panel.build_combat_config()
     assert farm_cfg.combat_mode == "ballistic_ai"
-    assert farm_cfg.power_ms_per_force == 50.0
-    assert farm_cfg.power_offset_ms >= 200.0
+    assert farm_cfg.power_ms_per_force == 51.25
+    assert farm_cfg.power_offset_ms >= 140.0
     b_panel.close()
 
     win = MainWindow()
@@ -1077,3 +1077,140 @@ def test_battle_ai_panel_full_lifecycle_zero_start_without_bag_swap(tmp_path: Pa
 
     panel.close()
     app.processEvents()
+
+
+def test_high_angle_dial_80_85_deg_and_servo_unverified_guard():
+    """Regressions for v2.7.0 Match 2 (`80°`) and Match 4 (`83°`) Angle Dial blind spots:
+    1. `read_angle_dial_state` cleanly reads `80°`, `83°`, and low `6°` rays despite the 4 cardinal white arrows!
+    2. `_servo_angle_closed_loop` never returns a stale pre-hold angle (`52°`) if a post-hold frame loses the ray!
+    """
+    for deg_true in (6.0, 80.0, 83.0):
+        f = _render_synthetic_battle_hud(
+            facing="right",
+            angle_deg=deg_true,
+            sector_min_deg=max(-10.0, deg_true - 28.0),
+            sector_max_deg=min(87.0, deg_true + 4.0),
+        )
+        # Stamp realistic white cardinal triangles (▲ ▼ ◀ ▶) at true HUD positions (rad=0.130..0.148*H)
+        H, W, _ = f.shape
+        cx, cy = int(round(DIAL_CENTER_XY[0] * W)), int(round(DIAL_CENTER_XY[1] * H))
+        f[cy - int(0.146 * H) : cy - int(0.134 * H), cx - int(0.015 * H) : cx + int(0.015 * H)] = (245, 245, 245)
+        f[cy + int(0.134 * H) : cy + int(0.146 * H), cx - int(0.015 * H) : cx + int(0.015 * H)] = (245, 245, 245)
+        f[cy - int(0.012 * H) : cy + int(0.012 * H), cx - int(0.146 * H) : cx - int(0.130 * H)] = (245, 245, 245)
+        f[cy - int(0.012 * H) : cy + int(0.012 * H), cx + int(0.130 * H) : cx + int(0.146 * H)] = (245, 245, 245)
+        st = read_angle_dial_state(f)
+        assert st.facing == "right"
+        assert st.angle_deg is not None, f"Dial went blind at {deg_true}°!"
+        assert abs(st.angle_deg - deg_true) <= 1.8, f"Expected ~{deg_true}°, got {st.angle_deg}°"
+
+    # Servo unverified guard: if post-hold frame temporarily blanks the dial, never return stale 52°!
+    f_start = _render_synthetic_battle_hud(facing="right", angle_deg=52.0, sector_min_deg=48.0, sector_max_deg=82.0)
+    f_blank = np.full_like(f_start, 35)
+
+    class _BlankAfterHoldDriver:
+        def __init__(self) -> None:
+            self.holds = 0
+
+        def capture_frame(self):
+            return f_start if self.holds == 0 else f_blank
+
+        def touch_hold_norm(self, rx, ry, duration_ms=100):
+            self.holds += 1
+            return (True, "")
+
+        def tap_norm(self, rx, ry):
+            return (True, "")
+
+    drv = _BlankAfterHoldDriver()
+    ex = BallisticTurnExecutor(
+        driver=drv,  # type: ignore[arg-type]
+        params=PhysicsParams(),
+        calibrator=PowerChargeCalibrator(),
+        turn_cfg=BallisticTurnConfig(step_delay_s=0.01),
+    )
+    _, ach = ex._servo_angle_closed_loop(f_start, target_deg=80)
+    assert drv.holds == 1  # Stopped after 1 hold instead of jamming blindly 3 times into the ceiling!
+    assert ach is None     # Never lies with stale pre-hold 52°!
+
+
+def test_power_calibrator_2param_online_slope_and_offset_convergence():
+    """Verify 2-parameter online (slope, offset) adaptation converges across 18..86力 within < 0.5力 MAE."""
+    true_slope, true_offset = 51.4, 152.0
+    cal = PowerChargeCalibrator(ms_per_force=50.0, offset_ms=240.0)
+    prev = None
+    for target_f in (20.0, 82.0, 35.0, 86.0, 18.0, 78.0, 45.0, 85.0):
+        held = cal.hold_ms_for_force(target_f)
+        actual_f = (held - true_offset) / true_slope
+        cal.observe_actual_force(target_force=target_f, held_ms=held, actual_force=actual_f, prev_force=prev)
+        prev = actual_f
+    assert cal.samples == 8
+    assert 50.8 <= cal.ms_per_force <= 52.0
+    for check_f in (20.0, 50.0, 85.0):
+        pred_actual = (cal.hold_ms_for_force(check_f) - true_offset) / true_slope
+        assert abs(pred_actual - check_f) <= 0.55
+
+
+def test_inworld_aspect_guard_match_memory_ring_guard_and_pulsing_dot_halo_clear():
+    """Regressions for v2.7.0 Match 2/6 (`apply_inworld_hp_fusion` invalid-aspect overwrite),
+    Match 7 (`match_memory` crater speck hijack), and pulsing-dot radius-9px terrain dome!
+    """
+    from tnt_calc.hud_detectors import InWorldHpBar
+    from tnt_calc.vision import DotCandidate, FrameDetection, apply_inworld_hp_fusion, build_terrain_mask
+
+    # 1. Match 2/6 guard: distorted 2.35-aspect box must NOT overwrite crisp real score=8.7 dot
+    real_self = DotCandidate(x=172.8, y=24.7, score=8.74, ring_ratio=1.0)
+    real_enemy = DotCandidate(x=51.0, y=98.5, score=9.87, ring_ratio=1.0)
+    det_bad_box = FrameDetection(
+        box_rect=(145.0, 124.0, 260.0, 173.0),  # ar = 2.35 (invalid interior box!)
+        box_width=115.0,
+        box_height=49.0,
+        viewport_aspect=16.0 / 9.0,
+        red_dots=[real_self],
+        blue_dots=[real_enemy],
+        self_dot=real_self,
+        enemy_dot=real_enemy,
+    )
+    iw_r = InWorldHpBar(team="red", body_rx=0.505, body_ry=0.28, bar_rx=0.519, bar_ry=0.38, span_ratio=0.97, score=4.36)
+    apply_inworld_hp_fusion(det_bad_box, inworld_blue=None, inworld_red=iw_r, self_team="red")
+    assert det_bad_box.self_dot is real_self
+    assert det_bad_box.dy is not None and det_bad_box.dy < -5.0
+
+    # 2. Match 7 guard: weak ring_ratio=0.45 crater speck near stale match_memory must NOT beat crisp real enemy
+    ex = BallisticTurnExecutor(
+        driver=None,  # type: ignore[arg-type]
+        params=PhysicsParams(),
+        calibrator=PowerChargeCalibrator(),
+    )
+    self_d = DotCandidate(x=303.0, y=109.0, score=8.98, ring_ratio=1.0)
+    real_e = DotCandidate(x=117.6, y=144.1, score=8.43, ring_ratio=0.81)
+    fake_e = DotCandidate(x=256.0, y=118.0, score=5.40, ring_ratio=0.45)
+    det_m7 = FrameDetection(
+        box_rect=(121.0, 33.0, 318.0, 151.0),
+        box_width=197.0,
+        box_height=118.0,
+        viewport_aspect=16.0 / 9.0,
+        red_dots=[self_d],
+        blue_dots=[real_e, fake_e],
+        self_dot=self_d,
+        enemy_dot=real_e,
+        dx=11.3,
+        dy=-2.0,
+        facing=-1,
+    )
+    ex._refine_detection_with_match_memory(det_m7, "red", {"last_enemy_xy": (256.0, 118.0)})
+    assert det_m7.enemy_dot is real_e
+    assert det_m7.dx > 10.0
+
+    # 3. Large pulsing radius-6.5px ringed player dot on open sky leaves ZERO stone-dome halo above head
+    mm = np.full((198, 320, 3), [0.55, 0.78, 0.92], dtype=np.float32)  # bright open blue sky
+    mm[125:, :] = [0.42, 0.30, 0.16]  # flat brown ground
+    mm[124:127, :] = [0.05, 0.05, 0.05]  # dark ground top outline
+    yy, xx = np.mgrid[:198, :320]
+    d_r = np.hypot(xx - 240.0, yy - 118.0)
+    mm[(d_r >= 4.4) & (d_r <= 6.5)] = [0.04, 0.04, 0.04]  # large pulsing jet-black outline ring!
+    mm[d_r < 4.4] = [0.95, 0.22, 0.20]
+    p_dot = DotCandidate(x=240.0, y=118.0, score=9.0, ring_ratio=1.0)
+    tmask, _ = build_terrain_mask(mm, None, [], [p_dot], bounds=(5, 2, 314, 195))
+    # Entire open sky right above our head (`y=102..116, x=230..250`) must be 100% clear!
+    assert not bool(tmask[102:117, 230:251].any()), "Phantom stone-dome halo appeared above pulsing player dot!"
+

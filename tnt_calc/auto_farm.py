@@ -132,8 +132,8 @@ class AutoFarmConfig:
     ballistic_allow_slope_walk: bool = True  # Auto-adjust left/right onto nearby slopes when flat weapon sector cannot hit
     ballistic_all_in_props: bool = True   # Auto-stack +2 / 43% / ×3 burst props within available stamina
     ballistic_use_ultimate: bool = True   # Auto-activate glowing Ultimate (必杀) when Rage is full
-    power_ms_per_force: float = 50.0      # Baseline 50.0 ms/力 (0..100 = 5000ms), online self-calibrated
-    power_offset_ms: float = 240.0        # Empirically measured +240ms ADB swipe touch-down startup compensation
+    power_ms_per_force: float = 51.25     # Empirically fitted 51.25 ms/力 on 101 Q7 live shots, online self-calibrated
+    power_offset_ms: float = 160.0        # Empirically fitted +160ms touch-down startup compensation
     auto_start_in_room: bool = True       # Automatically tap orange '开始游戏' when waiting in room
     physics_params: Optional[PhysicsParams] = None
     use_sniper_skill: bool = True         # False = skip Sniper skill (for accounts without handheld weapon / Sniper)

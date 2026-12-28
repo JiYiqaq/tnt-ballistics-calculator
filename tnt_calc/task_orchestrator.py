@@ -78,8 +78,8 @@ class AutomationPipelineConfig:
     ballistic_all_in_props: bool = True
     ballistic_use_ultimate: bool = True
     auto_start_in_room: bool = True
-    power_ms_per_force: float = 50.0
-    power_offset_ms: float = 240.0
+    power_ms_per_force: float = 51.25
+    power_offset_ms: float = 160.0
     physics_params: Optional[PhysicsParams] = None
     self_buff_taps: int = 2
     self_move_hold_ms: int = 240

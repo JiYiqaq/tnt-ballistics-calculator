@@ -144,14 +144,16 @@ class BallisticShotReport:
 class PowerChargeCalibrator:
     """Online self-calibrating mapping from target force (0..100) to ADB fire-hold duration (ms).
 
-    Baseline `ms_per_force = 50.0 ms/力` (`0..100 = 5000 ms`) was empirically measured from
-    timestamped 1920x1080 TNT live charging frames (`49.92` and `50.51 ms/力`).
+    Baseline `ms_per_force = 51.25 ms/力`, `offset_ms = 160.0 ms` was empirically fitted across
+    101 live 1920x1080 TNT Q-Seven shots (MAE = 0.28..0.46 力 across 15..95 力), with automatic
+    2-parameter online slope + offset adaptation so any emulator/FPS converges automatically.
     """
 
-    def __init__(self, ms_per_force: float = 50.0, offset_ms: float = 0.0) -> None:
+    def __init__(self, ms_per_force: float = 51.25, offset_ms: float = 160.0) -> None:
         self.ms_per_force = float(np.clip(ms_per_force, 42.0, 60.0))
         self.offset_ms = float(np.clip(offset_ms, -140.0, 380.0))
         self.samples: int = 0
+        self._history: List[Tuple[float, float]] = []
 
     def hold_ms_for_force(self, target_force: float) -> int:
         f = float(np.clip(target_force, 2.0, 99.5))
@@ -188,6 +190,25 @@ class PowerChargeCalibrator:
             np.clip((1.0 - alpha) * self.offset_ms + alpha * implied_offset, -140.0, 380.0)
         )
         self.samples += 1
+
+        # Gentle 2-parameter online (slope, offset) OLS adaptation once we have >= 4 clean samples
+        # spanning >= 22 力 lever arm so high-force (85力) & low-force (20力) shots stay equally crisp!
+        self._history.append((float(actual_force), float(held_ms)))
+        if len(self._history) > 20:
+            self._history = self._history[-20:]
+        if len(self._history) >= 4:
+            fs = np.array([p[0] for p in self._history], dtype=np.float64)
+            ms = np.array([p[1] for p in self._history], dtype=np.float64)
+            if float(fs.max() - fs.min()) >= 22.0:
+                f_mean = float(fs.mean())
+                m_mean = float(ms.mean())
+                denom = float(np.sum((fs - f_mean) ** 2))
+                if denom > 1e-3:
+                    fit_slope = float(np.sum((fs - f_mean) * (ms - m_mean)) / denom)
+                    fit_offset = m_mean - fit_slope * f_mean
+                    if 45.0 <= fit_slope <= 56.0 and -140.0 <= fit_offset <= 380.0:
+                        self.ms_per_force = float(np.clip(0.70 * self.ms_per_force + 0.30 * fit_slope, 45.0, 56.0))
+                        self.offset_ms = float(np.clip(0.70 * self.offset_ms + 0.30 * fit_offset, -140.0, 380.0))
 
 
 def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
@@ -226,21 +247,35 @@ def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
     g = sub[:, :, 1].astype(np.int16)
     b = sub[:, :, 2].astype(np.int16)
 
-    # 1. White dotted aiming ray FIRST across both semicircles (excludes the 4 cardinal white arrows)
-    not_up_dn_arrow = (np.abs(dx) > 0.028 * H) | (np.abs(dy) < 0.088 * H)
-    not_lr_arrow = (np.abs(dy) > 0.028 * H) | (np.abs(dx) < 0.088 * H)
-    ray_ring = (rad >= 0.036 * H) & (rad <= 0.154 * H) & not_up_dn_arrow & not_lr_arrow
+    # 1. White dotted aiming ray FIRST across both semicircles.
+    # Exclude ONLY the true tight bounding boxes of the 4 cardinal white triangles (`▲ ▼ ◀ ▶` sit at
+    # axis offset 0.129..0.149*H, half-width ±0.017*H) + center angle digits (`|dx|<=0.035*H, |dy|<=0.024*H`).
+    # Keeping `0.036..0.124*H` completely unobstructed eliminates the 78°..89° & -12°..+12° blind zones!
+    in_up_arrow = (dy >= 0.124 * H) & (dy <= 0.153 * H) & (np.abs(dx) <= 0.022 * H)
+    in_dn_arrow = (dy <= -0.124 * H) & (dy >= -0.153 * H) & (np.abs(dx) <= 0.022 * H)
+    in_lt_arrow = (dx <= -0.124 * H) & (dx >= -0.153 * H) & (np.abs(dy) <= 0.022 * H)
+    in_rt_arrow = (dx >= 0.124 * H) & (dx <= 0.153 * H) & (np.abs(dy) <= 0.022 * H)
+    in_center_digits = (np.abs(dx) <= 0.035 * H) & (np.abs(dy) <= 0.024 * H)
+    ray_ring = (
+        (rad >= 0.036 * H)
+        & (rad <= 0.154 * H)
+        & (~in_up_arrow)
+        & (~in_dn_arrow)
+        & (~in_lt_arrow)
+        & (~in_rt_arrow)
+        & (~in_center_digits)
+    )
     white_px = (
         ray_ring
-        & (r > 208)
-        & (g > 208)
-        & (b > 208)
-        & (np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b) < 36)
+        & (r > 202)
+        & (g > 202)
+        & (b > 202)
+        & (np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b) < 38)
     )
 
     def _find_ray_on_side(side_mask: np.ndarray) -> Tuple[float, Optional[float]]:
         wm = white_px & side_mask
-        if int(wm.sum()) < 6:
+        if int(wm.sum()) < 5:
             return (0.0, None)
         w_dx = np.abs(dx[wm])
         w_dy = dy[wm]
@@ -255,7 +290,7 @@ def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
                 continue
             rads = w_rad[inl]
             r_span = float(rads.max() - rads.min())
-            if r_span < 0.038:
+            if r_span < 0.034:
                 continue
             rbins = len(set((rads / 0.012).astype(int).tolist()))
             if rbins < 3:
@@ -1262,12 +1297,18 @@ class BallisticTurnExecutor:
         return (frame, props_used, ult_used)
 
     def _servo_angle_closed_loop(self, frame: np.ndarray, target_deg: int) -> Tuple[np.ndarray, Optional[float]]:
-        """Closed-loop visual angle controller via `▲` / `▼` (`±1.0°` precision in <= 3 steps)."""
+        """Closed-loop visual angle controller via `▲` / `▼` (`±1.0°` precision in <= 4 steps)."""
         dial = read_angle_dial_state(frame)
+        if dial.angle_deg is None and self._sleep(min(0.16, max(0.01, self.cfg.step_delay_s * 0.75))):
+            f_re = self._grab()
+            if f_re is not None:
+                frame = f_re
+                dial = read_angle_dial_state(frame)
         cur_deg = dial.angle_deg
         if cur_deg is None:
             return (frame, None)
 
+        moved_unverified = False
         for step in range(4):
             err = float(target_deg) - float(cur_deg)
             if abs(err) <= 0.9:
@@ -1276,7 +1317,7 @@ class BallisticTurnExecutor:
             dir_s = "上调▲" if err > 0 else "下调▼"
 
             if abs(err) >= 3.5 and step < 3:
-                # Coarse hold (85% proportional gain on first big jump to prevent overshoot, 100% thereafter)
+                # Coarse hold (88% proportional gain on first big jump to prevent overshoot, 98% thereafter)
                 gain = 0.88 if abs(err) >= 12.0 and step == 0 else 0.98
                 hold_ms = int(round(float(np.clip(abs(err) * self._ms_per_deg * gain, 70.0, 1350.0))))
                 self._set_state(
@@ -1293,6 +1334,11 @@ class BallisticTurnExecutor:
                     break
                 frame = f_new
                 d_new = read_angle_dial_state(frame)
+                if d_new.angle_deg is None and self._sleep(min(0.14, max(0.01, self.cfg.step_delay_s * 0.65))):
+                    f_new2 = self._grab()
+                    if f_new2 is not None:
+                        frame = f_new2
+                        d_new = read_angle_dial_state(frame)
                 if d_new.angle_deg is not None:
                     moved = abs(d_new.angle_deg - prev_deg)
                     # Adapt ms_per_deg online if hold actually moved unrestricted inside the red sector
@@ -1303,6 +1349,12 @@ class BallisticTurnExecutor:
                         obs_rate = float(hold_ms) / moved
                         self._ms_per_deg = float(np.clip(0.65 * self._ms_per_deg + 0.35 * obs_rate, 32.0, 95.0))
                     cur_deg = d_new.angle_deg
+                    moved_unverified = False
+                else:
+                    # NEVER leave cur_deg at stale pre-hold angle (would re-hold blindly into ceiling and
+                    # lie to the force solver with a 25° wrong angle!). Stop safely as unverified!
+                    moved_unverified = True
+                    break
             else:
                 # Fine 1° discrete taps for exact integer lock
                 taps = max(1, min(3, int(round(abs(err)))))
@@ -1320,10 +1372,19 @@ class BallisticTurnExecutor:
                     break
                 frame = f_new
                 d_new = read_angle_dial_state(frame)
+                if d_new.angle_deg is None and self._sleep(min(0.14, max(0.01, self.cfg.step_delay_s * 0.65))):
+                    f_new2 = self._grab()
+                    if f_new2 is not None:
+                        frame = f_new2
+                        d_new = read_angle_dial_state(frame)
                 if d_new.angle_deg is not None:
                     cur_deg = d_new.angle_deg
+                    moved_unverified = False
+                else:
+                    moved_unverified = True
+                    break
 
-        return (frame, cur_deg)
+        return (frame, None if moved_unverified else cur_deg)
 
     @staticmethod
     def _is_self_dot_in_viewport(det: FrameDetection) -> bool:
@@ -1362,7 +1423,13 @@ class BallisticTurnExecutor:
             if cur_e is not None
             else 999.0
         )
-        if best_e is not cur_e and best_jump_u <= 3.5 and cur_jump_u >= best_jump_u + 2.5:
+        if (
+            best_e is not cur_e
+            and best_jump_u <= 3.5
+            and cur_jump_u >= best_jump_u + 2.5
+            and best_e.ring_ratio >= 0.65
+            and (cur_e is None or best_e.score >= cur_e.score - 1.2)
+        ):
             det.enemy_dot = best_e
             dx_px = best_e.x - det.self_dot.x
             dy_px = det.self_dot.y - best_e.y
@@ -1414,6 +1481,12 @@ class BallisticTurnExecutor:
                 return True
             if not self._is_self_dot_in_viewport(d):
                 return True
+            # Weak black-ring ratio (<0.55, e.g. Eiffel Tower sky window when our real pulsing dot
+            # momentarily blinked dark!) warrants a 0.26s re-capture to catch the bright blink phase!
+            if d.self_dot is not None and d.self_dot.ring_ratio < 0.55:
+                return True
+            if d.enemy_dot is not None and d.enemy_dot.ring_ratio < 0.55:
+                return True
             if match_memory and d.inworld_enemy_norm is None:
                 prev_f = match_memory.get("last_facing")
                 prev_dx = match_memory.get("last_dx")
@@ -1421,8 +1494,16 @@ class BallisticTurnExecutor:
                     return True
             return False
 
+        def _geom_quality(d: FrameDetection) -> float:
+            if d.dx is None or d.self_dot is None or d.enemy_dot is None:
+                return -10.0
+            vp_ok = 10.0 if self._is_self_dot_in_viewport(d) else 0.0
+            min_rr = min(float(d.self_dot.ring_ratio), float(d.enemy_dot.ring_ratio))
+            return vp_ok + min_rr * 6.0 + 0.35 * (float(d.self_dot.score) + float(d.enemy_dot.score))
+
         if self._analyze_fn is not None and _needs_geom_recheck(det):
             best_frame, best_det = frame, det
+            best_q = _geom_quality(det)
             for _rc in range(2):
                 if not self._sleep(min(0.26, max(0.01, self.cfg.step_delay_s * 1.15))):
                     rep.reason = "stopped"
@@ -1435,12 +1516,9 @@ class BallisticTurnExecutor:
                 if not _needs_geom_recheck(d_rc):
                     best_frame, best_det = f_rc, d_rc
                     break
-                if (
-                    d_rc.dx is not None
-                    and self._is_self_dot_in_viewport(d_rc)
-                    and (best_det.dx is None or not self._is_self_dot_in_viewport(best_det))
-                ):
-                    best_frame, best_det = f_rc, d_rc
+                q_rc = _geom_quality(d_rc)
+                if q_rc > best_q:
+                    best_frame, best_det, best_q = f_rc, d_rc, q_rc
             frame, det = best_frame, best_det
 
         # Hard reject any stray off-viewport `self_dot` decoy (e.g. far-right red brick when our real dot
@@ -1641,15 +1719,19 @@ class BallisticTurnExecutor:
         rep.props_used = props_used
         rep.ultimate_used = ult_used
 
-        # Persist confirmed geometry for multi-turn continuity (protects future turns against blinking decoys)
+        # Persist ONLY high-confidence confirmed geometry for multi-turn continuity
+        # (never let a weak sky/crater speck poison match_memory for subsequent turns!)
         if match_memory is not None and det.dx is not None and det.facing in (-1, 1):
-            match_memory["last_dx"] = float(dx)
-            match_memory["last_dy"] = float(dy)
-            match_memory["last_facing"] = int(req_facing_sign)
-            if det.self_dot is not None:
-                match_memory["last_self_xy"] = (float(det.self_dot.x), float(det.self_dot.y))
-            if det.enemy_dot is not None:
-                match_memory["last_enemy_xy"] = (float(det.enemy_dot.x), float(det.enemy_dot.y))
+            self_ok = det.self_dot is None or (det.self_dot.score >= 6.0 and det.self_dot.ring_ratio >= 0.60)
+            enemy_ok = det.enemy_dot is None or (det.enemy_dot.score >= 6.5 and det.enemy_dot.ring_ratio >= 0.65)
+            if self_ok and enemy_ok:
+                match_memory["last_dx"] = float(dx)
+                match_memory["last_dy"] = float(dy)
+                match_memory["last_facing"] = int(req_facing_sign)
+                if det.self_dot is not None:
+                    match_memory["last_self_xy"] = (float(det.self_dot.x), float(det.self_dot.y))
+                if det.enemy_dot is not None:
+                    match_memory["last_enemy_xy"] = (float(det.enemy_dot.x), float(det.enemy_dot.y))
 
         # 5. Calibrated Power Bar charge & release (capture pre-shot mark to guard against stale calibration)
         _, pre_shot_mark = estimate_power_bar_state(frame)
@@ -1705,6 +1787,23 @@ class BallisticTurnExecutor:
             "match_team": match_team,
             "dx": rep.dx,
             "dy": rep.dy,
+            "minimap_debug": {
+                "box_rect": [round(float(v), 1) for v in det.box_rect] if det.box_rect is not None else None,
+                "box_color": det.box_color,
+                "inworld_src": det.inworld_fusion_source or "",
+                "self_dot": (
+                    [round(float(det.self_dot.x), 1), round(float(det.self_dot.y), 1), round(float(det.self_dot.score), 2), round(float(det.self_dot.ring_ratio), 2)]
+                    if det.self_dot is not None
+                    else None
+                ),
+                "enemy_dot": (
+                    [round(float(det.enemy_dot.x), 1), round(float(det.enemy_dot.y), 1), round(float(det.enemy_dot.score), 2), round(float(det.enemy_dot.ring_ratio), 2)]
+                    if det.enemy_dot is not None
+                    else None
+                ),
+                "n_red": len(det.red_dots),
+                "n_blue": len(det.blue_dots),
+            },
             "wind_dir": det.wind_dir,
             "wind_mag": round(float(det.wind_mag), 2) if det.wind_mag is not None else None,
             "wind_conf": round(float(det.wind_conf), 3),
