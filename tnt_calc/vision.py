@@ -83,6 +83,7 @@ class ObstructionResult:
     hit_progress: float = 1.0  # 0..1 fraction along trajectory
     solid_distance_units: float = 0.0  # estimated solid obstacle thickness crossed (in 距)
     out_of_bounds: bool = False
+    ceiling_blocked: bool = False  # True when colliding with or trying to lob over an overhead roof/cave ceiling
     minimap_points: List[Tuple[float, float]] = field(default_factory=list)
 
 
@@ -2316,6 +2317,104 @@ def _vertical_ppu(det: FrameDetection, params: PhysicsParams) -> float:
     return ppu_x
 
 
+def detect_overhead_ceiling(
+    det: Optional[FrameDetection],
+) -> Tuple[bool, float, float]:
+    """Detect whether the minimap has a true overhanging roof/ceiling canopy (e.g. Pirate Ship
+    hanging skull roof, caves, indoor ceilings) anchored near the top of the map above the path
+    between `self_dot` and `enemy_dot` with an open corridor underneath.
+
+    Distinguishes true top-anchored hanging ceilings (broad top canopy + open air beneath) from
+    open-sky floating islands (not anchored to top) and bottom-up pointed towers like the Eiffel
+    Tower spire (narrow needle tip at top, solid down to the floor) so open-sky high lobs are
+    never falsely blocked while roofed maps never waste turns firing 79° high lobs into the roof!
+
+    Returns `(has_ceiling, ceiling_bottom_y_orig, roof_coverage_ratio)`.
+    """
+    if (
+        det is None
+        or det.terrain_mask is None
+        or det.minimap_bounds is None
+        or det.self_dot is None
+        or det.enemy_dot is None
+    ):
+        return (False, 0.0, 0.0)
+
+    mask = det.terrain_mask
+    mh, mw = mask.shape
+    scale = float(det.terrain_scale or 1.0)
+    bx1, by1, bx2, by2 = det.minimap_bounds
+    mm_h = max(1.0, float(by2 - by1))
+    mm_w = max(1.0, float(bx2 - bx1))
+
+    sx, sy = float(det.self_dot.x), float(det.self_dot.y)
+    ex, ey = float(det.enemy_dot.x), float(det.enemy_dot.y)
+    span_x1 = int(round(min(sx, ex) * scale))
+    span_x2 = int(round(max(sx, ex) * scale))
+    if span_x2 - span_x1 < 12:
+        mid_x = int(round(0.5 * (sx + ex) * scale))
+        half = max(12, int(round(0.12 * mm_w * scale)))
+        span_x1, span_x2 = max(0, mid_x - half), min(mw - 1, mid_x + half)
+    span_x1 = max(int(round(bx1 * scale)), span_x1)
+    span_x2 = min(int(round(bx2 * scale)), span_x2)
+    if span_x2 <= span_x1 + 4:
+        return (False, 0.0, 0.0)
+
+    y_top_c = int(round(by1 * scale))
+    y_roof_anchor_max = y_top_c + max(10, int(round(0.18 * mm_h * scale)))
+    y_players_min = int(round(min(sy, ey) * scale))
+    y_upper_max = min(mh - 1, y_players_min - max(6, int(round(0.06 * mm_h * scale))))
+    if y_upper_max <= y_roof_anchor_max:
+        return (False, 0.0, 0.0)
+
+    upper_band = mask[y_top_c : y_upper_max + 1, span_x1 : span_x2 + 1]
+    if upper_band.size == 0 or not upper_band.any():
+        return (False, 0.0, 0.0)
+
+    span_w = max(1, span_x2 - span_x1 + 1)
+    roof_cols = np.zeros(span_w, dtype=bool)
+    max_roof_bot = 0
+    for cx1, cy1, cx2, cy2, cxs, cys in _connected_components(upper_band):
+        comp_w = cx2 - cx1 + 1
+        comp_h = cy2 - cy1 + 1
+        anchored_top = (y_top_c + cy1) <= y_roof_anchor_max
+        thick_canopy = (
+            comp_h >= max(14, int(round(0.14 * mm_h * scale)))
+            and comp_w >= max(16, int(round(0.16 * mm_w * scale)))
+        )
+        if not (anchored_top and thick_canopy):
+            continue
+        # Reject bottom-up pointed spires / towers (like Eiffel Tower) whose top third tapers narrower than
+        # their lower third (`top_w < 0.78 * bot_w`) or narrower than 50% of component width / 14% of map
+        # width — true hanging roofs / cave ceilings are broad near the top attachment!
+        top_cut = cy1 + max(4, comp_h // 3)
+        top_xs = cxs[cys <= top_cut]
+        if len(top_xs) == 0:
+            continue
+        top_w = float(top_xs.max() - top_xs.min() + 1)
+        bot_cut = cy2 - max(4, comp_h // 3)
+        bot_xs = cxs[cys >= bot_cut]
+        bot_w = float(bot_xs.max() - bot_xs.min() + 1) if len(bot_xs) else float(comp_w)
+        if top_w < max(float(comp_w) * 0.50, mm_w * scale * 0.14, bot_w * 0.78):
+            continue
+        # Verify open corridor air exists directly below the hanging ceiling canopy (not solid to the floor)
+        bot_abs = y_top_c + cy2
+        gap_y1 = min(mh - 1, bot_abs + 2)
+        gap_y2 = min(mh, max(gap_y1 + 1, y_players_min - 2))
+        if gap_y2 > gap_y1:
+            under = mask[gap_y1:gap_y2, span_x1 + cx1 : span_x1 + cx2 + 1]
+            # Check if there is at least a thin horizontal air strip underneath the canopy
+            row_air_frac = (~under).mean(axis=1)
+            if float(row_air_frac.max()) < 0.45:
+                continue
+        roof_cols[cx1 : cx2 + 1] = True
+        max_roof_bot = max(max_roof_bot, bot_abs)
+
+    cov = float(roof_cols.mean())
+    has_ceil = cov >= 0.25 and max_roof_bot > y_top_c + int(round(0.18 * mm_h * scale))
+    return (has_ceil, float(max_roof_bot) / max(1e-3, scale), round(cov, 3))
+
+
 def check_trajectory_obstruction(
     det: FrameDetection,
     solution: ShotSolution,
@@ -2325,6 +2424,7 @@ def check_trajectory_obstruction(
     params: PhysicsParams,
     num_points: int = 140,
     shell_radius_px: int = 0,
+    overhead_ceiling: Optional[Tuple[bool, float, float]] = None,
 ) -> ObstructionResult:
     """Project a firing solution onto the live minimap and measure terrain/building collisions."""
     if (
@@ -2354,6 +2454,9 @@ def check_trajectory_obstruction(
     t_mask = _dilate_sep(det.terrain_mask, shell_radius_px) if shell_radius_px > 0 else det.terrain_mask
     mh, mw = t_mask.shape
     bx1, by1, bx2, by2 = det.minimap_bounds
+    has_ceil, ceil_bot_y, _ = (
+        overhead_ceiling if overhead_ceiling is not None else detect_overhead_ceiling(det)
+    )
     # Tight muzzle clearance (~4.2..5.5px, just outside our own 5px dot outline) catches near-front walls
     # & crater lips (>=0.32距), while enemy body clearance (~4.8..6.2px, ~0.42距) clears the enemy's own
     # 5px dot outline WITHOUT blinding vertical walls / pillar shoulders standing 7..13px in front!
@@ -2366,14 +2469,24 @@ def check_trajectory_obstruction(
     first_prog: float = 1.0
     solid_dist_u: float = 0.0
     oob = False
+    ceil_hit = False
 
     for idx, (mx, my) in enumerate(mm_pts):
         if (mx - sx) ** 2 + (my - sy) ** 2 < self_clr_sq:
             continue
         if (mx - ex) ** 2 + (my - ey) ** 2 < target_clr_sq:
             continue
-        # High arcs flying above the top of the minimap travel in open sky
+        # High arcs flying above the top of the minimap travel in open sky ONLY when no overhead ceiling
+        # roof spans the top of the map; on cave / Pirate Ship / indoor roof maps, exiting `my < by1` is
+        # physically impossible (smashes into the ceiling roof)!
         if my < by1:
+            if has_ceil:
+                if first_hit is None:
+                    first_hit = (mx, float(by1))
+                    first_prog = idx / total
+                oob = True
+                ceil_hit = True
+                solid_dist_u += 50.0
             continue
         if my > by2 or mx < bx1 or mx > bx2:
             if first_hit is None:
@@ -2388,6 +2501,8 @@ def check_trajectory_obstruction(
             if first_hit is None:
                 first_hit = (mx, my)
                 first_prog = idx / total
+            if has_ceil and my <= ceil_bot_y + 4.0:
+                ceil_hit = True
             if idx > 0:
                 px, py = mm_pts[idx - 1]
                 du = float(np.hypot((mx - px) / max(1e-3, ppu_x), (my - py) / max(1e-3, ppu_y)))
@@ -2401,6 +2516,7 @@ def check_trajectory_obstruction(
         hit_progress=first_prog,
         solid_distance_units=solid_dist_u,
         out_of_bounds=oob,
+        ceiling_blocked=ceil_hit,
         minimap_points=mm_pts,
     )
 
@@ -2454,6 +2570,7 @@ def recommend_tiered_shots(
 
     sol_cache: Dict[int, Optional[ShotSolution]] = {}
     obs_cache: Dict[int, ObstructionResult] = {}
+    ceil_info = detect_overhead_ceiling(det) if (has_terrain and det is not None) else (False, 0.0, 0.0)
 
     def eval_angle(ang: int, label: str = "") -> Optional[Tuple[ShotSolution, ObstructionResult]]:
         if ang < a_lo or ang > a_hi:
@@ -2465,14 +2582,17 @@ def recommend_tiered_shots(
             return None
         if ang not in obs_cache:
             if has_terrain and det is not None:
-                obs_cache[ang] = check_trajectory_obstruction(det, sol, dx, dy, wind_eff, params)
+                obs_cache[ang] = check_trajectory_obstruction(
+                    det, sol, dx, dy, wind_eff, params, overhead_ceiling=ceil_info
+                )
             else:
                 obs_cache[ang] = ObstructionResult(blocked=False)
         return (sol, obs_cache[ang])
 
     def dig_cost(ang: int, obs: ObstructionResult, pref: float) -> float:
         sec_pen = 0.0 if _in_sector(ang) else 0.85
-        return (500.0 if obs.out_of_bounds else 0.0) + obs.solid_distance_units + sec_pen + 0.004 * abs(float(ang) - pref)
+        ceil_pen = 24.0 if obs.ceiling_blocked else 0.0
+        return (500.0 if obs.out_of_bounds else 0.0) + ceil_pen + obs.solid_distance_units + sec_pen + 0.004 * abs(float(ang) - pref)
 
     def pick_tier(
         tier_name: str,

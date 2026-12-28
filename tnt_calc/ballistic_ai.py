@@ -40,6 +40,7 @@ from .vision import (
     _dilate_sep,
     apply_inworld_hp_fusion,
     check_trajectory_obstruction,
+    detect_overhead_ceiling,
 )
 
 # ---- 1920x1080 Calibrated Pure-Touch Battle HUD Coordinates ----
@@ -611,6 +612,7 @@ def estimate_slope_reposition_direction(
     *,
     req_facing_sign: int,
     need_angle_delta: float,
+    cur_slope_hint_deg: Optional[float] = None,
 ) -> Optional[str]:
     """Inspect nearby minimap terrain around `self_dot` to find a cliff-safe left/right move onto a slope.
 
@@ -656,15 +658,50 @@ def estimate_slope_reposition_direction(
         best_i = min(surf_idxs.tolist(), key=lambda i: abs((y_lo + int(i)) - ref_y))
         return y_lo + int(best_i)
 
-    y0 = _surface_y(sx, sy)
-    if y0 is None:
+    y_raw = _surface_y(sx, sy)
+    d_probe = max(2, int(round(3.0 * scale)))
+    # `build_terrain_mask` clears a circular dot-suppression hole (`r≈7.6px` canonical) around `self_dot`.
+    # Inside `±8px` of `sx`, `_surface_y` either returns `None` or hits the curved bottom rim of that fake
+    # circular hole (`y_raw >= sy + 4.5*scale`), fooling slope/cliff checks! Detect the dot hole and anchor
+    # footing, slope, and walkable-ground probing strictly outside `dot_hole_r`!
+    dot_hole_r = max(6, int(round(8.5 * scale)))
+    in_dot_hole = (y_raw is None) or (y_raw >= sy + max(4, int(round(4.5 * scale))))
+
+    def _nearest_surface(dir_sign: int, start_st: int, max_st: int, ref_y: int) -> Optional[Tuple[int, int]]:
+        for st in range(start_st, max_st + 1):
+            cx = sx + dir_sign * st
+            yc = _surface_y(cx, ref_y)
+            if yc is not None:
+                return (cx, yc)
+        return None
+
+    anchor_start = (dot_hole_r + 1) if in_dot_hole else d_probe
+    left_anchor = _nearest_surface(-1, anchor_start, dot_hole_r + max(10, int(round(12.0 * scale))), sy)
+    right_anchor = _nearest_surface(+1, anchor_start, dot_hole_r + max(10, int(round(12.0 * scale))), sy)
+
+    if not in_dot_hole and y_raw is not None:
+        y0 = y_raw
+    elif left_anchor is not None and right_anchor is not None:
+        t_lerp = float(sx - left_anchor[0]) / max(1.0, float(right_anchor[0] - left_anchor[0]))
+        y0 = int(round(left_anchor[1] + t_lerp * (right_anchor[1] - left_anchor[1])))
+    elif left_anchor is not None:
+        y0 = left_anchor[1]
+    elif right_anchor is not None:
+        y0 = right_anchor[1]
+    else:
         y0 = sy
 
-    d_probe = max(2, int(round(3.0 * scale)))
-    yb0 = _surface_y(sx - req_facing_sign * d_probe, y0)
-    yf0 = _surface_y(sx + req_facing_sign * d_probe, y0)
+    yb0 = None if in_dot_hole else _surface_y(sx - req_facing_sign * d_probe, y0)
+    yf0 = None if in_dot_hole else _surface_y(sx + req_facing_sign * d_probe, y0)
     if yb0 is not None and yf0 is not None:
         slope0_deg = math.degrees(math.atan2(float(yb0 - yf0), float(2 * d_probe)))
+    elif left_anchor is not None and right_anchor is not None:
+        back_pt = left_anchor if req_facing_sign > 0 else right_anchor
+        front_pt = right_anchor if req_facing_sign > 0 else left_anchor
+        span_px = max(2.0, abs(float(front_pt[0] - back_pt[0])))
+        slope0_deg = math.degrees(math.atan2(float(back_pt[1] - front_pt[1]), span_px))
+    elif cur_slope_hint_deg is not None:
+        slope0_deg = float(cur_slope_hint_deg)
     else:
         slope0_deg = 0.0
 
@@ -682,43 +719,58 @@ def estimate_slope_reposition_direction(
     best_dir: Optional[str] = None
     best_score = 3.0  # Require at least +3.0° effective angle/clearance benefit before spending stamina to walk
 
-    step_near = max(3, int(round(4.0 * scale)))
-    step_mid = max(7, int(round(9.0 * scale)))
+    step_near = (dot_hole_r + 1) if in_dot_hole else max(3, int(round(4.0 * scale)))
+    step_mid = max(step_near + d_probe, int(round(9.0 * scale)))
+    step_far = max(step_mid + max(8, int(round(10.0 * scale))), int(round(22.0 * scale)))
+    step_inc = max(2, int(round(2.0 * scale)))
+    max_step_dy = max(6, int(round(7.5 * scale)))
 
     for dir_name, dir_sign in (("left", -1), ("right", 1)):
-        # Verify continuous cliff-free walkable ground across near..mid columns
+        # Verify continuous cliff-free walkable ground outward past any cleared dot-suppression hole
         y_prev = y0
-        walkable = True
-        for st in range(step_near, step_mid + 1, max(2, int(round(2.0 * scale)))):
-            yc = _surface_y(sx + dir_sign * st, y_prev)
-            if yc is None or abs(yc - y_prev) > max(6, int(round(7.0 * scale))):
-                walkable = False
+        found_solid = False
+        walk_pts: List[Tuple[int, int]] = []
+        for st in range(step_near, step_far + 1, step_inc):
+            cx = sx + dir_sign * st
+            yc = _surface_y(cx, y_prev)
+            if yc is None:
+                # Allow missing surface strictly inside our own cleared dot-suppression hole (or narrow
+                # dark-sail gap right adjacent to it before reaching solid deck), never after a cliff drop!
+                if in_dot_hole and not found_solid and st <= dot_hole_r + max(6, int(round(7.0 * scale))):
+                    continue
                 break
+            if found_solid and abs(yc - y_prev) > max_step_dy:
+                break
+            if not found_solid and abs(yc - y0) > max(12, int(round(14.0 * scale))):
+                break
+            found_solid = True
             y_prev = yc
-        if not walkable:
+            if st >= step_mid:
+                walk_pts.append((cx, yc))
+
+        if not walk_pts:
             continue
 
-        x_dest = sx + dir_sign * step_mid
-        yd = y_prev
-        y_back = _surface_y(x_dest - req_facing_sign * d_probe, yd)
-        y_front = _surface_y(x_dest + req_facing_sign * d_probe, yd)
-        if y_back is None or y_front is None:
-            continue
+        for x_dest, yd in walk_pts:
+            y_back = _surface_y(x_dest - req_facing_sign * d_probe, yd)
+            y_front = _surface_y(x_dest + req_facing_sign * d_probe, yd)
+            if y_back is None or y_front is None:
+                continue
 
-        dest_slope_deg = math.degrees(math.atan2(float(y_back - y_front), float(2 * d_probe)))
-        tilt_delta = dest_slope_deg - slope0_deg
-        # Higher ground elevation `(y0 - yd) > 0` also directly helps clear obstacles!
-        elev_bonus = 0.8 * float(y0 - yd) if need_angle_delta > 0 else 0.0
-        back_bonus = 4.5 if (front_wall_close and need_angle_delta > 0 and dir_sign == -req_facing_sign) else 0.0
+            dest_slope_deg = math.degrees(math.atan2(float(y_back - y_front), float(2 * d_probe)))
+            tilt_delta = dest_slope_deg - slope0_deg
+            # Higher ground elevation `(y0 - yd) > 0` also directly helps clear obstacles!
+            elev_bonus = 0.8 * float(y0 - yd) if need_angle_delta > 0 else 0.0
+            back_bonus = 4.5 if (front_wall_close and need_angle_delta > 0 and dir_sign == -req_facing_sign) else 0.0
 
-        if need_angle_delta > 0:
-            utility = tilt_delta + elev_bonus + back_bonus
-        else:
-            utility = -tilt_delta
+            if need_angle_delta > 0:
+                utility = tilt_delta + elev_bonus + back_bonus
+            else:
+                utility = -tilt_delta
 
-        if utility > best_score:
-            best_score = utility
-            best_dir = dir_name
+            if utility > best_score:
+                best_score = utility
+                best_dir = dir_name
 
     return best_dir
 
@@ -753,10 +805,13 @@ def plan_ballistic_turn(
     # Pre-dilate terrain mask by 2px once (~0.3 ms) to model physical artillery shell radius so
     # trajectories never graze 1-2px above a floating zeppelin / overhang / pillar cap only to clip it live!
     det_shell: Optional[FrameDetection] = None
+    overhead_ceiling: Tuple[bool, float, float] = (False, 0.0, 0.0)
     if has_terrain and det is not None and det.terrain_mask is not None:
         from dataclasses import replace
 
+        overhead_ceiling = detect_overhead_ceiling(det)
         det_shell = replace(det, terrain_mask=_dilate_sep(det.terrain_mask, 2))
+    has_ceiling = bool(overhead_ceiling[0])
 
     cur_ang = dial.angle_deg if dial.angle_deg is not None else 0.5 * (a_lo + a_hi)
     close_for_trident = dx <= trident_max_dx
@@ -774,7 +829,16 @@ def plan_ballistic_turn(
         if sol is None or not (4.0 <= sol.force <= 98.5):
             continue
         obs = (
-            check_trajectory_obstruction(det_shell, sol, dx, dy, wind_eff, params, num_points=160)
+            check_trajectory_obstruction(
+                det_shell,
+                sol,
+                dx,
+                dy,
+                wind_eff,
+                params,
+                num_points=160,
+                overhead_ceiling=overhead_ceiling,
+            )
             if det_shell is not None
             else ObstructionResult(blocked=False)
         )
@@ -784,13 +848,28 @@ def plan_ballistic_turn(
             blocked_angles.append(ang)
             # Also measure true un-dilated obstacle thickness so bunker-buster picks the thinnest cover!
             raw_obs = (
-                check_trajectory_obstruction(det, sol, dx, dy, wind_eff, params, num_points=160)
+                check_trajectory_obstruction(
+                    det,
+                    sol,
+                    dx,
+                    dy,
+                    wind_eff,
+                    params,
+                    num_points=160,
+                    overhead_ceiling=overhead_ceiling,
+                )
                 if (has_terrain and det is not None)
                 else obs
             )
             solid_u = raw_obs.solid_distance_units if raw_obs.blocked else (obs.solid_distance_units * 0.35)
+            ceil_pen = 28.0 if (obs.ceiling_blocked or raw_obs.ceiling_blocked) else 0.0
+            # On overhead-ceiling maps (e.g. Pirate Ship), never waste a turn firing steep high-lob angles
+            # into the upper roof when lower corridor-hugging angles aim through the middle gap!
+            roof_ang_pen = (0.45 * max(0.0, float(ang) - 56.0)) if has_ceiling else 0.0
             d_cost = (
-                (500.0 if obs.out_of_bounds else 0.0)
+                (500.0 if (obs.out_of_bounds or raw_obs.out_of_bounds) else 0.0)
+                + ceil_pen
+                + roof_ang_pen
                 + solid_u * 3.2
                 + (1.2 * (sol.force - 92.0) if sol.force > 92.0 else 0.0)
                 + (0.8 * (18.0 - sol.force) if sol.force < 18.0 and dx > 2.5 else 0.0)
@@ -817,25 +896,27 @@ def plan_ballistic_turn(
             if dx <= 6.5 and sol.force > 62.0:
                 cost += (sol.force - 62.0) * 0.45
 
-            # Safety margin away from blocked obstacle lips: never pick a 1..2° razor-thin lip graze!
+            # Safety margin away from blocked obstacle lips: dead-center narrow corridors & never graze 1..2° lips!
+            has_overhead_block = has_ceiling or (had_blocked and any(b_ang > ang for b_ang in blocked_angles))
             if had_blocked:
                 min_gap = min(abs(ang - b_ang) for b_ang in blocked_angles)
                 if min_gap <= 1:
-                    cost += 5.0
+                    cost += 6.0 if has_overhead_block else 5.0
                 elif min_gap == 2:
-                    cost += 2.4
+                    cost += 3.0 if has_overhead_block else 2.4
                 elif min_gap == 3:
-                    cost += 0.9
+                    cost += 1.4 if has_overhead_block else 0.9
+                elif min_gap == 4 and has_overhead_block:
+                    cost += 0.5
 
-            if tactic_style == "high_lob":
-                # Prefer 65°..80° high-lob top-down strikes
+            if tactic_style == "high_lob" and not has_overhead_block:
+                # Prefer 65°..80° high-lob top-down strikes ONLY when upper airspace isn't roof-blocked!
                 if ang < 64:
                     cost += (64 - ang) * 0.32
                 else:
                     cost += 0.18 * abs(ang - 72)
             else:
-                # Score ALL clean angles by wind robustness & force stability (never penalize high angles on
-                # close uphill targets, since unobstructed shots use double +43% instead of Trident!)
+                # Score ALL clean angles by wind robustness & force stability
                 wind_w = 0.22 if had_blocked else 0.48
                 cost += wind_w * abs(sol.wind_drift_per_05) + 0.90 * abs(sol.force_sensitivity)
 
@@ -844,7 +925,12 @@ def plan_ballistic_turn(
 
         scored_clean.sort(key=lambda item: item[0])
         _, best_ang, best_sol, best_obs = scored_clean[0]
-        if had_blocked and best_ang >= 55:
+        is_corridor_thread = (best_ang < 64) and (
+            has_ceiling or (had_blocked and any(b_ang > best_ang for b_ang in blocked_angles))
+        )
+        if is_corridor_thread:
+            tag = "穿隙半抛" if best_ang >= 46 else "穿隙平射"
+        elif had_blocked and best_ang >= 55:
             tag = "高抛越障"
         elif best_ang >= 66:
             tag = "高抛"
@@ -1012,8 +1098,8 @@ class BallisticTurnExecutor:
         hypo_dial = AngleDialState(
             facing=dial.facing,
             angle_deg=dial.angle_deg,
-            sector_min_deg=float(max(-36, a_lo - 24)),
-            sector_max_deg=float(min(86, a_hi + 24)),
+            sector_min_deg=float(max(-36, a_lo - 30)),
+            sector_max_deg=float(min(86, a_hi + 30)),
             confidence=1.0,
         )
         hypo_plan = plan_ballistic_turn(
@@ -1028,11 +1114,24 @@ class BallisticTurnExecutor:
             known_weapon_span_deg=self.observed_weapon_span_deg,
             thick_obstacle_units=self.cfg.thick_obstacle_units,
         )
-        if hypo_plan is not None and not hypo_plan.is_dig_shot:
-            if hypo_plan.target_angle_deg > a_hi:
-                return float(hypo_plan.target_angle_deg - a_hi)
-            if hypo_plan.target_angle_deg < a_lo:
-                return float(hypo_plan.target_angle_deg - a_lo)
+        if hypo_plan is not None:
+            unlocks_clean = not hypo_plan.is_dig_shot
+            cur_roof_stuck = bool(
+                cur_plan is not None
+                and (cur_plan.obstruction.ceiling_blocked or cur_plan.obstruction.out_of_bounds)
+                and not hypo_plan.obstruction.ceiling_blocked
+                and not hypo_plan.obstruction.out_of_bounds
+            )
+            major_thinning = bool(
+                cur_plan is not None
+                and hypo_plan.obstacle_thickness_units <= max(0.55, cur_plan.obstacle_thickness_units * 0.45)
+                and (cur_plan.obstacle_thickness_units - hypo_plan.obstacle_thickness_units) >= 1.5
+            )
+            if unlocks_clean or cur_roof_stuck or major_thinning:
+                if hypo_plan.target_angle_deg > a_hi:
+                    return float(hypo_plan.target_angle_deg - a_hi)
+                if hypo_plan.target_angle_deg < a_lo:
+                    return float(hypo_plan.target_angle_deg - a_lo)
         if cur_plan is None:
             return 16.0 if dy >= -1.2 else -16.0
         return 0.0
@@ -1071,16 +1170,27 @@ class BallisticTurnExecutor:
         if stam_pre is not None and stam_pre < 0.55:
             return (frame, det, dial, plan, dx, dy, wind_eff, None)
 
+        # Infer a live terrain-tilt hint from the weapon's red sector bounds when clearly perched on a steep
+        # slope (e.g. `[64°..86°]` -> `+22°` uphill) so slope walking still finds nearby flat ground even if
+        # one side of `self_dot` lies inside the cleared dot-suppression hole or smooth cloth texture.
+        cur_slope_hint: Optional[float] = None
+        if dial.sector_min_deg is not None and dial.sector_min_deg >= 50.0:
+            cur_slope_hint = float(dial.sector_min_deg - 42.0)
+        elif dial.sector_max_deg is not None and dial.sector_max_deg <= 42.0:
+            cur_slope_hint = float(dial.sector_max_deg - 52.0)
+
         walk_dir = estimate_slope_reposition_direction(
             det,
             req_facing_sign=req_facing_sign,
             need_angle_delta=need_delta,
+            cur_slope_hint_deg=cur_slope_hint,
         )
         if walk_dir not in ("left", "right"):
             return (frame, det, dial, plan, dx, dy, wind_eff, None)
 
         moved_dir: Optional[str] = None
-        for step_idx in range(2):
+        max_steps = 3 if (plan is not None and (plan.obstruction.ceiling_blocked or plan.obstruction.out_of_bounds)) else 2
+        for step_idx in range(max_steps):
             hold_ms = int(np.clip(self.cfg.slope_walk_ms if step_idx == 0 else int(self.cfg.slope_walk_ms * 0.85), 180, 480))
             btn_walk = BTN_FACE_RIGHT if walk_dir == "right" else BTN_FACE_LEFT
             dir_cn = "右▶" if walk_dir == "right" else "左◀"

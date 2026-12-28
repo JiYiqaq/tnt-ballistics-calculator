@@ -1214,3 +1214,180 @@ def test_inworld_aspect_guard_match_memory_ring_guard_and_pulsing_dot_halo_clear
     # Entire open sky right above our head (`y=102..116, x=230..250`) must be 100% clear!
     assert not bool(tmask[102:117, 230:251].any()), "Phantom stone-dome halo appeared above pulsing player dot!"
 
+
+def test_overhead_ceiling_detection_distinguishes_pirate_roof_from_eiffel_spire():
+    """v2.7.2 regression: broad top-anchored hanging ceiling canopies (Pirate Ship / cave roof) MUST
+    trigger `detect_overhead_ceiling() == True`, while bottom-up pointed spires (Eiffel Tower pyramid)
+    and open-sky maps MUST return `False` so open-sky high lobs are never falsely blocked.
+    """
+    from tnt_calc.vision import detect_overhead_ceiling
+
+    # 1. Pirate-Ship-style hanging roof canopy (broad at top y=10..78, open corridor y=79..112, wheel y=113..150)
+    t_pirate = np.zeros((198, 318), dtype=bool)
+    t_pirate[10:78, 105:195] = True       # broad hanging skull canopy (top_w=90 >= bot_w=90)
+    t_pirate[114:155, 130:170] = True     # lower golden ship wheel in the middle
+    t_pirate[142:190, 40:275] = True      # lower deck floor
+    det_pirate = FrameDetection(
+        self_dot=DotCandidate(x=240.0, y=138.0, score=9.0, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=75.0, y=138.0, score=9.0, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=t_pirate,
+        terrain_scale=1.0,
+        dx=11.0,
+        dy=0.0,
+        facing=-1,
+    )
+    has_c, bot_y, cov = detect_overhead_ceiling(det_pirate)
+    assert has_c is True
+    assert 70.0 <= bot_y <= 82.0
+    assert cov >= 0.40
+
+    # 2. Eiffel-Tower-style pointed bottom-up spire (narrow top needle widening downward: top_w < 0.78 * bot_w)
+    t_eiffel = np.zeros((198, 318), dtype=bool)
+    for y in range(20, 92):
+        half_w = max(4, int(round(4 + (y - 20) * 0.38)))
+        t_eiffel[y, 155 - half_w : 155 + half_w + 1] = True
+    t_eiffel[100:185, 115:196] = True     # wide tower base underneath
+    det_eiffel = FrameDetection(
+        self_dot=DotCandidate(x=85.0, y=155.0, score=8.0, ring_ratio=0.9),
+        enemy_dot=DotCandidate(x=230.0, y=145.0, score=8.0, ring_ratio=0.9),
+        box_width=170.0,
+        box_height=100.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(30, 2, 290, 194),
+        terrain_mask=t_eiffel,
+        terrain_scale=1.0,
+        dx=10.2,
+        dy=0.7,
+        facing=1,
+    )
+    has_e, _, _ = detect_overhead_ceiling(det_eiffel)
+    assert has_e is False, "Pointed bottom-up spire (Eiffel Tower shape) must NOT be misclassified as a ceiling!"
+
+    # 3. Open-sky map with only low ground returns False
+    t_open = np.zeros((198, 318), dtype=bool)
+    t_open[142:190, 20:300] = True
+    det_open = FrameDetection(
+        self_dot=DotCandidate(x=240.0, y=138.0, score=9.0, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=75.0, y=138.0, score=9.0, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=t_open,
+        terrain_scale=1.0,
+        dx=11.0,
+        dy=0.0,
+        facing=-1,
+    )
+    assert detect_overhead_ceiling(det_open)[0] is False
+
+
+def test_overhead_ceiling_blocks_top_exit_threads_corridor_and_slope_walks_out_of_dot_hole():
+    """v2.7.2 regression for Pirate Ship (`auto_match_20261228_163337_656_19`):
+    1. Exiting top minimap border (`my < by1`) at 79° is marked `ceiling_blocked=True, out_of_bounds=True`
+       on roofed maps, while open-sky maps still permit high-lob arcs above `by1`.
+    2. With middle corridor open around ~44°..52°, BOTH `smart_siege` and `high_lob` pick a centered
+       clean `穿隙半抛`/`穿隙平射` shot instead of smashing the hanging ceiling.
+    3. When trapped on a steep uphill dome slope (`[64°..86°]`) with a cleared radius-8px dot hole
+       directly under `self_dot`, `_compute_needed_slope_angle_delta` demands a negative angle shift
+       AND `estimate_slope_reposition_direction` skips the cleared hole onto adjacent flat deck!
+    """
+    from tnt_calc.ballistic_ai import estimate_slope_reposition_direction
+    from tnt_calc.physics import solve_force_for_angle
+    from tnt_calc.vision import check_trajectory_obstruction, detect_overhead_ceiling
+
+    params = PhysicsParams()
+    # Canonical 1:1 minimap: ppu_x = 180 / 12 = 15 px/u.
+    # self=(240, 145), enemy=(75, 145) -> dx = 165 / 15 = 11.0 距, dy = 0.0, facing = -1 (left).
+    t_roof = np.zeros((198, 318), dtype=bool)
+    # Hanging Pirate-Skull roof across center y=10..88 (leaves open middle corridor y=89..112!)
+    t_roof[10:89, 105:210] = True
+    # Lower ship-wheel hump at center y=115..160 (blocks flat shots <= 38°)
+    t_roof[115:165, 138:178] = True
+    # Sloped dome under self (x=228..252, rising uphill to the left) flattening into flat deck at x=204..228!
+    t_roof[138:180, 200:230] = True  # flat crest deck to the left (slope=0°)
+    for x in range(230, 260):
+        y_top = 138 + int(round((x - 230) * 0.45))  # steep uphill slope facing left (~+24°)
+        t_roof[y_top:180, x] = True
+    # Simulate `build_terrain_mask`'s cleared dot-suppression hole (r=8px) around self=(240, 145)
+    yy, xx = np.ogrid[:198, :318]
+    t_roof[((xx - 240) ** 2 + (yy - 145) ** 2) <= 8**2] = False
+    t_roof[146:180, 50:105] = True
+
+    det_roof = FrameDetection(
+        self_dot=DotCandidate(x=240.0, y=145.0, score=9.2, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=75.0, y=145.0, score=9.2, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=t_roof,
+        terrain_scale=1.0,
+        dx=11.0,
+        dy=0.0,
+        facing=-1,
+    )
+    ceil_info = detect_overhead_ceiling(det_roof)
+    assert ceil_info[0] is True
+
+    # 1. 79° exits above top border -> strictly blocked & flagged ceiling_blocked on roofed map, clean on open sky
+    sol_79 = solve_force_for_angle(11.0, 0.0, 0.0, 79.0, params, max_force=98.5)
+    assert sol_79 is not None
+    obs_79_roof = check_trajectory_obstruction(det_roof, sol_79, 11.0, 0.0, 0.0, params, overhead_ceiling=ceil_info)
+    assert obs_79_roof.blocked is True
+    assert obs_79_roof.out_of_bounds is True
+    assert obs_79_roof.ceiling_blocked is True
+
+    t_open = t_roof.copy()
+    t_open[0:100, :] = False  # remove ceiling -> pure open sky
+    det_open = FrameDetection(
+        self_dot=det_roof.self_dot,
+        enemy_dot=det_roof.enemy_dot,
+        box_width=det_roof.box_width,
+        box_height=det_roof.box_height,
+        viewport_aspect=det_roof.viewport_aspect,
+        minimap_bounds=det_roof.minimap_bounds,
+        terrain_mask=t_open,
+        terrain_scale=1.0,
+        dx=11.0,
+        dy=0.0,
+        facing=-1,
+    )
+    obs_79_open = check_trajectory_obstruction(det_open, sol_79, 11.0, 0.0, 0.0, params)
+    assert obs_79_open.blocked is False and obs_79_open.out_of_bounds is False
+
+    # 2. When corridor angles are reachable ([38°..75°]), BOTH smart_siege & high_lob thread the middle gap!
+    dial_flat = AngleDialState(facing="left", angle_deg=55.0, sector_min_deg=38.0, sector_max_deg=75.0, confidence=1.0)
+    for style in ("smart_siege", "high_lob"):
+        p_flat = plan_ballistic_turn(dx=11.0, dy=0.0, wind_eff=0.0, dial=dial_flat, params=params, det=det_roof, tactic_style=style)
+        assert p_flat is not None
+        assert p_flat.is_dig_shot is False
+        assert p_flat.obstruction.ceiling_blocked is False
+        assert p_flat.tier_tag in ("穿隙半抛", "穿隙平射")
+        assert 40 <= p_flat.target_angle_deg <= 54
+
+    # 3. When trapped uphill at [64°..86°], NEVER pick 79° top-exiter; demand negative angle shift & walk left!
+    dial_trap = AngleDialState(facing="left", angle_deg=79.0, sector_min_deg=64.0, sector_max_deg=86.0, confidence=1.0)
+    p_trap = plan_ballistic_turn(dx=11.0, dy=0.0, wind_eff=0.0, dial=dial_trap, params=params, det=det_roof)
+    assert p_trap is not None
+    assert p_trap.is_dig_shot is True
+    assert p_trap.obstruction.out_of_bounds is False  # rejected 79° out-of-top-border!
+
+    ex = BallisticTurnExecutor(driver=None, params=params, calibrator=PowerChargeCalibrator())  # type: ignore[arg-type]
+    need_delta = ex._compute_needed_slope_angle_delta(
+        dx=11.0, dy=0.0, wind_eff=0.0, dial=dial_trap, det=det_roof, cur_plan=p_trap
+    )
+    assert need_delta <= -10.0
+    walk_dir = estimate_slope_reposition_direction(
+        det_roof,
+        req_facing_sign=-1,
+        need_angle_delta=need_delta,
+        cur_slope_hint_deg=float(dial_trap.sector_min_deg - 42.0),
+    )
+    assert walk_dir == "left"
+
+
