@@ -207,6 +207,14 @@ class AppConfig:
     farm_auto_popups: bool = True
     farm_quick_flip: bool = True
     # Dedicated Active PvP Combat AI (`⚔ 对战` tab — playing to WIN, never swaps bag gear!)
+    pvp_emulator_index: int = 0
+    pvp_server_id: str = "qseven"
+    pvp_account_id: str = ""
+    pvp_auto_boot: bool = True
+    pvp_auto_login: bool = True
+    pvp_auto_room: bool = True
+    pvp_watchdog: bool = True
+    pvp_post_action: str = "none"           # "none" | "close_app" | "quit_emulator"
     pvp_tactic: str = "smart_siege"         # "smart_siege" | "high_lob"
     pvp_allow_slope_walk: bool = True       # 左右走位找斜坡拓展武器限制角度
     pvp_use_props: bool = True
@@ -285,7 +293,16 @@ class AppConfig:
             "farm_max_matches": self.farm_max_matches,
             "farm_auto_popups": self.farm_auto_popups,
             "farm_quick_flip": self.farm_quick_flip,
+            "pvp_emulator_index": self.pvp_emulator_index,
+            "pvp_server_id": self.pvp_server_id,
+            "pvp_account_id": self.pvp_account_id,
+            "pvp_auto_boot": self.pvp_auto_boot,
+            "pvp_auto_login": self.pvp_auto_login,
+            "pvp_auto_room": self.pvp_auto_room,
+            "pvp_watchdog": self.pvp_watchdog,
+            "pvp_post_action": self.pvp_post_action,
             "pvp_tactic": self.pvp_tactic,
+            "pvp_allow_slope_walk": self.pvp_allow_slope_walk,
             "pvp_use_props": self.pvp_use_props,
             "pvp_use_ult": self.pvp_use_ult,
             "pvp_power_ms_per_force": self.pvp_power_ms_per_force,
@@ -364,11 +381,24 @@ class AppConfig:
                 farm_max_matches=max(0, int(data.get("farm_max_matches", 0))),
                 farm_auto_popups=bool(data.get("farm_auto_popups", True)),
                 farm_quick_flip=bool(data.get("farm_quick_flip", True)),
+                pvp_emulator_index=max(0, int(data.get("pvp_emulator_index", data.get("auto_emulator_index", 0)))),
+                pvp_server_id=str(data.get("pvp_server_id", data.get("auto_server_id", "qseven"))).strip() or "qseven",
+                pvp_account_id=str(data.get("pvp_account_id", data.get("auto_account_id", ""))).strip(),
+                pvp_auto_boot=bool(data.get("pvp_auto_boot", True)),
+                pvp_auto_login=bool(data.get("pvp_auto_login", True)),
+                pvp_auto_room=bool(data.get("pvp_auto_room", True)),
+                pvp_watchdog=bool(data.get("pvp_watchdog", True)),
+                pvp_post_action=(
+                    str(data.get("pvp_post_action", "none"))
+                    if str(data.get("pvp_post_action", "none")) in ("none", "close_app", "quit_emulator")
+                    else "none"
+                ),
                 pvp_tactic=(
                     str(data.get("pvp_tactic", "smart_siege"))
                     if str(data.get("pvp_tactic", "smart_siege")) in ("smart_siege", "high_lob")
                     else "smart_siege"
                 ),
+                pvp_allow_slope_walk=bool(data.get("pvp_allow_slope_walk", True)),
                 pvp_use_props=bool(data.get("pvp_use_props", True)),
                 pvp_use_ult=bool(data.get("pvp_use_ult", True)),
                 pvp_power_ms_per_force=max(42.0, min(60.0, float(data.get("pvp_power_ms_per_force", 50.0)))),

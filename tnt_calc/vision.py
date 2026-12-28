@@ -2138,25 +2138,33 @@ def build_terrain_mask(
         grad[max(0, by1 - 2) : min(H, by2 + 3), max(0, bx1 - 2) : min(W, bx1 + 3)] = 0.0
         grad[max(0, by1 - 2) : min(H, by2 + 3), max(0, bx2 - 2) : min(W, bx2 + 3)] = 0.0
 
-    # Restrict strictly to minimap interior (inset top by 5px and sides by 3px so dark bezel shadows NEVER
-    # trigger phantom ceiling/wall hits on high arcs!) & exclude top-left HUD angle badge (e.g. "50"/"59")
+    # Restrict strictly to minimap interior (inset top by 5px, sides by 3px, bottom by 2px so dark bezel
+    # shadows NEVER trigger phantom ceiling/wall/floor hits!) & exclude top-left HUD angle badge (e.g. "50"/"59")
     valid = np.zeros((H, W), dtype=bool)
     sc_h = max(0.5, float(H) / float(_CANON_MM_H))
     top_pad = max(4, int(round(5.0 * sc_h)))
     side_pad = max(2, int(round(3.0 * sc_h)))
-    valid[min(H, y1 + top_pad) : y2 + 1, min(W, x1 + side_pad) : max(x1 + side_pad, x2 - side_pad + 1)] = True
+    bot_pad = max(1, int(round(2.0 * sc_h)))
+    y_valid_bot = max(min(H, y1 + top_pad), min(H, y2 - bot_pad + 1))
+    valid[min(H, y1 + top_pad) : y_valid_bot, min(W, x1 + side_pad) : max(x1 + side_pad, x2 - side_pad + 1)] = True
     mm_w = max(1, x2 - x1)
     mm_h = max(1, y2 - y1)
     valid[y1 : y1 + int(mm_h * 0.28), x1 : x1 + int(mm_w * 0.18)] = False
     grad = np.where(valid, grad, 0.0)
 
-    # Suppress player indicator dots themselves (±5px) & tiny floating white active-turn arrow directly above them
+    # Suppress player indicator dots themselves via a circular mask matching their 5px black outline ring
+    # (`r≈5.0px`, tighter on diagonals than an 11x11 square) so our own dot outline never self-collides
+    # while nearby walls & crater lips stay intact!
     s_mm, v_mm = _rgb_to_sv(mm_rgb)
     pure_white = (s_mm < 0.18) & (v_mm > 0.88)
     pure_white_dil = _dilate_sep(pure_white, 2)
+    dot_r = max(4.8, 5.2 * sc_h)
+    yy_g, xx_g = np.ogrid[:H, :W]
     for d in list(blue_dots) + list(red_dots):
-        ix, iy = int(round(d.x)), int(round(d.y))
-        grad[max(0, iy - 5) : min(H, iy + 6), max(0, ix - 5) : min(W, ix + 6)] = 0.0
+        ix_f, iy_f = float(d.x), float(d.y)
+        disk = ((xx_g - ix_f) ** 2 + (yy_g - iy_f) ** 2) <= (dot_r * dot_r)
+        grad[disk] = 0.0
+        ix, iy = int(round(ix_f)), int(round(iy_f))
         wy1, wy2 = max(0, iy - 22), max(0, iy - 4)
         wx1, wx2 = max(0, ix - 14), min(W, ix + 15)
         if wy2 > wy1 and wx2 > wx1:
@@ -2164,7 +2172,8 @@ def build_terrain_mask(
             grad[wy1:wy2, wx1:wx2] = np.where(pure_white_dil[wy1:wy2, wx1:wx2], 0.0, sub)
 
     # Solid playable terrain & floating structures are in crisp pixel-art focus (either jet-black
-    # cartoon outline min_v3 < 0.27 OR sharp 1px-vs-4px edge ratio g1/g3 >= 0.52 with local range >= 0.28),
+    # cartoon outline min_v3 < 0.23 with grad > 0.165 for dark floating zeppelins/islands,
+    # min_v3 < 0.28 with grad > 0.21, OR sharp 1px-vs-4px edge ratio g1/g3 >= 0.52 with local range >= 0.28),
     # cleanly rejecting Gaussian-blurred parallax background roofs/cornices (g1/g3 ~ 0.40..0.47)!
     vp = np.pad(v_mm, 1, mode="edge")
     vp_nbs = [
@@ -2179,7 +2188,8 @@ def build_terrain_mask(
     gy3 = _max3(np.abs(pad_m[4:, 2:-2, :] - pad_m[:-4, 2:-2, :]))
     sharp = grad / np.maximum(0.05, np.hypot(gx3, gy3))
     raw_edge = (
-        ((grad > 0.21) & (min_v3 < 0.27))
+        ((grad > 0.165) & (min_v3 < 0.23))
+        | ((grad > 0.21) & (min_v3 < 0.28))
         | ((grad > 0.21) & (sharp >= 0.52) & ((max_v3 - min_v3) >= 0.28))
         | (grad > 0.38)
     )
@@ -2197,18 +2207,75 @@ def build_terrain_mask(
     clean = _dilate_sep(_erode_sep(closed, 1), 1) & valid
 
     # Post-closing isolated pickup/chest filter: remove tiny compact isolated blobs (floating supply
-    # chests / item dots ~4x4..9x9, area<=85px at canonical H=198) while preserving every genuine
-    # floating bone pipe / platform / building (e.g. >=14x19, area>=100px).
+    # chests / item dots ~4x4..9x9) while preserving every genuine floating zeppelin / bone pipe /
+    # platform / building (e.g. >=14px wide or dark-toned terrain).
     max_iso_dim = max(7, int(round(12.0 * sc_h)))
-    max_iso_area = max(36, int(round(85.0 * sc_h * sc_h)))
+    max_iso_area = max(36, int(round(88.0 * sc_h * sc_h)))
+    max_chest_dim = max(9, int(round(13.5 * sc_h)))
+    max_chest_area = max(64, int(round(135.0 * sc_h * sc_h)))
     if np.any(clean):
         for bx1_c, by1_c, bx2_c, by2_c, bxs_c, bys_c in _connected_components(clean):
-            if (
-                len(bxs_c) <= max_iso_area
-                and (bx2_c - bx1_c + 1) <= max_iso_dim
-                and (by2_c - by1_c + 1) <= max_iso_dim
-            ):
+            cw = bx2_c - bx1_c + 1
+            ch = by2_c - by1_c + 1
+            area_c = len(bxs_c)
+            is_tiny = (area_c <= max_iso_area) and (cw <= max_iso_dim) and (ch <= max_iso_dim)
+            is_bright_chest = (
+                (not is_tiny)
+                and (area_c <= max_chest_area)
+                and (cw <= max_chest_dim)
+                and (ch <= max_chest_dim)
+                and float(np.percentile(v_mm[bys_c.astype(np.int32), bxs_c.astype(np.int32)], 88)) >= 0.86
+            )
+            if is_tiny or is_bright_chest:
                 clean[bys_c.astype(np.int32), bxs_c.astype(np.int32)] = False
+
+    # Sky-flood-fill solid interior sealing: fills hollow interiors inside enclosed pillars, bridges,
+    # hills, airplane fuselages, and floating islands without marking open air under floating platforms!
+    y_top_seed = min(H - 1, y1 + top_pad)
+    x_l_seed = min(W - 1, x1 + side_pad)
+    x_r_seed = max(x_l_seed, min(W - 1, x2 - side_pad))
+    y_bot_lim = max(y_top_seed, min(H - 1, y_valid_bot - 1))
+    valid_px = int(valid.sum())
+    if valid_px > 0 and np.any(clean):
+        from collections import deque
+
+        barrier = _dilate_sep(clean, 1)
+        air = np.zeros((H, W), dtype=bool)
+        q: deque[Tuple[int, int]] = deque()
+        for cx in range(x_l_seed, x_r_seed + 1):
+            if not barrier[y_top_seed, cx]:
+                air[y_top_seed, cx] = True
+                q.append((y_top_seed, cx))
+        y_side_lim = min(y_bot_lim, y_top_seed + int((y_bot_lim - y_top_seed) * 0.78))
+        for cy in range(y_top_seed, y_side_lim + 1):
+            if not barrier[cy, x_l_seed] and not air[cy, x_l_seed]:
+                air[cy, x_l_seed] = True
+                q.append((cy, x_l_seed))
+            if not barrier[cy, x_r_seed] and not air[cy, x_r_seed]:
+                air[cy, x_r_seed] = True
+                q.append((cy, x_r_seed))
+        while q:
+            cy, cx = q.popleft()
+            if cy > y_top_seed and not air[cy - 1, cx] and not barrier[cy - 1, cx]:
+                air[cy - 1, cx] = True
+                q.append((cy - 1, cx))
+            if cy < y_bot_lim and not air[cy + 1, cx] and not barrier[cy + 1, cx]:
+                air[cy + 1, cx] = True
+                q.append((cy + 1, cx))
+            if cx > x_l_seed and not air[cy, cx - 1] and not barrier[cy, cx - 1]:
+                air[cy, cx - 1] = True
+                q.append((cy, cx - 1))
+            if cx < x_r_seed and not air[cy, cx + 1] and not barrier[cy, cx + 1]:
+                air[cy, cx + 1] = True
+                q.append((cy, cx + 1))
+        filled = valid & (~air)
+        if float(filled.sum()) / float(valid_px) <= 0.78:
+            # Keep tight disks centered on player dots clear so dots sitting inside blasted craters stay free
+            inner_r_sq = (dot_r * 0.9) ** 2
+            for d in list(blue_dots) + list(red_dots):
+                disk = ((xx_g - float(d.x)) ** 2 + (yy_g - float(d.y)) ** 2) <= inner_r_sq
+                filled[disk] = False
+            clean = clean | filled
 
     return clean, (x1, y1, x2, y2)
 
@@ -2269,10 +2336,11 @@ def check_trajectory_obstruction(
     t_mask = _dilate_sep(det.terrain_mask, shell_radius_px) if shell_radius_px > 0 else det.terrain_mask
     mh, mw = t_mask.shape
     bx1, by1, bx2, by2 = det.minimap_bounds
-    # Tight muzzle clearance (~4.5..6px, just outside our own 4px dot) catches near-front walls & crater lips (>=0.35距),
-    # while generous enemy target hitbox (~12..16px) allows shells landing directly onto the enemy's foothold.
+    # Tight muzzle clearance (~4.2..5.5px, just outside our own 5px dot outline) catches near-front walls
+    # & crater lips (>=0.32距), while enemy body clearance (~4.8..6.2px, ~0.42距) clears the enemy's own
+    # 5px dot outline WITHOUT blinding vertical walls / pillar shoulders standing 7..13px in front!
     self_clr_sq = max(4.2, det.box_width * 0.028) ** 2
-    target_clr_sq = max(7.0, det.box_width * 0.068) ** 2
+    target_clr_sq = max(4.8, det.box_width * 0.036) ** 2
     scale = det.terrain_scale
     total = max(1, len(mm_pts) - 1)
 
@@ -3552,6 +3620,13 @@ def apply_inworld_hp_fusion(
                 if near_dist <= anchor_rad:
                     anchor_d = team_dots[near_idx]
                     team_dots.sort(key=lambda d: -(d.score + (3.0 if d is anchor_d else 0.0)))
+                    if not det.inworld_fusion_source:
+                        det.inworld_fusion_source = "inworld_anchor"
+                elif iw_bar.score >= 3.2:
+                    # Our real minimap dot blinked off while an unrelated stray speck survived far outside
+                    # the viewport box (`near_dist > anchor_rad`): synthesize the confirmed in-world character
+                    # position at index 0 so stray off-screen specks NEVER steal self_dot and flip facing!
+                    team_dots.insert(0, DotCandidate(x=proj_x, y=proj_y, score=9.5, ring_ratio=0.75))
                     if not det.inworld_fusion_source:
                         det.inworld_fusion_source = "inworld_anchor"
             else:

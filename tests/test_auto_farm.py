@@ -445,15 +445,16 @@ def test_auto_farm_config_persistence_and_sidebar_ui(tmp_path: Path):
     assert win.mode_stack.currentIndex() == 1
     assert win.btn_nav_farm.isChecked()
 
-    # Verify discovered device is immediately displayed in dedicated Battle AI panel (never blank!)
-    win.battle_panel._on_devices_loaded(
-        [AdbDevice(serial="emulator-5554", state="device", model="LDPlayer", width=1600, height=900)],
-        r"C:\leidian\LDPlayer14\adb.exe",
+    # Verify discovered emulator instance is immediately displayed in dedicated full-auto Battle AI panel (never blank!)
+    from tnt_calc.emulator_manager import EmulatorInstance
+
+    win.battle_panel._on_instances_loaded(
+        [EmulatorInstance(index=0, name="雷电模拟器", android_state=1, width=1920, height=1080)],
         "",
     )
-    assert win.battle_panel.cb_device.currentIndex() == 0
-    assert "emulator-5554" in win.battle_panel.cb_device.currentText()
-    assert win.battle_panel._selected_serial() == "emulator-5554"
+    assert win.battle_panel.cb_emulator.currentIndex() == 0
+    assert "雷电模拟器" in win.battle_panel.cb_emulator.currentText()
+    assert win.battle_panel._selected_emulator_index() == 0
 
     win._switch_mode("assist")
     assert win.mode_stack.currentIndex() == 0

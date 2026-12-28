@@ -781,6 +781,13 @@ class MainWindow(QMainWindow):
 
         self.mode_stack.addWidget(assist_page)
 
+        # Shared registry & encrypted account vault across `🤖 挂机` and `⚔ 对战` tabs
+        from ..account_vault import AccountVault
+        from ..server_registry import ServerRegistry
+
+        self._shared_registry = ServerRegistry.load()
+        self._shared_vault = AccountVault.load()
+
         # ---- Page 1: Embedded Full-Lifecycle & Sniper Auto-Farm Console ----
         farm_page = QWidget()
         farm_lay = QVBoxLayout(farm_page)
@@ -789,6 +796,8 @@ class MainWindow(QMainWindow):
         self.farm_panel = AutoFarmPanel(
             self._config,
             farm_page,
+            registry=self._shared_registry,
+            vault=self._shared_vault,
             can_start_check=lambda: (
                 (False, "当前【⚔ 对战】模式正在运行，请先停止 AI 对战后再启动日常挂机。")
                 if (hasattr(self, "battle_panel") and self.battle_panel.is_running)
@@ -799,7 +808,7 @@ class MainWindow(QMainWindow):
         farm_lay.addWidget(self.farm_panel, 1)
         self.mode_stack.addWidget(farm_page)
 
-        # ---- Page 2: Dedicated Active PvP Combat AI Console (`⚔ 对战`) ----
+        # ---- Page 2: Dedicated Full-Lifecycle Active PvP Combat AI Console (`⚔ 对战`) ----
         battle_page = QWidget()
         battle_lay = QVBoxLayout(battle_page)
         battle_lay.setContentsMargins(14, 12, 14, 12)
@@ -807,6 +816,8 @@ class MainWindow(QMainWindow):
         self.battle_panel = BattleAiPanel(
             self._config,
             battle_page,
+            registry=self._shared_registry,
+            vault=self._shared_vault,
             can_start_check=lambda: (
                 (False, "当前【🤖 挂机】模式正在运行，请先停止日常挂机后再启动 AI 对战。")
                 if self.farm_panel.is_farming
@@ -2513,12 +2524,16 @@ class MainWindow(QMainWindow):
         if mode in ("battle", "battle_ai"):
             self.btn_nav_battle.setChecked(True)
             self.mode_stack.setCurrentIndex(2)
+            self.battle_panel.sync_shared_state()
             if not self._battle_scanned_once:
                 self._battle_scanned_once = True
-                self.battle_panel.refresh_devices_async()
+                self.battle_panel.refresh_emulators_async()
         elif mode == "farm":
             self.btn_nav_farm.setChecked(True)
             self.mode_stack.setCurrentIndex(1)
+            if not self.farm_panel.is_farming:
+                self.farm_panel._refresh_server_combo()
+                self.farm_panel._refresh_account_combo()
             if not self._farm_scanned_once:
                 self._farm_scanned_once = True
                 self.farm_panel.refresh_emulators_async()

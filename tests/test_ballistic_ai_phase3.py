@@ -407,7 +407,8 @@ def test_direct_unobstructed_hit_uses_double_damage_boost_only_never_extra_shots
         assert rep.props_used == ["+43%增伤", "+43%增伤"], f"dx={dx_val} got {rep.props_used}"
         assert sim.props_tapped == [0, 0]
 
-    # Case 2: Ultimate ready on a blocked shot -> cast Ultimate ONLY, ZERO stamina props tapped!
+    # Case 2: Ultimate ready on a BLOCKED shot -> MUST HOLD Ultimate and breach obstacle first with `22` (`+2连发` × 2),
+    # then once unobstructed on Turn 2, fire Ultimate directly with ZERO stamina props!
     t_wall = np.zeros((198, 420), dtype=bool)
     t_wall[121:145, 30:360] = True
     t_wall[20:122, 75:102] = True
@@ -438,11 +439,25 @@ def test_direct_unobstructed_hit_uses_double_damage_boost_only_never_extra_shots
         calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
         turn_cfg=BallisticTurnConfig(use_all_in_props=True, use_ultimate=True, allow_slope_walk=False, step_delay_s=0.01),
     )
-    rep_ult = ex_ult.execute_turn(sim_ult.capture_frame(), det_blk, match_team="blue")
-    assert rep_ult.fired is True
-    assert rep_ult.ultimate_used is True and sim_ult.ult_tapped is True
-    assert rep_ult.props_used == [] and sim_ult.props_tapped == []
-    assert sim_ult.stamina == 260  # Zero stamina wasted!
+    rep_t1 = ex_ult.execute_turn(sim_ult.capture_frame(), det_blk, match_team="blue")
+    assert rep_t1.fired is True
+    assert rep_t1.ultimate_used is False and sim_ult.ult_tapped is False
+    assert rep_t1.props_used == ["+2连发", "+2连发"]
+    assert sim_ult.props_tapped == [1, 1]
+
+    # Turn 2: Wall is now blasted open (`t_open` has floor only) + stamina refilled + Rage still ready -> cast Ultimate!
+    t_open = np.zeros((198, 420), dtype=bool)
+    t_open[121:145, 30:360] = True
+    from dataclasses import replace
+
+    det_open = replace(det_blk, terrain_mask=t_open)
+    sim_ult.stamina = 260
+    sim_ult.props_tapped.clear()
+    rep_t2 = ex_ult.execute_turn(sim_ult.capture_frame(), det_open, match_team="blue")
+    assert rep_t2.fired is True
+    assert rep_t2.ultimate_used is True and sim_ult.ult_tapped is True
+    assert rep_t2.props_used == [] and sim_ult.props_tapped == []
+    assert sim_ult.stamina == 260  # Zero stamina wasted on Ultimate!
 
 
 # =============================================================================
@@ -847,5 +862,218 @@ def test_battle_ai_panel_has_no_clutter_banners_and_exposes_slope_walk_toggle(mo
     assert hasattr(panel, "chk_slope_walk")
     cfg = panel.build_combat_config()
     assert cfg.ballistic_allow_slope_walk is True
+    panel.close()
+    app.processEvents()
+
+
+# =============================================================================
+# 6. v2.7.0 Live PvP Forensics Regressions (Dial Ray-First, Anti-Reverse, 22->Ult, Cold-Boot PvP)
+# =============================================================================
+
+
+def test_ray_first_angle_dial_immune_to_red_sausage_and_adjacent_red_background():
+    """Regression for 134838 Sausage & 124624 Mario Fire Flower: giant red terrain behind the right
+    semicircle of the Angle Dial must NEVER flip `facing` away from the crisp left white aiming ray
+    nor bloat the red weapon sector to 150°!
+    """
+    f = _render_synthetic_battle_hud(
+        facing="left",
+        angle_deg=57.0,
+        sector_min_deg=52.0,
+        sector_max_deg=84.0,
+    )
+    H, W, _ = f.shape
+    cx, cy = int(DIAL_CENTER_XY[0] * W), int(DIAL_CENTER_XY[1] * H)
+    # Paint a giant bright reddish sausage occupying the ENTIRE right half of the dial!
+    f[cy - 170 : cy + 40, cx + 5 : cx + 220] = (208, 86, 66)
+    # Also paint a warm reddish-orange cloud along the bottom-left edge of the dial (outer ring only)
+    f[cy + 55 : cy + 165, cx - 170 : cx - 40] = (195, 92, 65)
+
+    dial = read_angle_dial_state(f)
+    assert dial.facing == "left"
+    assert dial.angle_deg is not None and abs(dial.angle_deg - 57.0) <= 1.2
+    assert dial.sector_min_deg is not None and dial.sector_max_deg is not None
+    assert 49.0 <= dial.sector_min_deg <= 55.0
+    assert 81.0 <= dial.sector_max_deg <= 86.0
+    assert (dial.sector_max_deg - dial.sector_min_deg) <= 38.0
+
+
+def test_anti_wrong_direction_inworld_prepend_offviewport_reject_and_facing_verify():
+    """Regression for 134052_T1, 140226_T2, and 124903_T2 opposite-direction shots:
+    1. `apply_inworld_hp_fusion` prepends confirmed in-world self position even when a far-away
+       stray decoy dot exists outside `box_rect`!
+    2. `BallisticTurnExecutor` rejects stray off-viewport `self_dot` decoys and falls back to
+       `match_memory['last_facing']` instead of blindly firing right (`+1`)!
+    3. If facing fails to flip after 3 nudges, `execute_turn` aborts (`fired=False`) instead of firing backwards!
+    """
+    from tnt_calc.hud_detectors import InWorldHpBar
+    from tnt_calc.vision import apply_inworld_hp_fusion
+
+    # 1. In-world self HP bar overrides far-away stray red speck outside box_rect (140226_T2 pattern!)
+    det = FrameDetection(
+        blue_dots=[DotCandidate(x=100.0, y=100.0, score=7.5, ring_ratio=0.95)],
+        red_dots=[DotCandidate(x=80.0, y=155.0, score=5.5, ring_ratio=0.6)],  # stray off-viewport speck to LEFT of enemy!
+        box_rect=(200.0, 50.0, 360.0, 145.0),
+        box_width=160.0,
+        box_height=95.0,
+        viewport_aspect=16.0 / 9.0,
+    )
+    iw_self = InWorldHpBar(team="red", body_rx=0.50, body_ry=0.58, bar_rx=0.514, bar_ry=0.678, span_ratio=1.0, score=4.35)
+    apply_inworld_hp_fusion(det, inworld_blue=None, inworld_red=iw_self, self_team="red", units_per_screen=12.0)
+    assert det.self_dot is not None and 250.0 <= det.self_dot.x <= 310.0
+    assert det.facing == -1  # Enemy (x=100) is strictly to our LEFT!
+
+    # 2. Match-memory fallback preserves last confirmed LEFT facing when minimap enemy is temporarily absent
+    params = PhysicsParams()
+    sim = _SimulatedBallisticBattleDriver(stamina=240)
+    sim.rage_ready = False
+    sim.facing = "right"
+    sim.sector_min_deg, sim.sector_max_deg, sim.angle_deg = 35.0, 67.0, 45.0
+    det_missing = FrameDetection(
+        self_dot=DotCandidate(x=30.0, y=100.0, score=5.0, ring_ratio=0.6),  # off-viewport stray!
+        enemy_dot=DotCandidate(x=90.0, y=100.0, score=7.0, ring_ratio=0.9),
+        box_rect=(220.0, 50.0, 360.0, 140.0),
+        box_width=140.0,
+        dx=5.1,
+        dy=0.0,
+        facing=1,  # wrong direction from off-viewport stray!
+        wind_dir=0,
+        wind_mag=0.0,
+        pass_visible=True,
+    )
+    mem = {"last_dx": 9.4, "last_dy": 0.5, "last_facing": -1}
+    ex = BallisticTurnExecutor(
+        driver=sim,  # type: ignore[arg-type]
+        params=params,
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(use_all_in_props=True, use_ultimate=False, step_delay_s=0.01),
+    )
+    rep = ex.execute_turn(sim.capture_frame(), det_missing, match_team="red", match_memory=mem)
+    assert rep.fired is True
+    assert sim.facing == "left"  # Rejected off-viewport stray + used match_memory LEFT!
+
+    # 3. Stuck facing guard: if driver refuses to flip facing, NEVER fire backwards!
+    class _StuckFacingDriver(_SimulatedBallisticBattleDriver):
+        def touch_hold_norm(self, rx: float, ry: float, duration_ms: int = 80) -> Tuple[bool, Tuple[int, int]]:
+            if abs(rx - BTN_FACE_LEFT[0]) < 0.03:
+                return (True, (0, 0))  # Refuse to flip!
+            return super().touch_hold_norm(rx, ry, duration_ms)
+
+    sim_stuck = _StuckFacingDriver(stamina=240)
+    sim_stuck.facing = "right"
+    det_left = FrameDetection(
+        self_dot=DotCandidate(x=280.0, y=100.0, score=8.0, ring_ratio=0.95),
+        enemy_dot=DotCandidate(x=140.0, y=100.0, score=8.0, ring_ratio=0.95),
+        box_rect=(200.0, 50.0, 360.0, 140.0),
+        box_width=160.0,
+        dx=10.5,
+        dy=0.0,
+        facing=-1,
+        pass_visible=True,
+    )
+    ex_stuck = BallisticTurnExecutor(
+        driver=sim_stuck,  # type: ignore[arg-type]
+        params=params,
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(step_delay_s=0.01),
+    )
+    rep_stuck = ex_stuck.execute_turn(sim_stuck.capture_frame(), det_left, match_team="red")
+    assert rep_stuck.fired is False
+    assert rep_stuck.reason == "facing_flip_failed"
+    assert sim_stuck.fired_hold_ms is None
+
+
+def test_close_uphill_shot_calibrator_outlier_guard_and_dimmed_phantom_turn_block():
+    """Regressions for:
+    1. Close uphill shot (`dx=3.39, dy=+4.03`, `133352_T1`) picks high-margin angle/force (<55力) instead of 55°/85力!
+    2. `PowerChargeCalibrator` rejects ±16力 false crimson glitches without corrupting `offset_ms`!
+    3. `SniperAutoFarmer._is_ballistic_turn_actionable()` rejects dimmed post-Ultimate / victory frames!
+    """
+    from tnt_calc.auto_farm import SniperAutoFarmer
+
+    params = PhysicsParams()
+    dial = AngleDialState(facing="left", angle_deg=53.0, sector_min_deg=48.5, sector_max_deg=80.5, confidence=1.0)
+    plan = plan_ballistic_turn(dx=3.39, dy=4.03, wind_eff=-2.0, dial=dial, params=params, det=None)
+    assert plan is not None
+    assert plan.target_angle_deg >= 63
+    assert plan.target_force <= 48.0
+
+    # Calibrator rejects ±16力 glitch (`134746_T3` / `135521_T3`)
+    cal = PowerChargeCalibrator(ms_per_force=50.0, offset_ms=215.0)
+    cal.observe_actual_force(target_force=14.0, held_ms=887, actual_force=31.6, prev_force=17.3)
+    cal.observe_actual_force(target_force=25.4, held_ms=1464, actual_force=8.9, prev_force=25.0)
+    assert cal.offset_ms == 215.0 and cal.samples == 0
+
+    # Actionable turn gate rejects dimmed post-Ultimate/victory frames while allowing live turns
+    f_dim = _render_synthetic_battle_hud(rage_ready=False, dimmed_slots=(0, 1, 2))
+    f_live = _render_synthetic_battle_hud(rage_ready=False, dimmed_slots=())
+    assert SniperAutoFarmer._is_ballistic_turn_actionable(f_dim) is False
+    assert SniperAutoFarmer._is_ballistic_turn_actionable(f_live) is True
+
+
+def test_battle_ai_panel_full_lifecycle_zero_start_without_bag_swap(tmp_path: Path, monkeypatch):
+    """Verify `⚔ 对战` can launch from zero emulator (cold boot -> login -> create 1v1 room -> battle)
+    via `TaskOrchestrator`, shares `ServerRegistry` & `AccountVault` with `🤖 挂机`, and NEVER checks bag/loadout!
+    """
+    from tnt_calc.task_orchestrator import TaskOrchestrator
+    from tnt_calc.ui.battle_ai_panel import BattleAiPanel
+
+    app = _app()
+    monkeypatch.setattr(AppConfig, "save", lambda self, *a, **kw: None)
+
+    reg = ServerRegistry(path=tmp_path / "state.json")
+    vault = AccountVault(path=tmp_path / "vault.json")
+    acc = vault.add_or_update_account(server_id=BUILTIN_SERVER_QSEVEN, username="pvp_user", password="secret")
+
+    cfg = AppConfig(pvp_emulator_index=0, pvp_server_id=BUILTIN_SERVER_QSEVEN, pvp_account_id=acc.account_id)
+    panel = BattleAiPanel(cfg, registry=reg, vault=vault)
+    panel.show()
+    app.processEvents()
+
+    pipe_cfg, job = panel.build_single_pipeline_job()
+    assert job is not None
+    assert job.server_id == BUILTIN_SERVER_QSEVEN
+    assert job.account_id == acc.account_id
+    assert pipe_cfg.combat_mode == "ballistic_ai"
+    assert pipe_cfg.auto_boot_emulator is True
+    assert pipe_cfg.auto_launch_and_login is True
+    assert pipe_cfg.auto_enter_hall_create_room is True
+    assert pipe_cfg.verify_and_equip_loadout is False
+    assert pipe_cfg.auto_daily_signin is False
+    assert pipe_cfg.respect_daily_quota is False
+
+    # Drive full zero-start orchestration with deterministic hooks and verify exact stage sequence
+    stages: List[str] = []
+
+    class _PvpHooks:
+        def ensure_emulator(self, idx: int) -> bool:
+            stages.append(f"boot:{idx}")
+            return True
+
+        def login_account(self, srv, a, pwd: str) -> bool:
+            stages.append(f"login:{srv.server_id}:{a.username}")
+            return True
+
+        def check_loadout(self, srv) -> bool:
+            stages.append("BUG_LOADOUT_CALLED")
+            return True
+
+        def enter_arena_room(self, srv) -> bool:
+            stages.append(f"room:{srv.server_id}")
+            return True
+
+        def farm_matches(self, srv, target: int, on_one) -> Tuple[str, int]:
+            stages.append(f"battle:{target}")
+            on_one()
+            return ("DONE", 1)
+
+        def finish_cleanup(self, idx, pkg, act) -> None:
+            stages.append(f"cleanup:{act}")
+
+    orch = TaskOrchestrator(reg, vault, pipe_cfg, test_hooks=_PvpHooks())
+    assert orch.run_jobs_sync([job]) is True
+    assert stages == ["boot:0", "login:qseven:pvp_user", "room:qseven", "battle:1"]
+    assert "BUG_LOADOUT_CALLED" not in stages
+
     panel.close()
     app.processEvents()

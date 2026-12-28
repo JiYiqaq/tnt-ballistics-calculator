@@ -73,9 +73,13 @@ class AutomationPipelineConfig:
     combat_mode: str = "sniper_farm"       # "sniper_farm" | "ballistic_ai"
     use_sniper_skill: bool = True          # False = skip Sniper skill (no handheld weapon / no Sniper)
     afk_turn_action: str = "self_damage"   # "self_damage" (增伤自杀) | "dig_bury" (2+3挖坑自埋) | "pass_turn" (直接PASS)
+    ballistic_tactic: str = "smart_siege"  # "smart_siege" | "high_lob"
+    ballistic_allow_slope_walk: bool = True
     ballistic_all_in_props: bool = True
     ballistic_use_ultimate: bool = True
+    auto_start_in_room: bool = True
     power_ms_per_force: float = 50.0
+    power_offset_ms: float = 240.0
     physics_params: Optional[PhysicsParams] = None
     self_buff_taps: int = 2
     self_move_hold_ms: int = 240
@@ -447,7 +451,7 @@ class TaskOrchestrator:
                             return False
                         _record_signin(2 if (daily_rem_all == 0 and _completed_count() >= 8) else 1)
 
-                    if will_farm_matches and self.cfg.verify_and_equip_loadout and not loadout_verified_this_job:
+                    if will_farm_matches and self.cfg.verify_and_equip_loadout and self.cfg.combat_mode != "ballistic_ai" and not loadout_verified_this_job:
                         if not self._test_hooks.check_loadout(srv):
                             return False
                         loadout_verified_this_job = True
@@ -680,7 +684,8 @@ class TaskOrchestrator:
                         self._log("⚠ 当前界面无法退回主城打开签到本，先继续后续流程", tag)
 
                 # Step C: Pre-battle Bag / Talisman / Handheld Weapon / Drop-Gear Inspection
-                if will_farm_matches and self.cfg.verify_and_equip_loadout and not loadout_verified_this_job:
+                # Active PvP (`ballistic_ai`) ALWAYS skips bag swaps to preserve the player's strongest gear!
+                if will_farm_matches and self.cfg.verify_and_equip_loadout and self.cfg.combat_mode != "ballistic_ai" and not loadout_verified_this_job:
                     cur_probe = driver.capture_frame()
                     cur_scr = detect_lifecycle_screen(cur_probe) if cur_probe is not None else "unknown"
                     if cur_scr in ("splash_gate", "login_form"):
@@ -1145,7 +1150,8 @@ class TaskOrchestrator:
 
             scr = detect_lifecycle_screen(frame)
             if scr in ("room", "battle"):
-                self._log("✓ 已就位 1v1 竞技房间，准备启动神枪手循环", tag)
+                loop_name = "AI 真弹道对战循环" if self.cfg.combat_mode == "ballistic_ai" else "神枪手循环"
+                self._log(f"✓ 已就位 1v1 竞技房间，准备启动{loop_name}", tag)
                 return True
 
             if scr == "disconnected":
@@ -1325,9 +1331,13 @@ class TaskOrchestrator:
             combat_mode=self.cfg.combat_mode,
             use_sniper_skill=self.cfg.use_sniper_skill,
             afk_turn_action=self.cfg.afk_turn_action,
+            ballistic_tactic=self.cfg.ballistic_tactic,
+            ballistic_allow_slope_walk=self.cfg.ballistic_allow_slope_walk,
             ballistic_all_in_props=self.cfg.ballistic_all_in_props,
             ballistic_use_ultimate=self.cfg.ballistic_use_ultimate,
+            auto_start_in_room=self.cfg.auto_start_in_room,
             power_ms_per_force=self.cfg.power_ms_per_force,
+            power_offset_ms=self.cfg.power_offset_ms,
             physics_params=self.cfg.physics_params,
             self_buff_taps=self.cfg.self_buff_taps,
             self_move_hold_ms=self.cfg.self_move_hold_ms,
@@ -1350,16 +1360,25 @@ class TaskOrchestrator:
                 with self._vault_lock:
                     today_done = self.vault.record_match_completed(srv.server_id, acc.username, count=1)
                     self.vault.save()
-                self._log(
-                    f"📒 账本已记录：{acc.display_label} 今日已完成 {today_done}/{srv.daily_match_quota} 局 ({srv.drop_summary})",
-                    tag,
-                )
+                if self.cfg.combat_mode == "ballistic_ai":
+                    self._log(
+                        f"⚔ AI 对战已完成第 {self.stats.matches_completed} 局（{acc.display_label} 今日累计 {today_done} 局）",
+                        tag,
+                    )
+                else:
+                    self._log(
+                        f"📒 账本已记录：{acc.display_label} 今日已完成 {today_done}/{srv.daily_match_quota} 局 ({srv.drop_summary})",
+                        tag,
+                    )
             elif on_anon_match is not None:
                 on_anon_match()
-                self._log(
-                    f"📒 本轮已完成 {self.stats.matches_completed}/{srv.daily_match_quota} 局 ({srv.drop_summary})",
-                    tag,
-                )
+                if self.cfg.combat_mode == "ballistic_ai":
+                    self._log(f"⚔ AI 对战已完成第 {self.stats.matches_completed} 局", tag)
+                else:
+                    self._log(
+                        f"📒 本轮已完成 {self.stats.matches_completed}/{srv.daily_match_quota} 局 ({srv.drop_summary})",
+                        tag,
+                    )
             if self._on_ledger_updated is not None:
                 try:
                     self._on_ledger_updated()

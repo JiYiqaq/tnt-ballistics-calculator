@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Dedicated Active PvP Combat AI Console (`⚔ 对战` — 全力争胜 · 智能越障与连发破掩体).
+"""Dedicated Full-Lifecycle Active PvP Combat AI Console (`⚔ 对战` — 零启动全自动 · 智能越障与破障连招).
 
-Separated cleanly from `🤖 挂机` (Daily AFK Quota/Sign-in Farming):
-- Goal is 100% WINNING PvP / 1v1 matches (`为了赢`).
-- NEVER opens `我的背包`, NEVER equips `禁忌血杯` (self-harm) or low-stat drop gear (`探索镜片` / `蔚蓝之星`).
-- Works immediately whether started mid-battle (instant takeover) or in a waiting room.
-- Prioritizes `+2 连发` bunker-busting when obstacles block direct lines of sight, or high-lob obstacle
-  bypassing (`高抛越障`) when reachable inside the weapon's live slope-adjusted red sector.
+Combines full-lifecycle emulator automation (`TaskOrchestrator`) with the True Ballistic PvP AI:
+- Works straight from desktop with ZERO emulator open (cold-boot LDPlayer -> launch & auto-login ->
+  enter Arena Hall & create 1v1 room -> click Start Game -> fight with True Ballistic AI ->
+  crash/disconnect self-healing watchdog -> optional post-finish cleanup).
+- If the emulator is already running inside a room or live battle, seamlessly takes over without restarting.
+- Goal is 100% WINNING PvP matches: NEVER opens `我的背包`, NEVER equips `禁忌血杯` or low-stat drop gear.
+- Shares `ServerRegistry` and `AccountVault` with `🤖 挂机` so saved accounts & server configs sync automatically.
 """
 
 from __future__ import annotations
@@ -21,8 +22,8 @@ from PySide6.QtGui import QColor, QDesktopServices, QImage, QPainter, QPen, QPix
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -34,9 +35,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..adb_driver import AdbDevice, AdbDriver, discover_adb_executable
-from ..auto_farm import AutoFarmConfig, AutoFarmStats, SniperAutoFarmer
+from ..account_vault import AccountVault
+from ..adb_driver import discover_adb_executable
+from ..auto_farm import AutoFarmConfig, AutoFarmStats
+from ..emulator_manager import EmulatorInstance, EmulatorManager
 from ..profiles import AppConfig, get_app_dir, is_dev_unlimited_recording, is_pure_release_build
+from ..server_registry import ServerRegistry
+from ..task_orchestrator import AutomationJob, AutomationPipelineConfig, TaskOrchestrator
+from .automation_dialogs import AccountVaultDialog, ServerRegistryDialog
 from .ui_mailbox import UiMailbox
 
 
@@ -56,7 +62,7 @@ def _field_label(text: str) -> QLabel:
 
 
 class BattleAiPanel(QWidget):
-    """Top-level Active PvP Combat AI workspace (`⚔ 对战`)."""
+    """Top-level Full-Lifecycle Active PvP Combat AI workspace (`⚔ 对战`)."""
 
     runningChanged = Signal(bool)
 
@@ -65,15 +71,21 @@ class BattleAiPanel(QWidget):
         config: AppConfig,
         parent: Optional[QWidget] = None,
         *,
+        registry: Optional[ServerRegistry] = None,
+        vault: Optional[AccountVault] = None,
         can_start_check: Optional[Callable[[], Tuple[bool, str]]] = None,
     ) -> None:
         super().__init__(parent)
         self._config = config
         self._can_start_check = can_start_check
+        self._registry = registry or ServerRegistry.load()
+        self._vault = vault or AccountVault.load()
         self._adb_path_str: str = config.farm_adb_path or (discover_adb_executable() or "")
-        self._farmer: Optional[SniperAutoFarmer] = None
+        self._orchestrator: Optional[TaskOrchestrator] = None
         self._last_stats = AutoFarmStats()
-        self._refreshing_devices = False
+        self._cached_instances: List[EmulatorInstance] = []
+        self._last_unregistered_pkgs: List[str] = []
+        self._scanning_pkgs: bool = False
         self._pure_release: bool = is_pure_release_build()
         self._dev_unlimited: bool = is_dev_unlimited_recording()
         self._debug_dir: Optional[Path] = (
@@ -96,7 +108,7 @@ class BattleAiPanel(QWidget):
 
     @property
     def is_running(self) -> bool:
-        return self._farmer is not None and self._farmer.is_running
+        return self._orchestrator is not None and self._orchestrator.is_running
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -104,7 +116,7 @@ class BattleAiPanel(QWidget):
         outer.setSpacing(12)
 
         # =====================================================================
-        # Top Action Bar: Functional Match Scope Controls + Start/Stop Action
+        # Top Action Bar: Match Scope Controls + One-Click Full-Auto PvP Button
         # =====================================================================
         header_card = QFrame()
         header_card.setObjectName("Card")
@@ -128,9 +140,9 @@ class BattleAiPanel(QWidget):
         hbar.addWidget(self.chk_auto_start_room)
         hbar.addStretch(1)
 
-        self.btn_toggle = QPushButton("⚔ 开始 AI 自动对战 (F4)")
+        self.btn_toggle = QPushButton("⚔ 一键全自动 AI 对战 (F4)")
         self.btn_toggle.setObjectName("PrimaryBtn")
-        self.btn_toggle.setMinimumSize(224, 38)
+        self.btn_toggle.setMinimumSize(236, 38)
         self.btn_toggle.setStyleSheet("font-size: 13px; font-weight: 700; padding: 6px 18px;")
         self.btn_toggle.clicked.connect(self.toggle_combat)
 
@@ -146,7 +158,7 @@ class BattleAiPanel(QWidget):
         outer.addWidget(header_card)
 
         # =====================================================================
-        # Two-Column Workspace (Left: Device & Tactical Controls, Right: Monitor)
+        # Two-Column Workspace (Left: Full-Auto Env + Pipeline + Tactics, Right: Monitor)
         # =====================================================================
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -157,58 +169,124 @@ class BattleAiPanel(QWidget):
         left_col.setMaximumWidth(516)
         left_lay = QVBoxLayout(left_col)
         left_lay.setContentsMargins(0, 0, 0, 0)
-        left_lay.setSpacing(12)
+        left_lay.setSpacing(10)
 
-        # ---- Card 1: ADB Emulator Target ----
-        dev_card = QFrame()
-        dev_card.setObjectName("Card")
-        dev_lay = QVBoxLayout(dev_card)
-        dev_lay.setContentsMargins(16, 14, 16, 14)
-        dev_lay.setSpacing(10)
-        dev_lay.addWidget(_section_title("模拟器连接"))
+        # ---- Card 1: Target Emulator, Private Server & Account (Shared with AFK) ----
+        env_card = QFrame()
+        env_card.setObjectName("Card")
+        env_lay = QVBoxLayout(env_card)
+        env_lay.setContentsMargins(16, 13, 16, 13)
+        env_lay.setSpacing(10)
+        env_lay.addWidget(_section_title("目标模拟器、私服与登录账号"))
 
-        dev_row = QHBoxLayout()
-        dev_row.setSpacing(8)
-        self.cb_device = QComboBox()
-        self.cb_device.setMinimumHeight(30)
-        self.btn_refresh_dev = QPushButton("刷新设备")
-        self.btn_refresh_dev.setObjectName("MiniBtn")
-        self.btn_refresh_dev.setMinimumHeight(30)
-        self.btn_refresh_dev.clicked.connect(self.refresh_devices_async)
+        sel_grid = QGridLayout()
+        sel_grid.setHorizontalSpacing(8)
+        sel_grid.setVerticalSpacing(8)
 
-        self.btn_browse_adb = QPushButton("指定ADB")
-        self.btn_browse_adb.setObjectName("MiniBtn")
-        self.btn_browse_adb.setMinimumHeight(30)
-        self.btn_browse_adb.clicked.connect(self._browse_adb)
+        self.cb_emulator = QComboBox()
+        self.cb_emulator.setMinimumHeight(30)
+        self.cb_emulator.currentIndexChanged.connect(self._on_instance_changed)
+        self.btn_refresh_emu = QPushButton("刷新实例")
+        self.btn_refresh_emu.setObjectName("MiniBtn")
+        self.btn_refresh_emu.setMinimumHeight(30)
+        self.btn_refresh_emu.clicked.connect(self.refresh_emulators_async)
 
-        dev_row.addWidget(_field_label("模拟器"))
-        dev_row.addWidget(self.cb_device, 1)
-        dev_row.addWidget(self.btn_refresh_dev)
-        dev_row.addWidget(self.btn_browse_adb)
-        dev_lay.addLayout(dev_row)
+        sel_grid.addWidget(_field_label("模拟器"), 0, 0)
+        sel_grid.addWidget(self.cb_emulator, 0, 1)
+        sel_grid.addWidget(self.btn_refresh_emu, 0, 2)
 
-        self.lbl_adb_status = QLabel("点击【刷新设备】或直接按上方【开始 AI 自动对战】自动连接在线模拟器")
-        self.lbl_adb_status.setWordWrap(True)
-        self.lbl_adb_status.setStyleSheet(
-            "background-color: #f8fafc; color: #334155; border: 1px solid #cbd5e1; "
-            "border-radius: 6px; padding: 7px 10px; font-size: 11.5px;"
-        )
-        dev_lay.addWidget(self.lbl_adb_status)
+        self.cb_server = QComboBox()
+        self.cb_server.setMinimumHeight(30)
+        self.cb_server.currentIndexChanged.connect(self._on_server_changed)
 
-        left_lay.addWidget(dev_card)
+        srv_btns = QHBoxLayout()
+        srv_btns.setSpacing(6)
+        self.btn_scan_srv = QPushButton("扫描")
+        self.btn_scan_srv.setObjectName("MiniBtn")
+        self.btn_scan_srv.setMinimumHeight(30)
+        self.btn_scan_srv.setToolTip("扫描模拟器内已安装的 TNT 私服客户端（未开机也可自动拉起扫描）")
+        self.btn_scan_srv.clicked.connect(self.scan_emulator_servers_async)
+        self.btn_manage_srv = QPushButton("新服/规则")
+        self.btn_manage_srv.setObjectName("MiniBtn")
+        self.btn_manage_srv.setMinimumHeight(30)
+        self.btn_manage_srv.setToolTip("查看或新增私服客户端配置（与挂机页共享）")
+        self.btn_manage_srv.clicked.connect(self._open_server_dialog)
+        srv_btns.addWidget(self.btn_scan_srv)
+        srv_btns.addWidget(self.btn_manage_srv)
 
-        # ---- Card 2: Weapon Sector, Slope Walk & Stamina Combo Strategy ----
+        sel_grid.addWidget(_field_label("游戏服"), 1, 0)
+        sel_grid.addWidget(self.cb_server, 1, 1)
+        sel_grid.addLayout(srv_btns, 1, 2)
+
+        self.cb_account = QComboBox()
+        self.cb_account.setMinimumHeight(30)
+        self.btn_manage_acc = QPushButton("账号密码库")
+        self.btn_manage_acc.setObjectName("MiniBtn")
+        self.btn_manage_acc.setMinimumHeight(30)
+        self.btn_manage_acc.setToolTip("管理各私服的加密账号密码（与挂机页共享，无需重复录入）")
+        self.btn_manage_acc.clicked.connect(self._open_account_dialog)
+
+        sel_grid.addWidget(_field_label("登录号"), 2, 0)
+        sel_grid.addWidget(self.cb_account, 2, 1)
+        sel_grid.addWidget(self.btn_manage_acc, 2, 2)
+        sel_grid.setColumnStretch(1, 1)
+        env_lay.addLayout(sel_grid)
+        left_lay.addWidget(env_card)
+
+        # ---- Card 2: Full-Lifecycle Auto Boot / Login / Room Pipeline ----
+        pipe_card = QFrame()
+        pipe_card.setObjectName("Card")
+        pipe_lay = QVBoxLayout(pipe_card)
+        pipe_lay.setContentsMargins(16, 13, 16, 13)
+        pipe_lay.setSpacing(10)
+        pipe_lay.addWidget(_section_title("零启动全自动进房流程（不查背包、保留当前装备）"))
+
+        sw_grid = QGridLayout()
+        sw_grid.setHorizontalSpacing(14)
+        sw_grid.setVerticalSpacing(8)
+
+        self.chk_auto_boot = QCheckBox("自动冷启动模拟器")
+        self.chk_auto_boot.setToolTip("未启动模拟器时自动冷启动雷电模拟器并等待 ADB 就绪；已开机则直接秒连")
+        self.chk_auto_login = QCheckBox("自动拉起并填号登录")
+        self.chk_auto_login.setToolTip("自动启动私服并填入加密账号密码进入游戏；已在房间或战斗中则零重启直接接管")
+        self.chk_auto_room = QCheckBox("自动进大厅建 1v1 房")
+        self.chk_auto_room.setToolTip("从主城自动进游戏大厅 -> 竞技模式 -> 创建 1v1 随机匹配房；已在房内自动跳过")
+        self.chk_watchdog = QCheckBox("闪退 / 断线自愈续战")
+        self.chk_watchdog.setToolTip("遇到闪退回桌面或无法连接服务器时自动重启重登并重进房间继续对战")
+
+        for chk in (self.chk_auto_boot, self.chk_auto_login, self.chk_auto_room, self.chk_watchdog):
+            chk.setStyleSheet("font-size: 12px;")
+
+        sw_grid.addWidget(self.chk_auto_boot, 0, 0)
+        sw_grid.addWidget(self.chk_auto_login, 0, 1)
+        sw_grid.addWidget(self.chk_auto_room, 1, 0)
+        sw_grid.addWidget(self.chk_watchdog, 1, 1)
+        pipe_lay.addLayout(sw_grid)
+
+        post_row = QHBoxLayout()
+        post_row.setSpacing(8)
+        self.cb_post_action = QComboBox()
+        self.cb_post_action.setMinimumHeight(28)
+        self.cb_post_action.addItem("打完后：留在当前房间待机", "none")
+        self.cb_post_action.addItem("打完后：自动关闭游戏客户端", "close_app")
+        self.cb_post_action.addItem("打完后：自动关闭模拟器（释放内存与显卡）", "quit_emulator")
+        post_row.addWidget(_field_label("收工动作"))
+        post_row.addWidget(self.cb_post_action, 1)
+        pipe_lay.addLayout(post_row)
+        left_lay.addWidget(pipe_card)
+
+        # ---- Card 3: Weapon Sector, Slope Walk & Stamina / Ultimate Strategy ----
         tac_card = QFrame()
         tac_card.setObjectName("Card")
         tac_lay = QVBoxLayout(tac_card)
-        tac_lay.setContentsMargins(16, 14, 16, 14)
-        tac_lay.setSpacing(12)
-        tac_lay.addWidget(_section_title("武器角度、斜坡走位与体力连招策略"))
+        tac_lay.setContentsMargins(16, 12, 16, 12)
+        tac_lay.setSpacing(9)
+        tac_lay.addWidget(_section_title("武器角度、斜坡走位与大招/体力连招策略"))
 
         tac_row = QHBoxLayout()
         tac_row.setSpacing(8)
         self.cb_tactic = QComboBox()
-        self.cb_tactic.setMinimumHeight(30)
+        self.cb_tactic.setMinimumHeight(28)
         self.cb_tactic.addItem(
             "智能越障 + 破掩体（优先武器允许角越障，厚障双+2强穿）",
             "smart_siege",
@@ -225,11 +303,11 @@ class BattleAiPanel(QWidget):
         self.chk_slope_walk.setChecked(True)
         self.chk_slope_walk.setStyleSheet("font-size: 12px; font-weight: 600;")
 
-        self.chk_use_props = QCheckBox("直击优先双 +43% 增伤，被掩体挡住再自动切换 +2 / 双 +2 破掩体")
+        self.chk_use_props = QCheckBox("直击优先双 +43% 增伤，被掩体挡住自动切换 +2 / 双 +2 破掩体")
         self.chk_use_props.setChecked(True)
         self.chk_use_props.setStyleSheet("font-size: 12px; font-weight: 600;")
 
-        self.chk_use_ult = QCheckBox("怒气满（必杀键冒金火）直接释放大招（不叠道具省体力）")
+        self.chk_use_ult = QCheckBox("怒气满自动释放大招（有障碍物先用 22 打通，无障再放）")
         self.chk_use_ult.setChecked(True)
         self.chk_use_ult.setStyleSheet("font-size: 12px; font-weight: 600;")
 
@@ -283,7 +361,9 @@ class BattleAiPanel(QWidget):
         st_top.addWidget(self.lbl_elapsed)
         stat_lay.addLayout(st_top)
 
-        self.lbl_detail = QLabel("在房间或战斗中点击右上角【开始 AI 自动对战 (F4)】，AI 将自动解算风力地形并使用连发爆发争胜。")
+        self.lbl_detail = QLabel(
+            "未启动模拟器也可直接按 F4 或点右上角【一键全自动 AI 对战】，自动开机、登录、建 1v1 房并全程真弹道争胜。"
+        )
         self.lbl_detail.setStyleSheet("color: #334155; font-size: 12px;")
         self.lbl_detail.setWordWrap(True)
         stat_lay.addWidget(self.lbl_detail)
@@ -295,7 +375,7 @@ class BattleAiPanel(QWidget):
         )
         stat_lay.addWidget(self.lbl_counters)
 
-        self.lbl_preview = QLabel("实战画面监控（实时显示角度盘闭环调角、障碍物判定与出招画面）")
+        self.lbl_preview = QLabel("实战画面监控（实时显示冷启动登录、建房、角度盘闭环调角与破障出招画面）")
         self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_preview.setMinimumSize(400, 236)
         self.lbl_preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -313,7 +393,7 @@ class BattleAiPanel(QWidget):
         log_lay.setSpacing(6)
 
         log_hdr = QHBoxLayout()
-        log_hdr.addWidget(_section_title("实时弹道解算与连招日志"))
+        log_hdr.addWidget(_section_title("实时弹道解算与全自动对战日志"))
         log_hdr.addStretch(1)
         btn_clear_log = QPushButton("清空日志")
         btn_clear_log.setObjectName("MiniBtn")
@@ -325,7 +405,7 @@ class BattleAiPanel(QWidget):
         self.txt_log.setReadOnly(True)
         self.txt_log.setMinimumHeight(145)
         self.txt_log.setMaximumBlockCount(400)
-        self.txt_log.setPlaceholderText("每回合将在此实时输出：敌我屏距/高差/风效、掩体越障/破障判定、+2连发连招与红标蓄力反馈...")
+        self.txt_log.setPlaceholderText("实时输出：模拟器冷启动、账号登录、进大厅建 1v1 房、敌我屏距/高差/风效、22 破障与大招出招反馈...")
         self.txt_log.setStyleSheet(
             "background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px; "
             "color: #1e293b; font-family: Consolas, 'Microsoft YaHei UI'; font-size: 11.5px;"
@@ -336,21 +416,96 @@ class BattleAiPanel(QWidget):
         body.addWidget(right_col, 1)
         outer.addLayout(body, 1)
 
-    def _selected_serial(self) -> str:
-        idx = self.cb_device.currentIndex()
-        if idx >= 0:
-            data = self.cb_device.itemData(idx)
-            if isinstance(data, str):
-                return data.strip()
-        return ""
+    def _selected_emulator_index(self) -> int:
+        data = self.cb_emulator.currentData()
+        return int(data) if isinstance(data, int) else 0
+
+    def _selected_server_id(self) -> str:
+        data = self.cb_server.currentData()
+        return str(data).strip() if isinstance(data, str) else ""
+
+    def _selected_account_id(self) -> str:
+        data = self.cb_account.currentData()
+        return str(data).strip() if isinstance(data, str) else ""
+
+    def _populate_emulator_combo(self, instances: List[EmulatorInstance], preferred_index: int = 0) -> None:
+        self.cb_emulator.blockSignals(True)
+        self.cb_emulator.clear()
+        if instances:
+            sel = 0
+            for i, inst in enumerate(instances):
+                self.cb_emulator.addItem(inst.display_label, inst.index)
+                if inst.index == preferred_index:
+                    sel = i
+            self.cb_emulator.setCurrentIndex(sel)
+        else:
+            self.cb_emulator.addItem(f"[{preferred_index}] 默认模拟器实例", preferred_index)
+        self.cb_emulator.blockSignals(False)
+
+    def _refresh_server_combo(self, preferred_server_id: str = "") -> None:
+        prev = preferred_server_id or self._selected_server_id()
+        inst_key = f"ldplayer:{self._selected_emulator_index()}"
+        installed_ids = {s.server_id for s in self._registry.installed_servers_for_instance(inst_key)}
+
+        self.cb_server.blockSignals(True)
+        self.cb_server.clear()
+        sel = 0
+        for i, srv in enumerate(self._registry.list_servers()):
+            badge = "✓已装 · " if srv.server_id in installed_ids else ""
+            self.cb_server.addItem(f"{badge}{srv.name}", srv.server_id)
+            if prev and srv.server_id == prev:
+                sel = i
+        if self.cb_server.count() > 0:
+            self.cb_server.setCurrentIndex(sel)
+        self.cb_server.blockSignals(False)
+
+    def _refresh_account_combo(self, preferred_account_id: str = "") -> None:
+        prev = preferred_account_id or self._selected_account_id()
+        sid = self._selected_server_id()
+        self.cb_account.blockSignals(True)
+        self.cb_account.clear()
+        accs = self._vault.list_accounts(sid)
+        if accs:
+            sel = 0
+            for i, acc in enumerate(accs):
+                done = self._vault.completed_today(sid, acc.username)
+                self.cb_account.addItem(f"{acc.display_label}  ·  今日已打 {done} 局", acc.account_id)
+                if prev and acc.account_id == prev:
+                    sel = i
+            self.cb_account.setCurrentIndex(sel)
+        else:
+            self.cb_account.addItem("未录入账号（点右侧【账号密码库】添加）", "")
+        self.cb_account.blockSignals(False)
+
+    def sync_shared_state(self) -> None:
+        """Refresh shared server/account combos when switching tabs so edits from `🤖 挂机` sync live."""
+        if self.is_running:
+            return
+        self._refresh_server_combo()
+        self._refresh_account_combo()
+
+    def _on_instance_changed(self) -> None:
+        self._refresh_server_combo()
+
+    def _on_server_changed(self) -> None:
+        self._refresh_account_combo()
 
     def _load_from_config(self) -> None:
         self._adb_path_str = self._config.farm_adb_path or (discover_adb_executable() or "")
-        self.cb_device.clear()
-        if self._config.farm_device_serial:
-            self.cb_device.addItem(self._config.farm_device_serial, self._config.farm_device_serial)
-        else:
-            self.cb_device.addItem("自动探测在线模拟器...", "")
+        mgr = EmulatorManager(adb_path=self._adb_path_str)
+        insts = mgr.list_instances()
+        self._cached_instances = insts
+        self._populate_emulator_combo(insts, preferred_index=self._config.pvp_emulator_index)
+        self._refresh_server_combo(preferred_server_id=self._config.pvp_server_id)
+        self._refresh_account_combo(preferred_account_id=self._config.pvp_account_id or self._config.auto_account_id)
+
+        self.chk_auto_boot.setChecked(self._config.pvp_auto_boot)
+        self.chk_auto_login.setChecked(self._config.pvp_auto_login)
+        self.chk_auto_room.setChecked(self._config.pvp_auto_room)
+        self.chk_watchdog.setChecked(self._config.pvp_watchdog)
+        p_idx = self.cb_post_action.findData(self._config.pvp_post_action)
+        if p_idx >= 0:
+            self.cb_post_action.setCurrentIndex(p_idx)
 
         t_idx = self.cb_tactic.findData(self._config.pvp_tactic)
         if t_idx >= 0:
@@ -366,9 +521,14 @@ class BattleAiPanel(QWidget):
     def _save_to_config(self) -> None:
         if self._adb_path_str.strip():
             self._config.farm_adb_path = self._adb_path_str.strip()
-        sel_ser = self._selected_serial()
-        if sel_ser:
-            self._config.farm_device_serial = sel_ser
+        self._config.pvp_emulator_index = self._selected_emulator_index()
+        self._config.pvp_server_id = self._selected_server_id() or "qseven"
+        self._config.pvp_account_id = self._selected_account_id()
+        self._config.pvp_auto_boot = bool(self.chk_auto_boot.isChecked())
+        self._config.pvp_auto_login = bool(self.chk_auto_login.isChecked())
+        self._config.pvp_auto_room = bool(self.chk_auto_room.isChecked())
+        self._config.pvp_watchdog = bool(self.chk_watchdog.isChecked())
+        self._config.pvp_post_action = str(self.cb_post_action.currentData() or "none")
         self._config.pvp_tactic = str(self.cb_tactic.currentData() or "smart_siege")
         self._config.pvp_allow_slope_walk = bool(self.chk_slope_walk.isChecked())
         self._config.pvp_use_props = bool(self.chk_use_props.isChecked())
@@ -380,17 +540,20 @@ class BattleAiPanel(QWidget):
         self._config.save()
 
     def build_combat_config(self) -> AutoFarmConfig:
+        """Build standalone `AutoFarmConfig` snapshot reflecting current PvP tactical controls."""
         self._save_to_config()
         prof_params = self._config.get_profile(self._config.active_profile).params
         return AutoFarmConfig(
             adb_path=self._adb_path_str.strip(),
-            device_serial=self._selected_serial(),
+            device_serial=self._config.farm_device_serial,
             combat_mode="ballistic_ai",
             ballistic_tactic=str(self.cb_tactic.currentData() or "smart_siege"),
             ballistic_allow_slope_walk=bool(self.chk_slope_walk.isChecked()),
             ballistic_all_in_props=bool(self.chk_use_props.isChecked()),
             ballistic_use_ultimate=bool(self.chk_use_ult.isChecked()),
             auto_start_in_room=bool(self.chk_auto_start_room.isChecked()),
+            power_ms_per_force=float(self._config.pvp_power_ms_per_force),
+            power_offset_ms=float(self._config.pvp_power_offset_ms),
             physics_params=prof_params,
             max_matches=int(self.sp_max_matches.value()),
             auto_dismiss_popups=bool(self.chk_popups.isChecked()),
@@ -400,71 +563,143 @@ class BattleAiPanel(QWidget):
             units_per_screen=prof_params.units_per_screen,
         )
 
-    def _browse_adb(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "选择模拟器自带 adb.exe",
-            self._adb_path_str or "C:\\",
-            "ADB 可执行文件 (adb.exe HD-Adb.exe nox_adb.exe);;所有文件 (*.*)",
+    def build_pipeline_config(self) -> AutomationPipelineConfig:
+        """Build full-lifecycle `AutomationPipelineConfig` for zero-start PvP orchestration (NEVER swaps bag gear!)."""
+        self._save_to_config()
+        prof_params = self._config.get_profile(self._config.active_profile).params
+        return AutomationPipelineConfig(
+            auto_boot_emulator=bool(self.chk_auto_boot.isChecked()),
+            auto_launch_and_login=bool(self.chk_auto_login.isChecked()),
+            auto_daily_signin=False,
+            verify_and_equip_loadout=False,
+            stop_if_loadout_missing=False,
+            auto_enter_hall_create_room=bool(self.chk_auto_room.isChecked()),
+            run_sniper_farm=True,
+            watchdog_auto_heal=bool(self.chk_watchdog.isChecked()),
+            respect_daily_quota=False,
+            post_finish_action=str(self.cb_post_action.currentData() or "none"),
+            concurrent_multi_instance=False,
+            adb_path=self._adb_path_str.strip(),
+            combat_mode="ballistic_ai",
+            ballistic_tactic=str(self.cb_tactic.currentData() or "smart_siege"),
+            ballistic_allow_slope_walk=bool(self.chk_slope_walk.isChecked()),
+            ballistic_all_in_props=bool(self.chk_use_props.isChecked()),
+            ballistic_use_ultimate=bool(self.chk_use_ult.isChecked()),
+            auto_start_in_room=bool(self.chk_auto_start_room.isChecked()),
+            power_ms_per_force=float(self._config.pvp_power_ms_per_force),
+            power_offset_ms=float(self._config.pvp_power_offset_ms),
+            physics_params=prof_params,
+            manual_max_matches=int(self.sp_max_matches.value()),
+            auto_dismiss_popups=bool(self.chk_popups.isChecked()),
+            quick_flip_card=bool(self.chk_quick_flip.isChecked()),
+            save_debug_screens=(False if self._pure_release else bool(self.chk_debug_save.isChecked())),
+            fallback_team=self._config.self_team,
         )
-        if path:
-            self._adb_path_str = path
-            self._save_to_config()
-            self.refresh_devices_async()
 
-    def refresh_devices_async(self) -> None:
-        if self._refreshing_devices:
-            return
-        self._refreshing_devices = True
-        self.btn_refresh_dev.setEnabled(False)
-        self.lbl_adb_status.setText("◐ 正在扫描在线模拟器 ADB 设备...")
-        self.lbl_adb_status.setStyleSheet(
-            "background-color: #fffbeb; color: #b45309; border: 1px solid #fde68a; "
-            "border-radius: 6px; padding: 7px 10px; font-size: 11.5px;"
+    def build_single_pipeline_job(self) -> Tuple[AutomationPipelineConfig, Optional[AutomationJob]]:
+        pipe_cfg = self.build_pipeline_config()
+        sid = self._selected_server_id()
+        if not sid:
+            return (pipe_cfg, None)
+        job = AutomationJob(
+            emulator_index=self._selected_emulator_index(),
+            server_id=sid,
+            account_id=self._selected_account_id(),
         )
-        pref = self._adb_path_str.strip()
+        return (pipe_cfg, job)
+
+    # ---- Async Emulator & Package Scanning ----
+    def refresh_emulators_async(self) -> None:
+        self.btn_refresh_emu.setEnabled(False)
+        adb_p = self._adb_path_str
 
         def _worker() -> None:
-            drv = AdbDriver(adb_path=pref)
-            resolved = drv.ensure_adb_path() or ""
-            devs = drv.list_devices(auto_connect=True) if resolved else []
-            for d in devs:
-                drv.serial = d.serial
-                w, h = drv.query_wm_size()
-                d.width, d.height = w, h
-            err = "" if devs else (drv.last_error or "未检测到运行中的模拟器")
-            self._mailbox.post_event("devices", (devs, resolved, err))
+            mgr = EmulatorManager(adb_path=adb_p)
+            insts = mgr.list_instances()
+            err = "" if insts else mgr.last_error
+            self._mailbox.post_event("instances", (insts, err))
 
-        threading.Thread(target=_worker, name="tnt-pvp-adb-scan", daemon=True).start()
+        threading.Thread(target=_worker, name="tnt-pvp-emu-list", daemon=True).start()
 
-    def _on_devices_loaded(self, devs: List[AdbDevice], resolved_adb: str, err: str) -> None:
-        self._refreshing_devices = False
-        self.btn_refresh_dev.setEnabled(True)
-        if resolved_adb and not self._adb_path_str.strip():
-            self._adb_path_str = resolved_adb
-        prev = self._selected_serial() or self._config.farm_device_serial
-        self.cb_device.clear()
-        if devs:
-            sel_idx = 0
-            for i, d in enumerate(devs):
-                self.cb_device.addItem(d.display_label, d.serial)
-                if prev and d.serial == prev:
-                    sel_idx = i
-            self.cb_device.setCurrentIndex(sel_idx)
-            adb_short = Path(resolved_adb).parent.name + "\\" + Path(resolved_adb).name if resolved_adb else "adb"
-            self.lbl_adb_status.setText(f"✓ 已就绪 {len(devs)} 台在线模拟器 · {adb_short}")
-            self.lbl_adb_status.setStyleSheet(
-                "background-color: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; "
-                "border-radius: 6px; padding: 7px 10px; font-size: 11.5px; font-weight: 600;"
-            )
+    def refresh_devices_async(self) -> None:
+        """Backward-compatible alias used by `MainWindow` tab switch hook."""
+        self.refresh_emulators_async()
+
+    def _on_instances_loaded(self, insts: List[EmulatorInstance], err: str) -> None:
+        self.btn_refresh_emu.setEnabled(True)
+        self._cached_instances = insts
+        self._populate_emulator_combo(insts, preferred_index=self._selected_emulator_index())
+        if err:
+            self._append_log(f"[扫描] {err}")
         else:
-            self.cb_device.addItem("未检测到在线模拟器", "")
-            self.cb_device.setCurrentIndex(0)
-            self.lbl_adb_status.setText(f"○ {err}")
-            self.lbl_adb_status.setStyleSheet(
-                "background-color: #fef2f2; color: #dc2626; border: 1px solid #fecaca; "
-                "border-radius: 6px; padding: 7px 10px; font-size: 11.5px;"
-            )
+            self._append_log(f"[扫描] 检测到 {len(insts)} 个雷电模拟器实例")
+
+    def scan_emulator_servers_async(self) -> None:
+        if self._scanning_pkgs:
+            return
+        self._scanning_pkgs = True
+        self.btn_scan_srv.setEnabled(False)
+        emu_idx = self._selected_emulator_index()
+        auto_boot = self.chk_auto_boot.isChecked()
+        adb_p = self._adb_path_str
+        self._append_log(f"[扫描] 正在扫描模拟器实例 [{emu_idx}] 已安装的私服客户端...")
+
+        def _worker() -> None:
+            mgr = EmulatorManager(adb_path=adb_p)
+            inst = mgr.get_instance(emu_idx)
+            drv = mgr.bind_driver_for_instance(inst) if (inst is not None and inst.is_running) else None
+            if drv is None and auto_boot:
+                drv = mgr.ensure_instance_ready(
+                    emu_idx,
+                    on_progress=lambda m: self._mailbox.post_log(f"[扫描] {m}"),
+                )
+            if drv is None:
+                self._mailbox.post_event(
+                    "scan",
+                    (
+                        f"ldplayer:{emu_idx}",
+                        [],
+                        [],
+                        mgr.last_error or "模拟器未启动（勾选【自动冷启动模拟器】可自动开机扫描）",
+                    ),
+                )
+                return
+            installed, unreg = self._registry.scan_emulator_instance(drv, f"ldplayer:{emu_idx}")
+            self._mailbox.post_event("scan", (f"ldplayer:{emu_idx}", installed, unreg, ""))
+
+        threading.Thread(target=_worker, name="tnt-pvp-pkg-scan", daemon=True).start()
+
+    def _on_scan_finished(self, _inst_key: str, installed: list, unreg: list, err: str) -> None:
+        self._scanning_pkgs = False
+        self.btn_scan_srv.setEnabled(True)
+        if err:
+            self._append_log(f"[扫描] ⚠ {err}")
+            return
+        self._last_unregistered_pkgs = list(unreg)
+        self._refresh_server_combo()
+        names = "、".join(s.name for s in installed) if installed else "无已知私服"
+        extra = f"（另发现 {len(unreg)} 个未登记应用，可点【新服/规则】一键绑定）" if unreg else ""
+        self._append_log(f"[扫描] ✓ 已装私服：{names}{extra}")
+
+    def _open_account_dialog(self) -> None:
+        dlg = AccountVaultDialog(
+            self._registry,
+            self._vault,
+            initial_server_id=self._selected_server_id(),
+            parent=self,
+        )
+        dlg.exec()
+        self._refresh_account_combo()
+
+    def _open_server_dialog(self) -> None:
+        dlg = ServerRegistryDialog(
+            self._registry,
+            unregistered_packages=self._last_unregistered_pkgs,
+            parent=self,
+        )
+        dlg.exec()
+        self._refresh_server_combo()
+        self._refresh_account_combo()
 
     def toggle_combat(self) -> None:
         if self.is_running:
@@ -481,18 +716,38 @@ class BattleAiPanel(QWidget):
                 QMessageBox.warning(self, "已有任务运行中", msg)
                 return False
 
-        cfg = self.build_combat_config()
+        pipe_cfg, job = self.build_single_pipeline_job()
+        if job is None:
+            QMessageBox.warning(self, "提示", "请先选择一个目标私服。")
+            return False
+        if pipe_cfg.auto_launch_and_login and not job.account_id:
+            ans = QMessageBox.question(
+                self,
+                "未选择保存的账号",
+                "当前私服尚未在【账号密码库】中选择账号。\n\n"
+                "• 点击【Yes】：打开账号密码库录入账号密码（推荐，支持零启动自动登录与断线重连）\n"
+                "• 点击【No】：直接继续（适用于已手动登录或在房间/战斗中直接接管）",
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._open_account_dialog()
+                pipe_cfg, job = self.build_single_pipeline_job()
+                if job is None or not job.account_id:
+                    return False
+
         self._lock_running_ui(True)
-        self._append_log("⚔ 启动【AI 主动对战 · 全力争胜】模式（不查背包、保留当前最强主力装备）...")
-        self._farmer = SniperAutoFarmer(
-            cfg,
+        self._append_log("⚔ 启动【一键全自动 AI 对战】（冷启动/自动登录/建 1v1 房，不查背包、保留当前装备）...")
+        self._orchestrator = TaskOrchestrator(
+            registry=self._registry,
+            vault=self._vault,
+            pipeline_config=pipe_cfg,
             debug_dir=self._debug_dir,
             on_log=self._mailbox.post_log,
             on_stats=self._mailbox.post_stats,
             on_frame=self._mailbox.post_frame,
+            on_ledger_updated=lambda: self._mailbox.post_event("ledger"),
             on_stopped=self._mailbox.post_stopped,
         )
-        ok = self._farmer.start()
+        ok = self._orchestrator.start([job])
         if ok:
             self._elapsed_timer.start()
             self.runningChanged.emit(True)
@@ -509,21 +764,25 @@ class BattleAiPanel(QWidget):
         if frame_pair is not None:
             self._update_preview(frame_pair[0], frame_pair[1])
         for kind, payload in events:
-            if kind == "devices":
-                self._on_devices_loaded(*payload)
+            if kind == "instances":
+                self._on_instances_loaded(*payload)
+            elif kind == "scan":
+                self._on_scan_finished(*payload)
+            elif kind == "ledger":
+                self._refresh_account_combo()
         for reason in stopped:
             self._on_worker_stopped(reason)
 
     def stop_combat(self, reason: str = "用户停止") -> None:
-        if self._farmer is not None and self._farmer.is_running:
-            self._farmer.stop(reason)
+        if self._orchestrator is not None and self._orchestrator.is_running:
+            self._orchestrator.stop(reason)
 
     def shutdown(self) -> None:
         self._ui_poll_timer.stop()
         self._elapsed_timer.stop()
-        if self._farmer is not None and self._farmer.is_running:
-            self._farmer.stop("软件关闭")
-            self._farmer.join(timeout=3.0)
+        if self._orchestrator is not None and self._orchestrator.is_running:
+            self._orchestrator.stop("软件关闭")
+            self._orchestrator.join(timeout=3.5)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._ui_poll_timer.stop()
@@ -532,9 +791,18 @@ class BattleAiPanel(QWidget):
 
     def _lock_running_ui(self, locked: bool) -> None:
         for w in (
-            self.cb_device,
-            self.btn_refresh_dev,
-            self.btn_browse_adb,
+            self.cb_emulator,
+            self.btn_refresh_emu,
+            self.cb_server,
+            self.btn_scan_srv,
+            self.btn_manage_srv,
+            self.cb_account,
+            self.btn_manage_acc,
+            self.chk_auto_boot,
+            self.chk_auto_login,
+            self.chk_auto_room,
+            self.chk_watchdog,
+            self.cb_post_action,
             self.sp_max_matches,
             self.chk_auto_start_room,
             self.cb_tactic,
@@ -551,7 +819,7 @@ class BattleAiPanel(QWidget):
             self.btn_toggle.setText("■ 急停 AI 对战 (F4)")
             self.btn_toggle.setObjectName("DangerBtn")
         else:
-            self.btn_toggle.setText("⚔ 开始 AI 自动对战 (F4)")
+            self.btn_toggle.setText("⚔ 一键全自动 AI 对战 (F4)")
             self.btn_toggle.setObjectName("PrimaryBtn")
         self.btn_toggle.style().unpolish(self.btn_toggle)
         self.btn_toggle.style().polish(self.btn_toggle)
@@ -559,6 +827,7 @@ class BattleAiPanel(QWidget):
     def _on_worker_stopped(self, reason: str) -> None:
         self._elapsed_timer.stop()
         self._lock_running_ui(False)
+        self._refresh_account_combo()
         if reason:
             self.lbl_detail.setText(reason)
         self.runningChanged.emit(False)
@@ -585,6 +854,8 @@ class BattleAiPanel(QWidget):
             "IDLE": "#64748b",
             "ERROR": "#dc2626",
             "PAUSED": "#d97706",
+            "CRASHED": "#dc2626",
+            "DISCONNECTED": "#d97706",
             "DONE": "#059669",
         }.get(st.state, "#dc2626")
         self.lbl_state.setText(f"● {st.state_label}")

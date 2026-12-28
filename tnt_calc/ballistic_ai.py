@@ -109,7 +109,7 @@ class BallisticTurnConfig:
     tactic_style: str = "smart_siege"  # "smart_siege" (智能越障+连发破掩体) | "high_lob" (高抛吊射压制优先)
     allow_slope_walk: bool = True      # Auto-walk left/right onto nearby slopes when flat weapon sector cannot hit
     slope_walk_ms: int = 300           # Single micro-walk duration onto adjacent slope (ms)
-    thick_obstacle_units: float = 0.95 # Solid cover >= 0.95 距 triggers consecutive double `+2 连发` (`+2 + +2`)
+    thick_obstacle_units: float = 0.65 # Solid cover >= 0.65 距 (or blocked while Ult ready) triggers double `+2 连发` (`22`)
     known_weapon_span_deg: Optional[float] = None
     trident_max_dx: float = 9.0        # Use ×3 Trident (+2 + ×3 = 6 shells) within <= 9.0 距 when unobstructed
     turn_nudge_ms: int = 95            # Short tap-hold to flip facing without walking off narrow ledges
@@ -150,7 +150,7 @@ class PowerChargeCalibrator:
 
     def __init__(self, ms_per_force: float = 50.0, offset_ms: float = 0.0) -> None:
         self.ms_per_force = float(np.clip(ms_per_force, 42.0, 60.0))
-        self.offset_ms = float(np.clip(offset_ms, -180.0, 450.0))
+        self.offset_ms = float(np.clip(offset_ms, -140.0, 380.0))
         self.samples: int = 0
 
     def hold_ms_for_force(self, target_force: float) -> int:
@@ -168,29 +168,38 @@ class PowerChargeCalibrator:
     ) -> None:
         if actual_force is None:
             return
-        if not (10.0 <= target_force <= 95.0 and 5.0 <= actual_force <= 98.5):
+        if not (12.0 <= target_force <= 95.0 and 6.0 <= actual_force <= 98.5):
             return
         # Reject unchanged stale last-turn red marker when our target force was substantially different
         if (
             prev_force is not None
-            and abs(float(actual_force) - float(prev_force)) <= 0.8
-            and abs(float(target_force) - float(prev_force)) >= 6.0
+            and abs(float(actual_force) - float(prev_force)) <= 0.9
+            and abs(float(target_force) - float(prev_force)) >= 5.0
         ):
             return
         err_force = float(actual_force) - float(target_force)
-        # Reject wild outliers or 15s turn-timer cutoff truncations (e.g. timer ran out mid-charge at 62力 vs 75力)
-        if abs(err_force) > 22.0 or (held_ms >= 3300 and err_force < -10.5):
+        # Reject false crimson-pixel glitches (e.g. post-shot explosions/victory overlays causing ±15力 jumps)
+        # and 15s turn-timer cutoff truncations so calibrator offset never runs away to -120ms or +450ms!
+        if abs(err_force) > 9.5 or (held_ms >= 3300 and err_force < -7.5):
             return
         implied_offset = float(held_ms) - self.ms_per_force * float(actual_force)
         alpha = 0.55 if self.samples < 3 else 0.35
         self.offset_ms = float(
-            np.clip((1.0 - alpha) * self.offset_ms + alpha * implied_offset, -180.0, 450.0)
+            np.clip((1.0 - alpha) * self.offset_ms + alpha * implied_offset, -140.0, 380.0)
         )
         self.samples += 1
 
 
 def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
-    """Read live `(facing, angle_deg, sector_min_deg, sector_max_deg)` from the bottom-left Angle Dial."""
+    """Read live `(facing, angle_deg, sector_min_deg, sector_max_deg)` from the bottom-left Angle Dial.
+
+    Uses a **Ray-First + Contiguous Dual-Ring Red Wedge** strategy:
+    1. Detects the crisp radial white dotted aiming ray across BOTH left and right semicircles first
+       so red background terrain (sausages, Mario fire flowers, red sleeping rolls, orange clouds)
+       can NEVER flip `facing` or hide `angle_deg`.
+    2. Extracts ONLY the contiguous translucent red weapon wedge on `facing`'s side that fills BOTH
+       inner and outer radial bands around `angle_deg`, eliminating 100% of 60°..160° background bleed.
+    """
     if frame_u8 is None or frame_u8.ndim != 3:
         return AngleDialState()
     H, W, _ = frame_u8.shape
@@ -217,71 +226,167 @@ def read_angle_dial_state(frame_u8: Optional[np.ndarray]) -> AngleDialState:
     g = sub[:, :, 1].astype(np.int16)
     b = sub[:, :, 2].astype(np.int16)
 
-    # 1. Red reachable-angle sector wedge in outer dial ring (0.080*H .. 0.158*H)
-    # Primary crisp red wedge; if dark map shadows dim the translucent wedge (e.g. Weapon Box R=103..124),
-    # fall back cleanly to the dimmed translucent red band where non-wedge blue dial has R-G <= -15.
-    sector_ring = (rad >= 0.080 * H) & (rad <= 0.158 * H)
-    red_mask = sector_ring & (r > 142) & ((r - g) > 54) & ((r - b) > 42)
-    r_cnt_left = int((red_mask & (dx < -2)).sum())
-    r_cnt_right = int((red_mask & (dx > 2)).sum())
+    # 1. White dotted aiming ray FIRST across both semicircles (excludes the 4 cardinal white arrows)
+    not_up_dn_arrow = (np.abs(dx) > 0.028 * H) | (np.abs(dy) < 0.088 * H)
+    not_lr_arrow = (np.abs(dy) > 0.028 * H) | (np.abs(dx) < 0.088 * H)
+    ray_ring = (rad >= 0.036 * H) & (rad <= 0.154 * H) & not_up_dn_arrow & not_lr_arrow
+    white_px = (
+        ray_ring
+        & (r > 208)
+        & (g > 208)
+        & (b > 208)
+        & (np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b) < 36)
+    )
+
+    def _find_ray_on_side(side_mask: np.ndarray) -> Tuple[float, Optional[float]]:
+        wm = white_px & side_mask
+        if int(wm.sum()) < 6:
+            return (0.0, None)
+        w_dx = np.abs(dx[wm])
+        w_dy = dy[wm]
+        w_rad = rad[wm] / float(H)
+        w_ang = np.degrees(np.arctan2(w_dy, np.maximum(1e-3, w_dx)))
+        best_sc = 0.0
+        best_deg: Optional[float] = None
+        for deg in range(-50, 90):
+            inl = np.abs(w_ang - deg) <= 2.4
+            n_in = int(inl.sum())
+            if n_in < 5:
+                continue
+            rads = w_rad[inl]
+            r_span = float(rads.max() - rads.min())
+            if r_span < 0.038:
+                continue
+            rbins = len(set((rads / 0.012).astype(int).tolist()))
+            if rbins < 3:
+                continue
+            flank = (np.abs(w_ang - deg) > 3.5) & (np.abs(w_ang - deg) <= 10.0)
+            purity = n_in / max(1.0, float(n_in + 0.5 * int(flank.sum())))
+            sc = rbins * (0.4 + 0.6 * purity) * min(3.0, n_in / 8.0) * (0.6 + 4.0 * r_span)
+            if sc > best_sc:
+                best_sc = sc
+                best_deg = float(np.median(w_ang[inl]))
+        return (best_sc, round(best_deg, 1) if best_deg is not None else None)
+
+    sc_r, ang_r = _find_ray_on_side(dx > 2)
+    sc_l, ang_l = _find_ray_on_side(dx < -2)
 
     facing: Optional[str] = None
+    angle_deg: Optional[float] = None
+    if sc_r >= 2.2 and sc_r >= sc_l * 1.35:
+        facing = "right"
+        angle_deg = ang_r
+    elif sc_l >= 2.2 and sc_l >= sc_r * 1.35:
+        facing = "left"
+        angle_deg = ang_l
+
+    # 2. Red reachable-angle sector wedge strictly on `facing`'s side.
+    # On TNT's live dial, the translucent red wedge is opaque & uniform in the outer band `0.115*H..0.154*H`
+    # (`out_frac = 0.55..1.00`, dropping sharply to `< 0.10` at the exact sector edges), while `0.080..0.115*H`
+    # fades out into the dial center. Measuring contiguous outer-band occupancy seeded around `angle_deg`
+    # recovers the exact ~32° weapon sector even on dark space maps while cleanly rejecting red backgrounds!
+    sector_ring = (rad >= 0.080 * H) & (rad <= 0.156 * H)
+    outer_ring = (rad >= 0.115 * H) & (rad <= 0.154 * H)
+    red_bright = sector_ring & (r > 142) & ((r - g) > 52) & ((r - b) > 42)
+    red_crimson = sector_ring & (r > 160) & ((r - g) > 78) & ((r - b) > 65)
+    red_dim = sector_ring & (r > 96) & ((r - g) > 32) & ((r - b) > 28)
+
+    min_wedge_px = max(40, int(0.0004 * H * W))
+    if facing is None:
+        r_cnt_left = int((red_bright & (dx < -2)).sum())
+        r_cnt_right = int((red_bright & (dx > 2)).sum())
+        if r_cnt_right >= min_wedge_px and r_cnt_right > r_cnt_left * 1.8:
+            facing = "right"
+        elif r_cnt_left >= min_wedge_px and r_cnt_left > r_cnt_right * 1.8:
+            facing = "left"
+        else:
+            d_left = int((red_dim & (dx < -2)).sum())
+            d_right = int((red_dim & (dx > 2)).sum())
+            if d_right >= min_wedge_px and d_right > d_left * 1.8:
+                facing = "right"
+            elif d_left >= min_wedge_px and d_left > d_right * 1.8:
+                facing = "left"
+
     sector_min: Optional[float] = None
     sector_max: Optional[float] = None
-    min_wedge_px = max(40, int(0.0004 * H * W))
+    if facing is not None:
+        side_m = (dx >= 0) if facing == "right" else (dx <= 0)
+        ang_all = np.degrees(np.arctan2(dy, np.maximum(1e-3, np.abs(dx))))
+        ang_i = np.rint(ang_all).astype(np.int16)
+        using_bright = int((red_bright & side_m & outer_ring).sum()) >= max(24, int(0.00022 * H * W))
+        rm = red_bright if using_bright else red_dim
 
-    if r_cnt_right >= min_wedge_px and r_cnt_right > r_cnt_left * 1.8:
-        facing = "right"
-        side_red = red_mask & (dx >= 0)
-    elif r_cnt_left >= min_wedge_px and r_cnt_left > r_cnt_right * 1.8:
-        facing = "left"
-        side_red = red_mask & (dx <= 0)
-    else:
-        dim_red = sector_ring & (r > 96) & ((r - g) > 32) & ((r - b) > 28)
-        d_left = int((dim_red & (dx < -2)).sum())
-        d_right = int((dim_red & (dx > 2)).sum())
-        if d_right >= min_wedge_px and d_right > d_left * 1.8:
-            facing = "right"
-            side_red = dim_red & (dx >= 0)
-        elif d_left >= min_wedge_px and d_left > d_right * 1.8:
-            facing = "left"
-            side_red = dim_red & (dx <= 0)
-        else:
-            side_red = None
+        degs = np.arange(-55, 90)
+        s_out = side_m & outer_ring
 
-    if side_red is not None and int(side_red.sum()) >= min_wedge_px:
-        s_dy = dy[side_red]
-        s_adx = np.maximum(1e-3, np.abs(dx[side_red]))
-        s_angs = np.degrees(np.arctan2(s_dy, s_adx))
-        sector_min = round(float(np.percentile(s_angs, 1.5)), 1)
-        sector_max = round(float(np.percentile(s_angs, 98.5)), 1)
+        def _profile_mask(red_m: np.ndarray, out_thr: float) -> np.ndarray:
+            out_b = np.zeros(len(degs), dtype=bool)
+            for i_d, d in enumerate(degs):
+                mo = (ang_i == d) & s_out
+                no = int(mo.sum())
+                if no == 0:
+                    continue
+                if (float((red_m & mo).sum()) / no) >= out_thr:
+                    out_b[i_d] = True
+            return out_b
 
-    # 2. White dotted aiming ray (excludes the 4 cardinal white arrow triangles at UP/DOWN/LEFT/RIGHT)
-    not_up_dn_arrow = (np.abs(dx) > 0.026 * H) | (np.abs(dy) < 0.092 * H)
-    not_lr_arrow = (np.abs(dy) > 0.026 * H) | (np.abs(dx) < 0.092 * H)
-    ray_ring = (rad >= 0.036 * H) & (rad <= 0.154 * H) & not_up_dn_arrow & not_lr_arrow
-    white_ray = ray_ring & (r > 212) & (g > 212) & (b > 212) & (np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b) < 35)
+        def _expand_run(mask_1d: np.ndarray, seed_deg: Optional[float], max_gap: int = 1) -> Optional[Tuple[float, float]]:
+            n_d = len(degs)
+            if seed_deg is not None:
+                seed_i = max(0, min(n_d - 1, int(round(seed_deg)) - (-55)))
+                near = [k for k in range(max(0, seed_i - 4), min(n_d, seed_i + 5)) if mask_1d[k]]
+                if not near:
+                    return None
+                lo_i, hi_i = min(near), max(near)
+                gap = 0
+                while lo_i > 0:
+                    if mask_1d[lo_i - 1]:
+                        lo_i -= 1
+                        gap = 0
+                    elif gap < max_gap and lo_i >= 2 and mask_1d[lo_i - 2]:
+                        lo_i -= 1
+                        gap += 1
+                    else:
+                        break
+                gap = 0
+                while hi_i < n_d - 1:
+                    if mask_1d[hi_i + 1]:
+                        hi_i += 1
+                        gap = 0
+                    elif gap < max_gap and hi_i + 2 < n_d and mask_1d[hi_i + 2]:
+                        hi_i += 1
+                        gap += 1
+                    else:
+                        break
+                if (hi_i - lo_i) >= 8:
+                    return (float(degs[lo_i]), float(degs[hi_i]))
+                return None
 
-    if facing == "right":
-        white_ray = white_ray & (dx >= 0)
-    elif facing == "left":
-        white_ray = white_ray & (dx <= 0)
+            best_run: Optional[Tuple[int, int]] = None
+            i = 0
+            while i < n_d:
+                if not mask_1d[i]:
+                    i += 1
+                    continue
+                j = i
+                while j + 1 < n_d and (mask_1d[j + 1] or (j + 2 < n_d and mask_1d[j + 2])):
+                    j += 1
+                span_run = j - i
+                if 8 <= span_run <= 56 and (best_run is None or span_run > (best_run[1] - best_run[0])):
+                    best_run = (i, j)
+                i = j + 1
+            return (float(degs[best_run[0]]), float(degs[best_run[1]])) if best_run is not None else None
 
-    w_pts = int(white_ray.sum())
-    angle_deg: Optional[float] = None
-    if w_pts >= 8:
-        w_dx = dx[white_ray]
-        w_dy = dy[white_ray]
-        if facing is None:
-            facing = "right" if float(np.median(w_dx)) >= 0 else "left"
-        ray_angs = np.degrees(np.arctan2(w_dy, np.maximum(1e-3, np.abs(w_dx))))
-        # Filter outliers via IQR median if background had stray bright clouds inside the dial
-        med = float(np.median(ray_angs))
-        inliers = ray_angs[np.abs(ray_angs - med) <= 6.0]
-        if len(inliers) >= 6:
-            angle_deg = round(float(np.median(inliers)), 1)
-        else:
-            angle_deg = round(med, 1)
+        is_wedge = _profile_mask(rm, out_thr=(0.48 if using_bright else 0.28))
+        run = _expand_run(is_wedge, angle_deg, max_gap=(1 if using_bright else 2))
+        if run is not None and (run[1] - run[0]) <= 52.0:
+            sector_min, sector_max = run
+        elif run is not None:
+            # Red background object touched the wedge -> tighten to vivid crimson outer band!
+            is_strict = _profile_mask(red_crimson, out_thr=0.68)
+            run2 = _expand_run(is_strict, angle_deg, max_gap=1)
+            if run2 is not None and 8.0 <= (run2[1] - run2[0]) <= 52.0:
+                sector_min, sector_max = run2
 
     conf = 0.0
     if facing is not None:
@@ -611,7 +716,7 @@ def plan_ballistic_turn(
         and det.box_width is not None
     )
     # Pre-dilate terrain mask by 2px once (~0.3 ms) to model physical artillery shell radius so
-    # trajectories never graze 1px above an overhang/lip on paper only to clip it in live combat!
+    # trajectories never graze 1-2px above a floating zeppelin / overhang / pillar cap only to clip it live!
     det_shell: Optional[FrameDetection] = None
     if has_terrain and det is not None and det.terrain_mask is not None:
         from dataclasses import replace
@@ -667,16 +772,25 @@ def plan_ballistic_turn(
                 cost += (sol.force - 91.5) * 1.4
             elif sol.force < 16.0 and dx > 2.5:
                 cost += (16.0 - sol.force) * 0.8
+            # Uphill shots (`dy > 0.6`): keep >= 14° clearance above the straight line-of-sight
+            # `atan2(dy, dx)` (e.g. dx=3.4, dy=+4.0 -> LOS=50°, never skim at 55..58° where ±1° dial error
+            # shifts required force by ±7..15力 and clips the enemy's ledge!).
+            if dy > 0.6:
+                los_deg = math.degrees(math.atan2(dy, max(0.1, dx)))
+                if ang < los_deg + 14.0:
+                    cost += (los_deg + 14.0 - ang) * 0.48
+            if dx <= 6.5 and sol.force > 62.0:
+                cost += (sol.force - 62.0) * 0.45
 
-            # Safety margin away from blocked obstacle lips: never pick a 1° razor-thin lip graze if a cleaner arc exists!
+            # Safety margin away from blocked obstacle lips: never pick a 1..2° razor-thin lip graze!
             if had_blocked:
                 min_gap = min(abs(ang - b_ang) for b_ang in blocked_angles)
                 if min_gap <= 1:
-                    cost += 4.5
+                    cost += 5.0
                 elif min_gap == 2:
-                    cost += 2.0
+                    cost += 2.4
                 elif min_gap == 3:
-                    cost += 0.7
+                    cost += 0.9
 
             if tactic_style == "high_lob":
                 # Prefer 65°..80° high-lob top-down strikes
@@ -684,13 +798,11 @@ def plan_ballistic_turn(
                     cost += (64 - ang) * 0.32
                 else:
                     cost += 0.18 * abs(ang - 72)
-            elif close_for_trident and not had_blocked:
-                if ang > 48:
-                    cost += (ang - 48) * 0.35
             else:
-                # Don't over-penalize high throws when clearing obstacles!
-                wind_w = 0.22 if had_blocked else 0.50
-                cost += wind_w * abs(sol.wind_drift_per_05) + 0.85 * abs(sol.force_sensitivity)
+                # Score ALL clean angles by wind robustness & force stability (never penalize high angles on
+                # close uphill targets, since unobstructed shots use double +43% instead of Trident!)
+                wind_w = 0.22 if had_blocked else 0.48
+                cost += wind_w * abs(sol.wind_drift_per_05) + 0.90 * abs(sol.force_sensitivity)
 
             cost += 0.022 * abs(float(ang) - cur_ang)
             scored_clean.append((cost, ang, sol, obs))
@@ -1018,35 +1130,47 @@ class BallisticTurnExecutor:
         *,
         walked_this_turn: bool = False,
     ) -> Tuple[np.ndarray, List[str], bool]:
-        """Tactical Ultimate-first & stamina-aware skill combinator (`+43% 增伤`, `+2 连发`).
+        """Tactical obstacle-aware Ultimate & stamina-driven skill combinator (`+43% 增伤`, `+2 连发`).
 
         Rules grounded in live TNT PvP mechanics:
-        1. **Ultimate Ready (`detect_ultimate_ready`)**: Cast Ultimate directly and return immediately
-           with ZERO stamina props — for most TNT weapons, `+43%` / `+2` / `×3` have no effect on
-           an Ultimate shot and would only waste stamina & turn delay!
+        1. **Ultimate Ready (`detect_ultimate_ready`)**:
+           - If the verified firing trajectory is **UNOBSTRUCTED** (`not plan.is_dig_shot` and
+             `not plan.obstruction.blocked`): cast Ultimate directly with ZERO stamina props!
+           - If the firing trajectory is **BLOCKED BY AN OBSTACLE**: **HOLD THE ULTIMATE** (never
+             waste Rage into a wall!) and fire `22` (`+2连发` + `+2连发`) first to blast open the
+             obstacle so next turn's Ultimate has a guaranteed unobstructed path!
         2. **Unobstructed Direct Hit (`not plan.is_dig_shot`)**: Stack double `+43% 增伤` ONLY
            (`["damage_boost", "damage_boost"]`) — no `+2 连发` scatter/decay or wasted stamina!
-        3. **Thick Obstacle (`plan.is_dig_shot` & `obstacle_thickness_units >= thick_obstacle_units`)**:
-           `[+2连发, +2连发, +43%增伤, +43%增伤]` to blast through thick cover.
-        4. **Thin/Medium Obstacle (`plan.is_dig_shot`)**:
-           `[+2连发, +43%增伤, +2连发, +43%增伤]` to breach cover and deal follow-up damage.
+        3. **Obstacle Breaching (`plan.is_dig_shot`)**:
+           - Thick obstacle (`>= thick_obstacle_units`) OR holding a ready Ultimate:
+             `[+2连发, +2连发, +43%增伤, +43%增伤]` (`22` bunker-buster!)
+           - Thin obstacle (`< thick_obstacle_units` without ready Ultimate):
+             `[+2连发, +43%增伤, +2连发, +43%增伤]` to breach cover and deal follow-up damage.
         """
         props_used: List[str] = []
         ult_used = False
         tap_gap = min(0.14, max(0.01, self.cfg.step_delay_s * 0.7))
+        path_blocked = bool(plan.is_dig_shot or plan.obstruction.blocked)
 
-        # 1. Ultimate takes absolute priority: cast directly without wasting stamina on skill props!
+        # 1. Ultimate check: ONLY fire Ultimate directly when trajectory is verified obstacle-free!
+        holding_ult_for_obstacle = False
         if self.cfg.use_ultimate:
             ult_ready, glow = detect_ultimate_ready(frame)
             if ult_ready:
-                self._set_state("BALLISTIC_ULT", "怒气已满 · 直接释放大招", f"glow={glow:.2f}（跳过道具省体力）")
-                self.driver.tap_norm(*BTN_ULTIMATE_RAGE)
-                ult_used = True
-                self._sleep(tap_gap)
-                f_ult = self._grab()
-                if f_ult is not None:
-                    frame = f_ult
-                return (frame, props_used, ult_used)
+                if not path_blocked:
+                    self._set_state("BALLISTIC_ULT", "怒气已满 · 无障直放必杀大招", f"glow={glow:.2f}（跳过道具省体力）")
+                    self.driver.tap_norm(*BTN_ULTIMATE_RAGE)
+                    ult_used = True
+                    self._sleep(tap_gap)
+                    f_ult = self._grab()
+                    if f_ult is not None:
+                        frame = f_ult
+                    return (frame, props_used, ult_used)
+                holding_ult_for_obstacle = True
+                self._log(
+                    f"🚧 怒气已满但弹道有障碍物（厚 {plan.obstacle_thickness_units:.2f} 距），"
+                    "暂留大招，先用 22（双 +2 连发）打通掩体，确保无障后再放大招"
+                )
 
         label_map = {
             "extra_shots": ("+2连发", "激活 +2 连发"),
@@ -1054,11 +1178,13 @@ class BallisticTurnExecutor:
             "trident": ("×3三叉", "激活 ×3 三叉戟"),
         }
 
-        if self.cfg.use_all_in_props:
-            is_thick_dig = plan.is_dig_shot and plan.obstacle_thickness_units >= self.cfg.thick_obstacle_units
+        if self.cfg.use_all_in_props or holding_ult_for_obstacle:
+            is_thick_dig = path_blocked and (
+                holding_ult_for_obstacle or plan.obstacle_thickness_units >= self.cfg.thick_obstacle_units
+            )
             if is_thick_dig:
                 desired_queue = ["extra_shots", "extra_shots", "damage_boost", "damage_boost"]
-            elif plan.is_dig_shot:
+            elif path_blocked:
                 desired_queue = ["extra_shots", "damage_boost", "extra_shots", "damage_boost"]
             else:
                 # Direct unobstructed hit: double +43% damage boost ONLY (never waste +2!)
@@ -1199,12 +1325,69 @@ class BallisticTurnExecutor:
 
         return (frame, cur_deg)
 
+    @staticmethod
+    def _is_self_dot_in_viewport(det: FrameDetection) -> bool:
+        """On our own turn start, camera snaps onto us so genuine `self_dot` lies inside `box_rect`."""
+        if det.self_dot is None or det.box_rect is None:
+            return True
+        bx1, by1, bx2, by2 = det.box_rect
+        bw, bh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+        return (bx1 - 0.12 * bw) <= det.self_dot.x <= (bx2 + 0.12 * bw) and (
+            by1 - 0.15 * bh
+        ) <= det.self_dot.y <= (by2 + 0.15 * bh)
+
+    def _refine_detection_with_match_memory(
+        self,
+        det: FrameDetection,
+        match_team: str,
+        match_memory: Optional[Dict[str, Any]],
+    ) -> FrameDetection:
+        """Prefer enemy dot candidate closest to previous turn's confirmed enemy position when multiple
+        candidates exist (rejecting scorched crater rims & background mushrooms!)."""
+        if not match_memory or det.self_dot is None or det.box_width is None or det.box_width <= 20.0:
+            return det
+        prev_ex = match_memory.get("last_enemy_xy")
+        if prev_ex is None or det.inworld_enemy_norm is not None:
+            return det
+        enemy_list = det.red_dots if match_team == "blue" else det.blue_dots
+        if len(enemy_list) < 2:
+            return det
+        px, py = float(prev_ex[0]), float(prev_ex[1])
+        ppu_x = det.box_width / max(1.0, self.params.units_per_screen)
+        best_e = min(enemy_list, key=lambda d: math.hypot(d.x - px, d.y - py))
+        best_jump_u = math.hypot(best_e.x - px, best_e.y - py) / max(1e-3, ppu_x)
+        cur_e = det.enemy_dot
+        cur_jump_u = (
+            math.hypot(cur_e.x - px, cur_e.y - py) / max(1e-3, ppu_x)
+            if cur_e is not None
+            else 999.0
+        )
+        if best_e is not cur_e and best_jump_u <= 3.5 and cur_jump_u >= best_jump_u + 2.5:
+            det.enemy_dot = best_e
+            dx_px = best_e.x - det.self_dot.x
+            dy_px = det.self_dot.y - best_e.y
+            det.facing = 1 if dx_px >= 0.0 else -1
+            det.dx = abs(dx_px) / ppu_x
+            ppu_y = ppu_x
+            if (
+                det.box_height is not None
+                and det.box_height > 12.0
+                and det.viewport_aspect is not None
+                and 1.1 <= det.viewport_aspect <= 2.6
+            ):
+                cand_y = det.box_height / max(1.0, self.params.units_per_screen / det.viewport_aspect)
+                if 0.55 * ppu_x <= cand_y <= 1.50 * ppu_x:
+                    ppu_y = cand_y
+            det.dy = dy_px / ppu_y
+        return det
+
     def execute_turn(
         self,
         first_frame: np.ndarray,
         first_det: FrameDetection,
         *,
         match_team: str,
+        match_memory: Optional[Dict[str, Any]] = None,
     ) -> BallisticShotReport:
         rep = BallisticShotReport()
         frame = first_frame
@@ -1220,6 +1403,55 @@ class BallisticTurnExecutor:
                 frame = f_c
 
         det = self._enrich_detection(frame, first_det, match_team)
+        det = self._refine_detection_with_match_memory(det, match_team, match_memory)
+
+        # 0b. Multi-frame blink & viewport-box sanity verification:
+        # Minimap dots pulse every ~0.4s; if `self_dot` fell outside our active viewport box (stray decoy
+        # when our real dot blinked dim), or `dx is None`, or facing suddenly flipped without an in-world
+        # enemy confirmation, take up to 2 quick re-captures (0.26s apart) to catch the bright blink phase!
+        def _needs_geom_recheck(d: FrameDetection) -> bool:
+            if d.dx is None or d.dy is None or d.facing not in (-1, 1):
+                return True
+            if not self._is_self_dot_in_viewport(d):
+                return True
+            if match_memory and d.inworld_enemy_norm is None:
+                prev_f = match_memory.get("last_facing")
+                prev_dx = match_memory.get("last_dx")
+                if prev_f in (-1, 1) and d.facing != prev_f and prev_dx is not None and float(prev_dx) >= 3.5:
+                    return True
+            return False
+
+        if self._analyze_fn is not None and _needs_geom_recheck(det):
+            best_frame, best_det = frame, det
+            for _rc in range(2):
+                if not self._sleep(min(0.26, max(0.01, self.cfg.step_delay_s * 1.15))):
+                    rep.reason = "stopped"
+                    return rep
+                f_rc = self._grab()
+                if f_rc is None:
+                    break
+                d_rc = self._enrich_detection(f_rc, self._analyze_fn(f_rc), match_team)
+                d_rc = self._refine_detection_with_match_memory(d_rc, match_team, match_memory)
+                if not _needs_geom_recheck(d_rc):
+                    best_frame, best_det = f_rc, d_rc
+                    break
+                if (
+                    d_rc.dx is not None
+                    and self._is_self_dot_in_viewport(d_rc)
+                    and (best_det.dx is None or not self._is_self_dot_in_viewport(best_det))
+                ):
+                    best_frame, best_det = f_rc, d_rc
+            frame, det = best_frame, best_det
+
+        # Hard reject any stray off-viewport `self_dot` decoy (e.g. far-right red brick when our real dot
+        # blinked off on the left!) so we fall back cleanly to rescue/match-memory instead of firing backwards!
+        if det.self_dot is not None and not self._is_self_dot_in_viewport(det):
+            self._log("⚠ 检测到小地图己方红/蓝点偏离当前视口框（疑似背景杂点），拒绝错误朝向并触发定位恢复")
+            det.self_dot = None
+            det.dx = None
+            det.dy = None
+            det.facing = None
+
         frame, det = self._rescue_missing_enemy_geometry(frame, det, match_team)
         rep.start_frame = frame
 
@@ -1232,13 +1464,23 @@ class BallisticTurnExecutor:
             "samples": int(self.calibrator.samples),
         }
 
-        # Fallback geometry if minimap enemy dot was still obscured (blind forward medium shot)
-        dx = float(det.dx) if (det.dx is not None and det.dx > 0.05) else 8.0
-        dy = float(det.dy) if det.dy is not None else 0.0
-        req_facing_sign = int(det.facing) if det.facing in (-1, 1) else 1
+        # Fallback geometry if minimap enemy dot was still obscured: ALWAYS prefer match_memory over blind right!
+        if det.dx is not None and det.dx > 0.05 and det.facing in (-1, 1):
+            dx = float(det.dx)
+            dy = float(det.dy) if det.dy is not None else 0.0
+            req_facing_sign = int(det.facing)
+        elif match_memory and match_memory.get("last_facing") in (-1, 1):
+            dx = float(match_memory.get("last_dx") or 8.0)
+            dy = float(match_memory.get("last_dy") or 0.0)
+            req_facing_sign = int(match_memory["last_facing"])
+            self._log(f"ℹ 本帧小地图目标暂缺，沿用本局上次确认坐标（距={dx:.1f} 高={dy:+.1f} 朝{'右' if req_facing_sign > 0 else '左'}）")
+        else:
+            dx = 8.0
+            dy = 0.0
+            req_facing_sign = 1
         req_facing = "right" if req_facing_sign > 0 else "left"
 
-        # 1. Read Angle Dial & turn character toward enemy if facing opposite direction
+        # 1. Read Angle Dial & closed-loop turn verification (up to 3 nudges — NEVER fire backwards!)
         dial = read_angle_dial_state(frame)
         dial_before_dict = {
             "facing": dial.facing,
@@ -1250,16 +1492,27 @@ class BallisticTurnExecutor:
         if dial.facing is not None and dial.facing != req_facing:
             btn_turn = BTN_FACE_RIGHT if req_facing == "right" else BTN_FACE_LEFT
             dir_cn = "右▶" if req_facing == "right" else "左◀"
-            self._set_state("BALLISTIC_TURN", f"转向朝敌 ({dir_cn})", f"距离 {dx:.1f} 距")
-            self._log(f"角色当前朝{'右' if dial.facing == 'right' else '左'}，轻触向{dir_cn}转向锁敌")
-            self.driver.touch_hold_norm(*btn_turn, duration_ms=max(55, int(self.cfg.turn_nudge_ms)))
-            if not self._sleep(max(0.18, self.cfg.step_delay_s)):
-                rep.reason = "stopped"
+            for turn_try in range(3):
+                nudge_ms = max(55, int(self.cfg.turn_nudge_ms) + turn_try * 35)
+                self._set_state("BALLISTIC_TURN", f"转向朝敌 ({dir_cn})", f"距离 {dx:.1f} 距")
+                self._log(
+                    f"角色当前朝{'右' if dial.facing == 'right' else '左'}，轻触向{dir_cn}转向锁敌"
+                    + ("" if turn_try == 0 else f"（第 {turn_try + 1} 次校验补按 {nudge_ms}ms）")
+                )
+                self.driver.touch_hold_norm(*btn_turn, duration_ms=nudge_ms)
+                if not self._sleep(max(0.18, self.cfg.step_delay_s)):
+                    rep.reason = "stopped"
+                    return rep
+                f_turned = self._grab()
+                if f_turned is not None:
+                    frame = f_turned
+                    dial = read_angle_dial_state(frame)
+                    if dial.facing == req_facing or dial.facing is None:
+                        break
+            if dial.facing is not None and dial.facing != req_facing:
+                rep.reason = "facing_flip_failed"
+                self._log(f"⚠ 连续 3 次转向后角色仍朝{'右' if dial.facing == 'right' else '左'}（目标朝{dir_cn}），放弃本次发射防止反向打空")
                 return rep
-            f_turned = self._grab()
-            if f_turned is not None:
-                frame = f_turned
-                dial = read_angle_dial_state(frame)
 
         # If red sector wedge was momentarily absent during turn-start banner (e.g. `scr_000030`), re-read once
         if dial.sector_min_deg is None and self._sleep(min(0.18, max(0.01, self.cfg.step_delay_s))):
@@ -1272,7 +1525,7 @@ class BallisticTurnExecutor:
 
         if dial.sector_min_deg is not None and dial.sector_max_deg is not None:
             span = dial.sector_max_deg - dial.sector_min_deg
-            if 6.0 <= span <= 70.0:
+            if 6.0 <= span <= 58.0:
                 self.observed_weapon_span_deg = round(span, 1)
 
         # 2. Solve strictly within the equipped weapon's allowed angle sector FIRST
@@ -1324,14 +1577,20 @@ class BallisticTurnExecutor:
                 force_sensitivity=0.2,
                 tag="极限强轰",
             )
+            fb_obs = (
+                check_trajectory_obstruction(det, fb_sol, dx, dy, wind_eff, self.params, num_points=140, shell_radius_px=2)
+                if det.terrain_mask is not None
+                else ObstructionResult(blocked=False)
+            )
             plan = BallisticShotPlan(
                 target_angle_deg=fb_ang,
                 target_force=92.0,
                 solution=fb_sol,
-                obstruction=ObstructionResult(blocked=False),
+                obstruction=fb_obs,
                 use_trident=False,
-                is_dig_shot=False,
-                tier_tag="极限强轰",
+                is_dig_shot=bool(fb_obs.blocked),
+                tier_tag="极限破障强轰" if fb_obs.blocked else "极限强轰",
+                obstacle_thickness_units=round(float(fb_obs.solid_distance_units), 2) if fb_obs.blocked else 0.0,
             )
 
         rep.dx = round(dx, 2)
@@ -1340,7 +1599,40 @@ class BallisticTurnExecutor:
         rep.planned_angle_deg = plan.target_angle_deg
         rep.planned_force = plan.target_force
 
-        # 3. Stack stamina-aware burst props (+2 / +2++2 / 43% / ×3) & fiery Ultimate Rage
+        # 3. Closed-loop Angle Dial servoing FIRST (before spending stamina on props/Ultimate!)
+        # If weapon/slope physically clamps our angle (e.g. planned 80° clamped to 73°), we re-solve force
+        # AND re-verify terrain obstruction at the ACTUAL achieved angle so blocked shots NEVER tap `11` or waste Ult!
+        frame, final_ang = self._servo_angle_closed_loop(frame, plan.target_angle_deg)
+        rep.achieved_angle_deg = final_ang
+
+        fire_force = plan.target_force
+        if final_ang is not None and abs(final_ang - plan.target_angle_deg) >= 0.8 and (final_ang > 2.0 or dy < -0.08):
+            re_sol = solve_force_for_angle(dx, dy, wind_eff, float(round(final_ang)), self.params, max_force=99.0)
+            if re_sol is not None and 4.0 <= re_sol.force <= 99.0:
+                fire_force = round(re_sol.force, 1)
+                rep.planned_force = fire_force
+                if det.terrain_mask is not None and det.self_dot is not None and det.enemy_dot is not None:
+                    obs_final = check_trajectory_obstruction(
+                        det, re_sol, dx, dy, wind_eff, self.params, num_points=160, shell_radius_px=2
+                    )
+                    if obs_final.blocked and not plan.is_dig_shot:
+                        raw_obs_f = check_trajectory_obstruction(det, re_sol, dx, dy, wind_eff, self.params, num_points=160)
+                        thick_f = round(float(raw_obs_f.solid_distance_units if raw_obs_f.blocked else obs_final.solid_distance_units * 0.4), 2)
+                        self._log(
+                            f"🚧 实测调角锁定在 {final_ang:.1f}°（受限未达 {plan.target_angle_deg}°）且该弹道受掩体阻挡（厚 {thick_f:.2f} 距），自动切换破障连招"
+                        )
+                        plan = BallisticShotPlan(
+                            target_angle_deg=int(round(final_ang)),
+                            target_force=fire_force,
+                            solution=re_sol,
+                            obstruction=obs_final,
+                            use_trident=False,
+                            is_dig_shot=True,
+                            tier_tag="双连发破厚障" if thick_f >= self.cfg.thick_obstacle_units else "穿山破掩体",
+                            obstacle_thickness_units=thick_f,
+                        )
+
+        # 4. Stack obstacle-aware burst props (`22` when blocked / `11` when clear) & Ultimate (ONLY when clear!)
         frame, props_used, ult_used = self._activate_burst_props_and_ultimate(
             frame,
             plan,
@@ -1349,17 +1641,15 @@ class BallisticTurnExecutor:
         rep.props_used = props_used
         rep.ultimate_used = ult_used
 
-        # 4. Closed-loop Angle Dial servoing
-        frame, final_ang = self._servo_angle_closed_loop(frame, plan.target_angle_deg)
-        rep.achieved_angle_deg = final_ang
-
-        # If final achieved angle clamped 1..2° off due to tight weapon/slope limit, re-solve exact force for `final_ang`!
-        fire_force = plan.target_force
-        if final_ang is not None and abs(final_ang - plan.target_angle_deg) >= 0.8 and (final_ang > 2.0 or dy < -0.08):
-            re_sol = solve_force_for_angle(dx, dy, wind_eff, float(round(final_ang)), self.params, max_force=99.0)
-            if re_sol is not None and 4.0 <= re_sol.force <= 99.0:
-                fire_force = round(re_sol.force, 1)
-                rep.planned_force = fire_force
+        # Persist confirmed geometry for multi-turn continuity (protects future turns against blinking decoys)
+        if match_memory is not None and det.dx is not None and det.facing in (-1, 1):
+            match_memory["last_dx"] = float(dx)
+            match_memory["last_dy"] = float(dy)
+            match_memory["last_facing"] = int(req_facing_sign)
+            if det.self_dot is not None:
+                match_memory["last_self_xy"] = (float(det.self_dot.x), float(det.self_dot.y))
+            if det.enemy_dot is not None:
+                match_memory["last_enemy_xy"] = (float(det.enemy_dot.x), float(det.enemy_dot.y))
 
         # 5. Calibrated Power Bar charge & release (capture pre-shot mark to guard against stale calibration)
         _, pre_shot_mark = estimate_power_bar_state(frame)

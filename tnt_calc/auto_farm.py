@@ -39,7 +39,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -48,6 +48,8 @@ from .ballistic_ai import (
     BallisticTurnConfig,
     BallisticTurnExecutor,
     PowerChargeCalibrator,
+    classify_skill_bar_slots,
+    detect_ultimate_ready,
 )
 from .hud_detectors import (
     CARD_REWARD_TAP,
@@ -835,6 +837,7 @@ class SniperAutoFarmer:
         self._match_entered_ts: float = 0.0
         self._match_self_shots: int = 0
         self._last_self_move_dir: Optional[str] = None
+        self._ballistic_match_memory: Dict[str, Any] = {}
         self._last_start_tap_ts: float = -999.0
         self._post_shot_until_ts: float = 0.0
         self._post_shot_min_ts: float = 0.0
@@ -889,6 +892,7 @@ class SniperAutoFarmer:
         self._match_entered_ts = 0.0
         self._match_self_shots = 0
         self._last_self_move_dir = None
+        self._ballistic_match_memory.clear()
         self._post_shot_until_ts = 0.0
         self._post_shot_min_ts = 0.0
         self._frozen_countdown_sig = None
@@ -1835,8 +1839,27 @@ class SniperAutoFarmer:
             return self._execute_pass_turn(frame)
         return self._execute_self_damage_turn(frame, det)
 
+    @staticmethod
+    def _is_ballistic_turn_actionable(frame_u8: np.ndarray) -> bool:
+        """Guard against post-Ultimate flight, mid-explosion, and post-victory phantom turns.
+
+        In TNT, `PASS` and the frozen countdown digit remain visible while an Ultimate cutscene,
+        multi-volley shell flight, or victory banner (`您获得了胜利`) plays, whereas ALL populated
+        combat item slots (`43%`, `+2`, `×3`) are dimmed (`available=False`) and Rage is unlit.
+        At the start of every genuine actionable turn, stamina refills to 100% and combat items light up.
+        """
+        slots = classify_skill_bar_slots(frame_u8)
+        combat_slots = [s for s in slots if s.kind in ("damage_boost", "extra_shots", "trident")]
+        if not combat_slots:
+            return True
+        if any(s.available for s in combat_slots):
+            return True
+        if detect_ultimate_ready(frame_u8)[0]:
+            return True
+        return False
+
     def _execute_ballistic_ai_turn(self, frame: np.ndarray, det: FrameDetection) -> bool:
-        """True Ballistic AI turn: turn toward enemy, solve weapon-sector arc (or walk onto slope), stack stamina combo & Ultimate, servo angle, and fire!"""
+        """True Ballistic AI turn: turn toward enemy, solve weapon-sector arc (or walk onto slope), servo angle, stack obstacle-aware combo / Ultimate, and fire!"""
         params = self.config.physics_params or PhysicsParams(units_per_screen=self.config.units_per_screen)
         known_span = getattr(self, "_known_weapon_span_deg", None)
         executor = BallisticTurnExecutor(
@@ -1856,7 +1879,12 @@ class SniperAutoFarmer:
             on_frame=self._emit_frame,
             analyze_fn=lambda f: self._analyze_battle_frame(f)[1],
         )
-        rep = executor.execute_turn(frame, det, match_team=self._match_team)
+        rep = executor.execute_turn(
+            frame,
+            det,
+            match_team=self._match_team,
+            match_memory=self._ballistic_match_memory,
+        )
         if executor.observed_weapon_span_deg is not None:
             self._known_weapon_span_deg = executor.observed_weapon_span_deg
         self._match_recorder.record_ballistic_turn(
@@ -1869,14 +1897,31 @@ class SniperAutoFarmer:
             self.stats.ballistic_shots += 1
             if rep.actual_power_mark is not None:
                 self.stats.last_power_mark = rep.actual_power_mark
-            # Allow longer post-shot flight settle when single +2 (3 volleys) or double +2 (5 volleys) are flying!
+            # Anchor frozen countdown signature on the ACTUAL post-shot frame (never the stale pre-turn
+            # frame 5-8s earlier!), and wait longer for Ultimate cutscenes and double `+2` (5-shell) volleys!
             n_extra = rep.props_used.count("+2连发")
-            wait_s = 4.8 if n_extra >= 2 else (3.6 if n_extra == 1 else 2.6)
-            self._arm_post_shot_wait(frame, min_wait_s=wait_s)
+            if rep.ultimate_used:
+                wait_s, max_wait_s = 6.5, 14.5
+            elif n_extra >= 2:
+                wait_s, max_wait_s = 5.5, 13.0
+            elif n_extra == 1:
+                wait_s, max_wait_s = 4.2, 11.0
+            else:
+                wait_s, max_wait_s = 3.2, 9.5
+            post_ref = rep.post_shot_frame if rep.post_shot_frame is not None else (
+                rep.pre_fire_frame if rep.pre_fire_frame is not None else frame
+            )
+            self._arm_post_shot_wait(post_ref, min_wait_s=wait_s, max_wait_s=max_wait_s)
             return True
         return False
 
-    def _arm_post_shot_wait(self, ref_frame: np.ndarray, *, min_wait_s: float = 2.4) -> None:
+    def _arm_post_shot_wait(
+        self,
+        ref_frame: np.ndarray,
+        *,
+        min_wait_s: float = 2.4,
+        max_wait_s: Optional[float] = None,
+    ) -> None:
         now = time.monotonic()
         _, _, _, cd_sig = detect_turn_countdown(ref_frame)
         H_r, W_r, _ = ref_frame.shape
@@ -1888,7 +1933,8 @@ class SniperAutoFarmer:
         self._frozen_countdown_sig = cd_sig
         self._saw_pass_off_after_shot = False
         self._post_shot_min_ts = now + max(1.0, float(min_wait_s))
-        self._post_shot_until_ts = now + max(8.8, float(min_wait_s) + 5.6)
+        eff_max = float(max_wait_s) if max_wait_s is not None else max(8.8, float(min_wait_s) + 5.6)
+        self._post_shot_until_ts = now + max(eff_max, float(min_wait_s) + 1.5)
         self._turn_banner_seen_ts = 0.0
 
     def _check_post_shot_released(
@@ -2049,6 +2095,15 @@ class SniperAutoFarmer:
                             continue
 
                         if self.config.combat_mode == "ballistic_ai":
+                            if not self._is_ballistic_turn_actionable(frame):
+                                self._set_state(
+                                    "POST_SHOT_WAIT",
+                                    "等待炮弹飞行 / 结算动画",
+                                    "技能栏暂灰（大招演出、炮弹飞行或结算横幅中）",
+                                )
+                                if not self._sleep(0.45):
+                                    break
+                                continue
                             self._execute_ballistic_ai_turn(frame, det)
                             continue
 
