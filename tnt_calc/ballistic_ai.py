@@ -33,7 +33,7 @@ from .hud_detectors import (
     detect_inworld_hp_bars_both,
 )
 from .match_recorder import estimate_power_bar_state
-from .physics import PhysicsParams, ShotSolution, solve_force_for_angle
+from .physics import PhysicsParams, ShotSolution, apex_time_and_height, landing_x, position_at, solve_force_for_angle
 from .vision import (
     FrameDetection,
     ObstructionResult,
@@ -607,6 +607,98 @@ def _resolve_allowed_angle_bounds(
     return (a_lo, a_hi)
 
 
+def _best_range_angle_in_sector(
+    dx: float,
+    dy: float,
+    wind_eff: float,
+    a_lo: int,
+    a_hi: int,
+    params: PhysicsParams,
+    *,
+    max_force: float = 98.5,
+) -> Optional[Tuple[int, float]]:
+    """Return `(best_angle_deg, best_force)` inside `[a_lo, a_hi]` whose physical trajectory lands closest
+    to `(dx, dy)` when exact `solve_force_for_angle` fails across the sector (e.g. out-of-range headwind
+    on a steep uphill sector `[69°..85°]` where `69°` reaches much farther than `85°`!).
+    """
+    if a_lo > a_hi:
+        return None
+    best_ang: Optional[int] = None
+    best_force: float = float(max_force)
+    best_err: float = float("inf")
+
+    for ang in range(int(a_lo), int(a_hi) + 1):
+        if ang <= 2 and dy >= -0.08:
+            continue
+        ang_f = float(ang)
+        res = landing_x(ang_f, max_force, dy, wind_eff, params)
+        if res is not None:
+            x_hit, _ = res
+            cand_f = float(max_force)
+            err = abs(x_hit - dx)
+            # If full power overshoots (rare, e.g. point-blank forced low sector), bisect force down
+            if x_hit > dx + 0.5:
+                lo_f, hi_f = 10.0, float(max_force)
+                for _ in range(10):
+                    mid_f = 0.5 * (lo_f + hi_f)
+                    r_m = landing_x(ang_f, mid_f, dy, wind_eff, params)
+                    if r_m is None or r_m[0] < dx:
+                        lo_f = mid_f
+                    else:
+                        hi_f = mid_f
+                r_best = landing_x(ang_f, hi_f, dy, wind_eff, params)
+                if r_best is not None and abs(r_best[0] - dx) < err:
+                    cand_f = hi_f
+                    err = abs(r_best[0] - dx)
+        else:
+            # Target elevation `dy` exceeds max apex height at this angle: rank by how high apex climbs
+            t_ap, y_ap = apex_time_and_height(ang_f, max_force, params)
+            x_ap, _ = position_at(t_ap, ang_f, max_force, wind_eff, params)
+            cand_f = float(max_force)
+            err = 100.0 + abs(dy - y_ap) * 4.0 + abs(x_ap - dx)
+
+        if err < best_err:
+            best_err = err
+            best_ang = ang
+            best_force = cand_f
+
+    if best_ang is None:
+        return None
+    return (best_ang, round(float(best_force), 1))
+
+
+def _is_direction_walk_safe(det: Optional[FrameDetection], dir_name: str) -> bool:
+    """Quick cliff & map-edge safety gate before walking 1 step in `dir_name` ('left' or 'right')."""
+    if det is None or det.terrain_mask is None or det.self_dot is None or dir_name not in ("left", "right"):
+        return False
+    mask = det.terrain_mask
+    H_m, W_m = mask.shape
+    scale = float(det.terrain_scale or 1.0)
+    sx = int(round(det.self_dot.x * scale))
+    sy = int(round(det.self_dot.y * scale))
+    if not (3 <= sx < W_m - 3 and 3 <= sy < H_m - 3):
+        return False
+
+    bx1_c = int(round(det.minimap_bounds[0] * scale)) if det.minimap_bounds else 1
+    bx2_c = int(round(det.minimap_bounds[2] * scale)) if det.minimap_bounds else (W_m - 2)
+    dir_sign = 1 if dir_name == "right" else -1
+    step_near = max(3, int(round(4.0 * scale)))
+    step_far = max(step_near + 6, int(round(13.0 * scale)))
+    x_a = sx + dir_sign * step_near
+    x_b = sx + dir_sign * step_far
+    lo_x, hi_x = min(x_a, x_b), max(x_a, x_b)
+    if lo_x <= bx1_c + 2 or hi_x >= bx2_c - 2:
+        return False
+
+    y_lo = max(1, sy - max(6, int(round(8.0 * scale))))
+    y_hi = min(H_m, sy + max(10, int(round(13.0 * scale))))
+    foot_strip = mask[y_lo:y_hi, lo_x : hi_x + 1]
+    if foot_strip.size == 0:
+        return False
+    # At least 70% of columns must have solid ground underfoot (rejects cliffs & pits)
+    return float(foot_strip.any(axis=0).mean()) >= 0.70
+
+
 def estimate_slope_reposition_direction(
     det: Optional[FrameDetection],
     *,
@@ -724,6 +816,8 @@ def estimate_slope_reposition_direction(
     step_far = max(step_mid + max(8, int(round(10.0 * scale))), int(round(22.0 * scale)))
     step_inc = max(2, int(round(2.0 * scale)))
     max_step_dy = max(6, int(round(7.5 * scale)))
+    bx1_lim = (int(round(det.minimap_bounds[0] * scale)) + 2) if det.minimap_bounds else 2
+    bx2_lim = (int(round(det.minimap_bounds[2] * scale)) - 2) if det.minimap_bounds else (W_m - 3)
 
     for dir_name, dir_sign in (("left", -1), ("right", 1)):
         # Verify continuous cliff-free walkable ground outward past any cleared dot-suppression hole
@@ -732,6 +826,8 @@ def estimate_slope_reposition_direction(
         walk_pts: List[Tuple[int, int]] = []
         for st in range(step_near, step_far + 1, step_inc):
             cx = sx + dir_sign * st
+            if cx <= bx1_lim or cx >= bx2_lim:
+                break
             yc = _surface_y(cx, y_prev)
             if yc is None:
                 # Allow missing surface strictly inside our own cleared dot-suppression hole (or narrow
@@ -1135,6 +1231,7 @@ class BallisticTurnExecutor:
             thick_obstacle_units=self.cfg.thick_obstacle_units,
         )
         if hypo_plan is not None:
+            unlocks_from_unreachable = cur_plan is None
             unlocks_clean = not hypo_plan.is_dig_shot
             cur_roof_stuck = bool(
                 cur_plan is not None
@@ -1147,12 +1244,25 @@ class BallisticTurnExecutor:
                 and hypo_plan.obstacle_thickness_units <= max(0.55, cur_plan.obstacle_thickness_units * 0.45)
                 and (cur_plan.obstacle_thickness_units - hypo_plan.obstacle_thickness_units) >= 1.5
             )
-            if unlocks_clean or cur_roof_stuck or major_thinning:
+            if unlocks_from_unreachable or unlocks_clean or cur_roof_stuck or major_thinning:
                 if hypo_plan.target_angle_deg > a_hi:
                     return float(hypo_plan.target_angle_deg - a_hi)
                 if hypo_plan.target_angle_deg < a_lo:
                     return float(hypo_plan.target_angle_deg - a_lo)
         if cur_plan is None:
+            # Physics-grounded direction check: find the true closest-impact / max-reach angle within ±35°
+            # so a high-angle headwind out-of-range sector `[69°..85°]` ALWAYS requests lowering angle (`< 0`),
+            # never blindly asking for `+16°` upward!
+            phys_best = _best_range_angle_in_sector(
+                dx, dy, wind_eff, max(-36, a_lo - 35), min(86, a_hi + 35), self.params, max_force=98.5
+            )
+            if phys_best is not None:
+                phys_ang, _ = phys_best
+                if phys_ang < a_lo:
+                    return float(max(-24, phys_ang - a_lo))
+                if phys_ang > a_hi:
+                    return float(min(24, phys_ang - a_hi))
+                return 0.0
             return 16.0 if dy >= -1.2 else -16.0
         return 0.0
 
@@ -1209,9 +1319,19 @@ class BallisticTurnExecutor:
             return (frame, det, dial, plan, dx, dy, wind_eff, None)
 
         moved_dir: Optional[str] = None
+        reversed_once = False
+        reversing_this_step = False
         max_steps = 3 if (plan is not None and (plan.obstruction.ceiling_blocked or plan.obstruction.out_of_bounds)) else 2
-        for step_idx in range(max_steps):
-            hold_ms = int(np.clip(self.cfg.slope_walk_ms if step_idx == 0 else int(self.cfg.slope_walk_ms * 0.85), 180, 480))
+        step_idx = 0
+        while step_idx < max_steps:
+            if self._stop_event is not None and self._stop_event.is_set():
+                break
+            base_ms = self.cfg.slope_walk_ms if step_idx == 0 else int(self.cfg.slope_walk_ms * 0.85)
+            if reversing_this_step:
+                # Reversal recovery step: walk slightly farther to undo the wrong step and reach the opposite slope
+                base_ms = int(round(self.cfg.slope_walk_ms * 1.35))
+                reversing_this_step = False
+            hold_ms = int(np.clip(base_ms, 180, 520))
             btn_walk = BTN_FACE_RIGHT if walk_dir == "right" else BTN_FACE_LEFT
             dir_cn = "右▶" if walk_dir == "right" else "左◀"
             old_lo, old_hi = _resolve_allowed_angle_bounds(dial, self.observed_weapon_span_deg)
@@ -1284,7 +1404,30 @@ class BallisticTurnExecutor:
                 break
             gained = (new_hi - old_hi) if need_delta > 0 else (old_lo - new_lo)
             if gained < 2.0:
+                # Closed-loop direction self-correction: if step 1 pushed the live weapon sector
+                # in the OPPOSITE direction (`gained <= -1.5°`), reverse once onto verified cliff-safe ground!
+                alt_dir = "right" if walk_dir == "left" else "left"
+                if (
+                    step_idx == 0
+                    and not reversed_once
+                    and gained <= -1.5
+                    and _is_direction_walk_safe(det, alt_dir)
+                ):
+                    stam_chk = read_inworld_stamina_ratio(frame, self._last_self_hp_bar)
+                    if stam_chk is None or stam_chk >= 0.45:
+                        reversed_once = True
+                        reversing_this_step = True
+                        walk_dir = alt_dir
+                        max_steps = min(max_steps + 1, 3)
+                        alt_cn = "右▶" if alt_dir == "right" else "左◀"
+                        self._log(
+                            f"🔄 实测走位后角度向反方向恶化 [{old_lo}°..{old_hi}°] → [{new_lo}°..{new_hi}°]，"
+                            f"自动调头向{alt_cn}纠偏..."
+                        )
+                        step_idx += 1
+                        continue
                 break
+            step_idx += 1
 
         return (frame, det, dial, plan, dx, dy, wind_eff, moved_dir)
 
@@ -1770,14 +1913,25 @@ class BallisticTurnExecutor:
         rep.repositioned_dir = moved_dir
         rep.stamina_ratio = read_inworld_stamina_ratio(frame, self._last_self_hp_bar)
 
+        if self._stop_event is not None and self._stop_event.is_set():
+            rep.reason = "stopped"
+            return rep
+
         if plan is None:
             # Extreme out-of-range fallback strictly clamped inside weapon's allowed sector!
+            # Use true physical landing_x scan so high-angle headwind `[70°..85°]` picks `70°` (max reach)
+            # instead of firing `85°` straight up into the sky!
             w_lo, w_hi = _resolve_allowed_angle_bounds(dial, self.observed_weapon_span_deg)
-            fb_ang = w_hi if dy >= -1.2 else w_lo
+            phys_fb = _best_range_angle_in_sector(dx, dy, wind_eff, w_lo, w_hi, self.params, max_force=98.5)
+            if phys_fb is not None:
+                fb_ang, fb_force = phys_fb
+            else:
+                fb_ang = w_hi if dy >= -1.2 else w_lo
+                fb_force = 92.0
             fb_sol = ShotSolution(
                 label="极限强轰",
                 angle_deg=float(fb_ang),
-                force=92.0,
+                force=float(fb_force),
                 flight_time=3.5,
                 apex_y=5.0,
                 impact_angle_deg=45.0,
@@ -1792,7 +1946,7 @@ class BallisticTurnExecutor:
             )
             plan = BallisticShotPlan(
                 target_angle_deg=fb_ang,
-                target_force=92.0,
+                target_force=float(fb_force),
                 solution=fb_sol,
                 obstruction=fb_obs,
                 use_trident=False,
@@ -1810,8 +1964,14 @@ class BallisticTurnExecutor:
         # 3. Closed-loop Angle Dial servoing FIRST (before spending stamina on props/Ultimate!)
         # If weapon/slope physically clamps our angle (e.g. planned 80° clamped to 73°), we re-solve force
         # AND re-verify terrain obstruction at the ACTUAL achieved angle so blocked shots NEVER tap `11` or waste Ult!
+        if self._stop_event is not None and self._stop_event.is_set():
+            rep.reason = "stopped"
+            return rep
         frame, final_ang = self._servo_angle_closed_loop(frame, plan.target_angle_deg)
         rep.achieved_angle_deg = final_ang
+        if self._stop_event is not None and self._stop_event.is_set():
+            rep.reason = "stopped"
+            return rep
 
         fire_force = plan.target_force
         if final_ang is not None and abs(final_ang - plan.target_angle_deg) >= 0.8 and (final_ang > 2.0 or dy < -0.08):
@@ -1864,6 +2024,9 @@ class BallisticTurnExecutor:
                     match_memory["last_enemy_xy"] = (float(det.enemy_dot.x), float(det.enemy_dot.y))
 
         # 5. Calibrated Power Bar charge & release (capture pre-shot mark to guard against stale calibration)
+        if self._stop_event is not None and self._stop_event.is_set():
+            rep.reason = "stopped"
+            return rep
         _, pre_shot_mark = estimate_power_bar_state(frame)
         rep.pre_fire_frame = frame
         hold_ms = self.calibrator.hold_ms_for_force(fire_force)

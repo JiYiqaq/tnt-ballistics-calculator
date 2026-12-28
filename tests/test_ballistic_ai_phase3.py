@@ -1391,3 +1391,196 @@ def test_overhead_ceiling_blocks_top_exit_threads_corridor_and_slope_walks_out_o
     assert walk_dir == "left"
 
 
+def test_unreachable_headwind_high_sector_demands_lower_angle_walks_right_and_never_fires_85_deg():
+    """v2.8.1 regression for Penguin Submarine Turn 2 (`auto_match_20261228_192829_397_01`):
+    1. Facing right on a steep uphill sector `[68°..86°]` at long headwind range (`dx=23.14, dy=-0.18,
+       wind_eff=-4.2`), ALL angles in `[69°..85°]` are out of range (`cur_plan is None`), while lower
+       angles (`~60°`) are reachable (even if partially obstructed as `dig_shot`)!
+       `_compute_needed_slope_angle_delta` MUST return NEGATIVE (`< 0`, lower angle), NEVER `+16°`!
+    2. Even at extreme distance (`dx=36, wind_eff=-6`) where `hypo_plan` is ALSO `None`, the physics
+       `landing_x` scan MUST still demand lowering angle (`< 0`) and extreme fallback inside `[70°..85°]`
+       MUST pick `70°` (`w_lo`, farthest reach) rather than `85°` straight up into the sky!
+    3. On Penguin-Submarine-like left-edge terrain (wall/edge to left, downhill valley to right),
+       `estimate_slope_reposition_direction` MUST pick `"right"`.
+    """
+    from tnt_calc.ballistic_ai import _best_range_angle_in_sector, estimate_slope_reposition_direction
+
+    params = PhysicsParams()
+    # Minimap 198x318, self near left edge at (45, 91), downhill valley to the right, tall penguin dome ahead
+    t_sub = np.zeros((198, 318), dtype=bool)
+    t_sub[92:165, 38:52] = True
+    for x in range(52, 70):
+        y_top = 92 + int(round((x - 52) * 0.40))  # smooth downhill slope to the right (lowers right-facing sector!)
+        t_sub[y_top:165, x] = True
+    t_sub[99:165, 70:290] = True
+    # Tall dome ahead at x=66..95 rising up to y=42 so 60° clips its rim (`is_dig_shot=True` in hypo_plan!)
+    t_sub[42:105, 66:96] = True
+
+    det_sub = FrameDetection(
+        self_dot=DotCandidate(x=45.0, y=91.0, score=10.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=271.0, y=93.0, score=10.1, ring_ratio=1.0),
+        box_width=117.3,
+        box_height=69.3,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(37, 2, 274, 168),
+        terrain_mask=t_sub,
+        terrain_scale=1.0,
+        dx=23.14,
+        dy=-0.18,
+        facing=1,
+        wind_dir=-1,
+        wind_mag=4.2,
+    )
+    dial_steep = AngleDialState(facing="right", angle_deg=68.9, sector_min_deg=68.0, sector_max_deg=86.0, confidence=1.0)
+    cur_plan = plan_ballistic_turn(dx=23.14, dy=-0.18, wind_eff=-4.2, dial=dial_steep, params=params, det=det_sub)
+    assert cur_plan is None  # All [69..85] out of range in -4.2 headwind!
+
+    ex = BallisticTurnExecutor(driver=None, params=params, calibrator=PowerChargeCalibrator())  # type: ignore[arg-type]
+    need = ex._compute_needed_slope_angle_delta(
+        dx=23.14, dy=-0.18, wind_eff=-4.2, dial=dial_steep, det=det_sub, cur_plan=cur_plan
+    )
+    assert need <= -5.0, f"Expected negative (lower-angle) delta, got {need}"
+
+    walk_dir = estimate_slope_reposition_direction(
+        det_sub, req_facing_sign=1, need_angle_delta=need, cur_slope_hint_deg=26.0
+    )
+    assert walk_dir == "right"
+
+    # Extreme out-of-range case where even ±30° hypo_plan is None: still demands lowering angle & picks w_lo!
+    need_ext = ex._compute_needed_slope_angle_delta(
+        dx=36.0, dy=-0.18, wind_eff=-6.0, dial=dial_steep, det=det_sub, cur_plan=None
+    )
+    assert need_ext <= -10.0
+    fb = _best_range_angle_in_sector(23.14, -0.18, -4.2, 70, 85, params, max_force=98.5)
+    assert fb is not None
+    assert fb[0] == 70 and fb[1] >= 95.0
+
+
+def test_slope_walk_closed_loop_reverses_when_step1_worsens_live_angle_sector():
+    """Closed-loop self-correction: if step 1 walks in a direction that actually worsens the live
+    angle dial (`[68°..86°]` -> `[71°..86°]` when lowering angle is required), and the opposite
+    direction has verified safe ground, `_maybe_reposition_on_slope` MUST automatically reverse
+    direction on step 2 and unlock the reachable shot!
+    """
+    params = PhysicsParams()
+    t_both = np.zeros((198, 318), dtype=bool)
+    # Trick minimap: make LEFT slope high-on-left / low-on-right (downhill when facing right!) so step 1 picks "left",
+    # while BOTH sides have safe walkable ground
+    t_both[120:170, 30:290] = True
+    for x in range(110, 146):
+        y_top = 120 - int(round((146 - x) * 0.30))
+        t_both[y_top:170, x] = True
+
+    det_both = FrameDetection(
+        self_dot=DotCandidate(x=150.0, y=119.0, score=9.0, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=280.0, y=119.0, score=9.0, ring_ratio=1.0),
+        box_width=67.5,
+        box_height=40.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=t_both,
+        terrain_scale=1.0,
+        dx=23.1,
+        dy=0.0,
+        facing=1,
+        wind_dir=-1,
+        wind_mag=4.2,
+        pass_visible=True,
+    )
+
+    class _ReverseHealDriver(_SimulatedBallisticBattleDriver):
+        def __init__(self) -> None:
+            super().__init__(stamina=280)
+            self.facing = "right"
+            self.sector_min_deg = 68.0
+            self.sector_max_deg = 86.0
+            self.angle_deg = 69.0
+
+        def touch_hold_norm(self, rx: float, ry: float, duration_ms: int = 80) -> Tuple[bool, Tuple[int, int]]:
+            res = super().touch_hold_norm(rx, ry, duration_ms)
+            if abs(rx - BTN_FACE_LEFT[0]) < 0.03 and duration_ms >= 180:
+                # Walking left actually WORSENS sector from [68..86] to [71..86]!
+                self.sector_min_deg = 71.0
+                self.sector_max_deg = 86.0
+                self.angle_deg = 72.0
+            elif abs(rx - BTN_FACE_RIGHT[0]) < 0.03 and duration_ms >= 180:
+                # Reversing to walk right unlocks [50..68]!
+                self.sector_min_deg = 50.0
+                self.sector_max_deg = 68.0
+                self.angle_deg = 60.0
+            return res
+
+        def analyze_live(self, _frame: np.ndarray) -> FrameDetection:
+            return det_both
+
+    sim = _ReverseHealDriver()
+    logs: List[str] = []
+    ex = BallisticTurnExecutor(
+        driver=sim,  # type: ignore[arg-type]
+        params=params,
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(
+            use_all_in_props=True,
+            use_ultimate=False,
+            allow_slope_walk=True,
+            slope_walk_ms=280,
+            step_delay_s=0.01,
+        ),
+        on_log=logs.append,
+        analyze_fn=sim.analyze_live,
+    )
+    rep = ex.execute_turn(sim.capture_frame(), det_both, match_team="red")
+    assert rep.fired is True
+    assert len(sim.walk_moves) >= 2
+    assert sim.walk_moves[0][0] == "left"
+    assert sim.walk_moves[1][0] == "right"
+    assert any("自动调头向右" in m for m in logs)
+    assert rep.planned_angle_deg is not None and 50 <= rep.planned_angle_deg <= 65
+
+
+def test_stop_event_aborts_before_firing_shot():
+    """Pressing F4 stop mid-turn must abort cleanly BEFORE pressing the fire button."""
+    import threading
+
+    params = PhysicsParams()
+    stop_ev = threading.Event()
+    sim = _SimulatedBallisticBattleDriver(stamina=240)
+    sim.facing = "right"
+    sim.sector_min_deg, sim.sector_max_deg, sim.angle_deg = 20.0, 68.0, 22.0
+    sim.rage_ready = False
+
+    orig_hold = sim.touch_hold_norm
+
+    def _hold_and_stop(rx: float, ry: float, duration_ms: int = 80) -> Tuple[bool, Tuple[int, int]]:
+        res = orig_hold(rx, ry, duration_ms)
+        # User hits F4 stop right after angle adjustment begins!
+        stop_ev.set()
+        return res
+
+    sim.touch_hold_norm = _hold_and_stop  # type: ignore[method-assign]
+    det = FrameDetection(
+        self_dot=DotCandidate(x=100.0, y=120.0, score=9.0, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=240.0, y=120.0, score=9.0, ring_ratio=1.0),
+        box_rect=(40.0, 40.0, 220.0, 160.0),
+        box_width=180.0,
+        dx=9.3,
+        dy=0.0,
+        facing=1,
+        wind_dir=0,
+        wind_mag=0.0,
+        pass_visible=True,
+    )
+    ex = BallisticTurnExecutor(
+        driver=sim,  # type: ignore[arg-type]
+        params=params,
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(tactic_style="high_lob", step_delay_s=0.01),
+        stop_event=stop_ev,
+    )
+    rep = ex.execute_turn(sim.capture_frame(), det, match_team="red")
+    assert rep.fired is False
+    assert rep.reason == "stopped"
+    assert sim.fired_hold_ms is None
+
+
+
