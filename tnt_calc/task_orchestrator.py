@@ -164,7 +164,16 @@ def detect_lifecycle_screen(frame_u8: np.ndarray) -> str:
     if sc.scene == SCENE_BATTLE:
         return "battle"
     if sc.scene == SCENE_ROOM:
-        return "room"
+        # Require at least one structural waiting-room slot cue (`rm_slot` or `rm_wi`) or room-dock bag icon
+        # (`x >= 0.68`) so dark-blue sky/castle splash & login backdrops (`rm_blue + rm_fs` with zero room slots)
+        # NEVER false-positive as `"room"`.
+        has_room_structure = (
+            sc.cues.get("rm_slot", 0.0) > 0.0
+            or sc.cues.get("rm_wi", 0.0) > 0.0
+            or (bag_xy is not None and bag_xy[0] >= 0.68)
+        )
+        if has_room_structure:
+            return "room"
 
     return "unknown"
 
@@ -590,12 +599,17 @@ class TaskOrchestrator:
 
                 # Step B: Launch app & auto-login (if enabled or recovering from crash/disconnect/account switch)
                 if self.cfg.auto_launch_and_login or retries > 0:
+                    already_at_login = False
+                    if retries > 0 and not need_fresh_account_switch and driver.get_top_package() == srv.package_name:
+                        probe_login_f = driver.capture_frame()
+                        if probe_login_f is not None and detect_login_or_splash_screen(probe_login_f) != "none":
+                            already_at_login = True
                     ok_login = self._launch_and_login(
                         driver,
                         srv,
                         acc,
                         pwd,
-                        force_restart=(retries > 0 or need_fresh_account_switch),
+                        force_restart=(need_fresh_account_switch or (retries > 0 and not already_at_login)),
                         tag=tag,
                     )
                     need_fresh_account_switch = False
@@ -650,12 +664,38 @@ class TaskOrchestrator:
                                 frame=driver.capture_frame(),
                             )
                     else:
+                        probe_b2 = driver.capture_frame()
+                        if probe_b2 is not None and detect_login_or_splash_screen(probe_b2) != "none":
+                            if self.cfg.auto_launch_and_login and retries < self.cfg.max_watchdog_retries:
+                                retries += 1
+                                self._log(
+                                    f"⚠ 检测到游戏仍在开屏/登录界面，先返回执行自动登录 (第 {retries}/{self.cfg.max_watchdog_retries} 次)...",
+                                    tag,
+                                )
+                                continue
+                            msg = "当前停留在开屏/登录界面且未完成登录，已安全暂停"
+                            self._log(f"⚠ {msg}", tag)
+                            self._set_state("PAUSED", "等待登录", msg)
+                            return False
                         self._log("⚠ 当前界面无法退回主城打开签到本，先继续后续流程", tag)
 
                 # Step C: Pre-battle Bag / Talisman / Handheld Weapon / Drop-Gear Inspection
                 if will_farm_matches and self.cfg.verify_and_equip_loadout and not loadout_verified_this_job:
                     cur_probe = driver.capture_frame()
-                    if cur_probe is not None and detect_lifecycle_screen(cur_probe) == "battle":
+                    cur_scr = detect_lifecycle_screen(cur_probe) if cur_probe is not None else "unknown"
+                    if cur_scr in ("splash_gate", "login_form"):
+                        if self.cfg.auto_launch_and_login and retries < self.cfg.max_watchdog_retries:
+                            retries += 1
+                            self._log(
+                                f"⚠ 战前核对前检测到停留在开屏/登录界面 ({cur_scr})，先返回自动登录 (第 {retries}/{self.cfg.max_watchdog_retries} 次)...",
+                                tag,
+                            )
+                            continue
+                        msg = "当前停留在开屏/登录界面，无法进行战前核对，请先登录"
+                        self._log(f"⚠ {msg}", tag)
+                        self._set_state("PAUSED", "等待登录", msg)
+                        return False
+                    if cur_scr == "battle":
                         self._log("ℹ 当前已在对局战斗中，跳过战前开包核对，直接接管当前战局", tag)
                         loadout_verified_this_job = True
                     else:
@@ -672,6 +712,18 @@ class TaskOrchestrator:
                             on_frame=lambda f: self._emit_frame(f, None),
                         )
                         rep = inspector.inspect_and_equip_all()
+                        if rep.blocked_on_login:
+                            if self.cfg.auto_launch_and_login and retries < self.cfg.max_watchdog_retries:
+                                retries += 1
+                                self._log(
+                                    f"⚠ 开包核对时检测到游戏仍在开屏/登录界面，返回自动登录 (第 {retries}/{self.cfg.max_watchdog_retries} 次)...",
+                                    tag,
+                                )
+                                continue
+                            msg = "当前停留在开屏/登录界面，无法打开背包，请先登录"
+                            self._log(f"⚠ {msg}", tag)
+                            self._set_state("PAUSED", "等待登录", msg)
+                            return False
                         if not rep.bag_opened:
                             if self.cfg.stop_if_loadout_missing:
                                 msg = "未能打开【我的背包】界面，无法核对装备，按设置已安全暂停"
@@ -959,6 +1011,7 @@ class TaskOrchestrator:
     ) -> bool:
         """Ensure `srv.package_name` is foregrounded, pass Splash Gate, enter credentials, and reach Main City."""
         top_pkg = driver.get_top_package()
+        launched_fresh = False
         if force_restart or top_pkg != srv.package_name:
             if force_restart and top_pkg == srv.package_name:
                 self._log(f"正在重启客户端 {srv.name} 以执行干净登录/切号...", tag)
@@ -970,12 +1023,15 @@ class TaskOrchestrator:
             if not driver.start_package(srv.package_name, srv.launcher_component):
                 self._log(f"✗ 启动包失败：{driver.last_error}", tag)
                 return False
+            launched_fresh = True
             if not self._sleep(2.5):
                 return False
 
         credentials_submitted = False
         last_splash_tap = 0.0
         last_login_tap = 0.0
+        ingame_confirm_scr = ""
+        ingame_confirm_hits = 0
         deadline = time.monotonic() + 75.0
 
         while time.monotonic() < deadline and not self._stop_event.is_set():
@@ -987,10 +1043,47 @@ class TaskOrchestrator:
             self._emit_frame(frame, None)
 
             scr = detect_lifecycle_screen(frame)
-            if scr in ("main_city", "game_hall", "room_list", "room", "battle", "bag_open", "signin_open"):
-                if acc is None or credentials_submitted or not force_restart:
+            if credentials_submitted:
+                valid_ingame = scr in (
+                    "main_city",
+                    "game_hall",
+                    "room_list",
+                    "room",
+                    "battle",
+                    "bag_open",
+                    "signin_open",
+                )
+            elif launched_fresh:
+                # A freshly cold-launched game can NEVER start inside a room/hall/battle/bag;
+                # before submitting credentials, only stable Main City (e.g. auto-login servers) is accepted.
+                valid_ingame = (acc is None or not force_restart) and (scr == "main_city")
+            else:
+                valid_ingame = (acc is None or not force_restart) and scr in (
+                    "main_city",
+                    "game_hall",
+                    "room_list",
+                    "room",
+                    "battle",
+                    "bag_open",
+                    "signin_open",
+                )
+
+            if valid_ingame:
+                need_hits = 1 if credentials_submitted else 2
+                if scr == ingame_confirm_scr:
+                    ingame_confirm_hits += 1
+                else:
+                    ingame_confirm_scr = scr
+                    ingame_confirm_hits = 1
+                if ingame_confirm_hits >= need_hits:
                     self._log(f"✓ 已进入【{srv.name}】游戏界面 ({scr})", tag)
                     return True
+                if not self._sleep(0.45):
+                    return False
+                continue
+
+            ingame_confirm_scr = ""
+            ingame_confirm_hits = 0
 
             if scr == "splash_gate" and (time.monotonic() - last_splash_tap) >= 2.8:
                 self._set_state("LOGIN_GATE", "点击开屏【开始游戏】", srv.name)
@@ -1057,6 +1150,10 @@ class TaskOrchestrator:
 
             if scr == "disconnected":
                 self._log("⚠ 建房途中检测到【无法连接到服务器】", tag)
+                return False
+
+            if scr in ("splash_gate", "login_form"):
+                self._log(f"⚠ 建房途中检测到游戏停留在开屏/登录界面 ({scr})，转回登录流程", tag)
                 return False
 
             if scr == "bag_open":

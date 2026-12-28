@@ -840,3 +840,152 @@ def test_task_orchestrator_respects_server_daily_quota_even_without_saved_accoun
     )
     assert orch.run_jobs_sync([job]) is True
     assert seen_targets == [15, 9]
+
+
+def test_splash_gate_cream_gold_detection_and_no_false_room_on_blue_castle_backdrop():
+    """Regression test for 2026-12-28 cold-boot bug:
+    1. Q-Seven `splash_gate` dark-navy button with warm cream-gold '开始游戏' text (RGB~203,185,148)
+       must reliably classify as `'splash_gate'` even without high-saturation border pixels.
+    2. A dark-blue sky/castle backdrop (like Q-Seven login/splash background mid-fade when the gold
+       button is temporarily hidden) that triggers `rm_blue + rm_fs` with zero room-slot structure
+       (`rm_slot == 0, rm_wi == 0`) MUST NOT be classified as `'room'` by `detect_lifecycle_screen`
+       or `_is_room_or_hall_dock_screen`.
+    """
+    from tnt_calc.loadout_inspector import _is_room_or_hall_dock_screen
+
+    # 1. Q-Seven splash gate with dark navy button + warm cream-gold text pixels (B=148 > 120)
+    splash = np.full((720, 1280, 3), 24, dtype=np.uint8)
+    y1, y2 = int(720 * 0.805), int(720 * 0.935)
+    x1, x2 = int(1280 * 0.415), int(1280 * 0.613)
+    splash[y1:y2, x1:x2] = (14, 24, 36)
+    # Warm cream-gold '开始游戏' lettering (~8% of button ROI)
+    splash[int(720 * 0.855) : int(720 * 0.885), int(1280 * 0.460) : int(1280 * 0.568)] = (203, 185, 148)
+    assert detect_login_or_splash_screen(splash) == "splash_gate"
+    assert detect_lifecycle_screen(splash) == "splash_gate"
+    assert _is_room_or_hall_dock_screen(splash) is False
+
+    # 2. Dark-blue castle/login backdrop with login button occluded (simulating mid-fade transition)
+    # Top-left blue sky (`H~210, S~0.50, V~0.42`) + vertical castle/card edges in upper half, zero room slots
+    backdrop = np.full((720, 1280, 3), (38, 68, 108), dtype=np.uint8)
+    backdrop[int(720 * 0.06) : int(720 * 0.52), int(1280 * 0.32) : int(1280 * 0.68)] = (14, 22, 34)
+    backdrop[int(720 * 0.06) : int(720 * 0.52), int(1280 * 0.14) : int(1280 * 0.18)] = (95, 115, 140)
+    backdrop[int(720 * 0.06) : int(720 * 0.52), int(1280 * 0.82) : int(1280 * 0.86)] = (95, 115, 140)
+    assert detect_login_or_splash_screen(backdrop) == "none"
+    assert detect_lifecycle_screen(backdrop) != "room"
+    assert _is_room_or_hall_dock_screen(backdrop) is False
+
+
+def test_cold_launch_login_guard_loadout_block_and_fast_room_nav_abort(tmp_path: Path):
+    """End-to-end regression for 2026-12-28 unlogged-in bag-open & stuck-on-login bug:
+    1. `LoadoutInspector` on `login_form` must NEVER tap bottom dock `(0.615, 0.938)` and must set
+       `blocked_on_login=True`.
+    2. `_navigate_to_arena_room` on `login_form` must abort immediately (in 1 capture) instead of stalling.
+    3. `_launch_and_login` after a cold launch (`top_pkg != srv.package_name`) must NEVER prematurely
+       succeed on a transient `'room'` screen before credentials are submitted; it must complete
+       `splash_gate -> login_form -> credentials -> main_city`.
+    """
+    reg = ServerRegistry(path=tmp_path / "state.json")
+    vault = AccountVault(path=tmp_path / "vault.json")
+    q7 = reg.get_server(BUILTIN_SERVER_QSEVEN)
+    assert q7 is not None
+    acc = vault.add_or_update_account(
+        server_id=BUILTIN_SERVER_QSEVEN,
+        username="100001",
+        password="TestPass123!",
+    )
+
+    # Build authentic Q7 splash, login_form, room, and main_city synthetic frames
+    splash = np.full((720, 1280, 3), 24, dtype=np.uint8)
+    splash[int(720 * 0.805) : int(720 * 0.935), int(1280 * 0.415) : int(1280 * 0.613)] = (14, 24, 36)
+    splash[int(720 * 0.855) : int(720 * 0.885), int(1280 * 0.460) : int(1280 * 0.568)] = (203, 185, 148)
+
+    login_f = np.full((720, 1280, 3), 24, dtype=np.uint8)
+    login_f[int(720 * 0.32) : int(720 * 0.91), int(1280 * 0.325) : int(1280 * 0.675)] = (7, 16, 26)
+    login_f[int(720 * 0.644) : int(720 * 0.710), int(1280 * 0.358) : int(1280 * 0.642)] = (206, 167, 105)
+
+    # Explicit waiting room frame (orange Start Game button) to verify cold-launch refuses pre-login `'room'`!
+    room_f = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+    room_f[int(1080 * 0.62) : int(1080 * 0.72), int(1920 * 0.86) : int(1920 * 0.93)] = (230, 105, 25)
+    assert detect_lifecycle_screen(room_f) == "room"
+
+    city_f = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    dock_bag = load_template_rgb("assets/templates/common/dock_bag_btn.png")
+    assert dock_bag is not None
+    _paste_template(city_f, dock_bag, 0.615, 0.942)
+    assert detect_lifecycle_screen(city_f) == "main_city"
+
+    # (1) LoadoutInspector on login_form must perform ZERO taps and flag blocked_on_login
+    class _LoginOnlyDriver:
+        def __init__(self) -> None:
+            self.taps: List[Tuple[float, float]] = []
+            self.captures = 0
+
+        def capture_frame(self) -> np.ndarray:
+            self.captures += 1
+            return login_f
+
+        def tap_norm(self, rx: float, ry: float) -> Tuple[bool, Tuple[int, int]]:
+            self.taps.append((rx, ry))
+            return (True, (0, 0))
+
+    drv_login = _LoginOnlyDriver()
+    rep = LoadoutInspector(driver=drv_login, manifest=q7, step_delay_s=0.01).inspect_and_equip_all()  # type: ignore[arg-type]
+    assert rep.bag_opened is False
+    assert rep.blocked_on_login is True
+    assert drv_login.taps == []
+
+    # (2) _navigate_to_arena_room on login_form must abort in 1 capture
+    orch = TaskOrchestrator(registry=reg, vault=vault, pipeline_config=AutomationPipelineConfig())
+    orch._sleep = lambda _s: True  # type: ignore[method-assign]
+    drv_nav = _LoginOnlyDriver()
+    assert orch._navigate_to_arena_room(drv_nav, q7, tag="test") is False  # type: ignore[arg-type]
+    assert drv_nav.captures == 1
+    assert drv_nav.taps == []
+
+    # (3) _launch_and_login on cold launch refuses transient 'room' frame, then logs in properly
+    class _ColdLaunchDriver:
+        def __init__(self) -> None:
+            self.last_error = ""
+            self.started_pkg = False
+            self.stage = "stray_room"
+            self.inputs: List[str] = []
+            self.taps: List[Tuple[float, float]] = []
+
+        def get_top_package(self) -> str:
+            return "com.ldmnq.launcher3" if not self.started_pkg else q7.package_name
+
+        def start_package(self, pkg: str, comp: str = "") -> bool:
+            self.started_pkg = True
+            return True
+
+        def force_stop_package(self, pkg: str) -> bool:
+            return True
+
+        def capture_frame(self) -> np.ndarray:
+            if self.stage == "stray_room":
+                self.stage = "splash"
+                return room_f
+            if self.stage == "splash":
+                return splash
+            if self.stage == "login":
+                return login_f
+            return city_f
+
+        def tap_norm(self, rx: float, ry: float) -> Tuple[bool, Tuple[int, int]]:
+            self.taps.append((round(rx, 3), round(ry, 3)))
+            if self.stage == "splash":
+                self.stage = "login"
+            elif self.stage == "login" and len(self.inputs) == 2:
+                self.stage = "city"
+            return (True, (0, 0))
+
+        def clear_and_input_text_norm(self, rx: float, ry: float, text: str, clear_count: int = 20) -> bool:
+            self.inputs.append(text)
+            return True
+
+    drv_cold = _ColdLaunchDriver()
+    ok = orch._launch_and_login(drv_cold, q7, acc, "TestPass123!", force_restart=False, tag="test")  # type: ignore[arg-type]
+    assert ok is True
+    assert drv_cold.started_pkg is True
+    assert drv_cold.inputs == ["100001", "TestPass123!"]
+    assert drv_cold.stage == "city"

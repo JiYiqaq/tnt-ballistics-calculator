@@ -75,6 +75,7 @@ class LoadoutCheckItemResult:
 class LoadoutInspectionReport:
     results: List[LoadoutCheckItemResult] = field(default_factory=list)
     bag_opened: bool = False
+    blocked_on_login: bool = False
     stripped_slots: List[str] = field(default_factory=list)
 
     @property
@@ -269,12 +270,19 @@ def detect_login_or_splash_screen(frame_u8: np.ndarray) -> str:
     if cyan_btn >= 0.26 and yellow_txt >= 0.015:
         return "splash_gate"
 
-    # Q-Seven dark navy button framed by thin golden border over dark cloud backdrop
+    # Q-Seven dark navy button framed by thin golden border + warm cream-gold '开始游戏' lettering
+    # Live 1080p calibration: `sp_dark≈0.76`, `sp_gold_warm≈0.091` (vs LDPlayer desktop `0.016`, loading `0.000`).
+    # Keep `sp_gold_rim` fallback (`>= 0.018`) for synthetic thin-border test frames.
     sp_dark = float(((sr < 32) & (sg < 42) & (sb < 55)).mean())
+    sp_gold_warm = float(((sr > 140) & (sg > 120) & (sb < 195) & ((sr - sb) > 25)).mean())
     sp_gold_rim = float(((sr > 155) & (sg > 125) & (sb < 120) & ((sr - sb) > 45)).mean())
     mid_check = frame_u8[int(H * 0.64) : int(H * 0.72), int(W * 0.38) : int(W * 0.62)]
     no_login_btn = float(mid_check.mean()) < 48.0
-    if sp_dark >= 0.62 and (0.015 <= sp_gold_rim <= 0.16) and no_login_btn:
+    if (
+        sp_dark >= 0.62
+        and ((0.030 <= sp_gold_warm <= 0.25) or (0.018 <= sp_gold_rim <= 0.16))
+        and no_login_btn
+    ):
         return "splash_gate"
 
     return "none"
@@ -335,6 +343,8 @@ def _is_room_or_hall_dock_screen(frame_u8: np.ndarray) -> bool:
 
     if frame_u8 is None or frame_u8.ndim != 3:
         return False
+    if detect_login_or_splash_screen(frame_u8) != "none":
+        return False
     if detect_start_game_button(frame_u8)[0] or detect_room_matching_countdown(frame_u8)[0]:
         return True
     tpl_rlist = load_template_rgb("assets/templates/common/btn_create_room.png")
@@ -357,7 +367,8 @@ def _is_room_or_hall_dock_screen(frame_u8: np.ndarray) -> bool:
             int(H * WIND_ROI[1]) : int(H * WIND_ROI[3]),
             int(W * WIND_ROI[0]) : int(W * WIND_ROI[2]),
         ].astype(np.float32) / 255.0
-        if classify_game_scene(small, mm_rgb=mm_rgb, wind_rgb=wind_rgb).scene == SCENE_ROOM:
+        sc = classify_game_scene(small, mm_rgb=mm_rgb, wind_rgb=wind_rgb)
+        if sc.scene == SCENE_ROOM and (sc.cues.get("rm_slot", 0.0) > 0.0 or sc.cues.get("rm_wi", 0.0) > 0.0):
             return True
     return False
 
@@ -451,6 +462,7 @@ class LoadoutInspector:
         self._on_log = on_log
         self._on_frame = on_frame
         self._step_delay_s = max(0.01, float(step_delay_s))
+        self._blocked_on_login = False
 
     def _cancelled(self) -> bool:
         return self._stop_event is not None and self._stop_event.is_set()
@@ -637,8 +649,14 @@ class LoadoutInspector:
         )
         from .hud_detectors import detect_room_matching_countdown
 
+        self._blocked_on_login = False
         frame = self._grab()
         if frame is None:
+            return None
+        ls0 = detect_login_or_splash_screen(frame)
+        if ls0 != "none":
+            self._blocked_on_login = True
+            self._log(f"⚠ 当前停留在开屏/登录界面 ({ls0})，尚未登录进服，取消打开【我的背包】")
             return None
         if is_bag_open(frame):
             frame = self._wait_bag_content_ready(frame)
@@ -651,6 +669,11 @@ class LoadoutInspector:
         room_bag_xy = getattr(nav, "room_dock_bag_xy", (0.755, 0.945))
 
         for attempt in range(4):
+            ls_cur = detect_login_or_splash_screen(frame)
+            if ls_cur != "none":
+                self._blocked_on_login = True
+                self._log(f"⚠ 检测到画面停留在开屏/登录界面 ({ls_cur})，停止尝试打开【我的背包】")
+                return None
             # If the waiting room is actively counting down matchmaking, cancel it first so `背包` responds!
             if detect_room_matching_countdown(frame)[0]:
                 self._log("开背包前先取消房间匹配倒计时...")
@@ -938,10 +961,15 @@ class LoadoutInspector:
 
         frame = self.ensure_bag_open()
         if frame is None:
+            report.blocked_on_login = self._blocked_on_login
             record_prebattle_event(
                 self._debug_dir,
-                tag="bag_open_failed",
-                detail=f"{self.manifest.name} 未能打开我的背包",
+                tag=("bag_blocked_on_login" if self._blocked_on_login else "bag_open_failed"),
+                detail=(
+                    f"{self.manifest.name} 停留在登录/开屏界面，无法打开背包"
+                    if self._blocked_on_login
+                    else f"{self.manifest.name} 未能打开我的背包"
+                ),
                 frame=self._grab(),
             )
             for r in active_rules:
