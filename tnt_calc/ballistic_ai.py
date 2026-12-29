@@ -1304,7 +1304,12 @@ def plan_ballistic_turn(
                 if (has_terrain and det is not None)
                 else obs
             )
+            eff_obs = raw_obs if raw_obs.blocked else obs
             solid_u = raw_obs.solid_distance_units if raw_obs.blocked else (obs.solid_distance_units * 0.35)
+            first_seg_u = raw_obs.first_segment_units if raw_obs.blocked else (obs.first_segment_units * 0.35)
+            seg_cnt = raw_obs.segment_count if raw_obs.blocked else (1 if obs.blocked else 0)
+            hit_dist_u = raw_obs.first_hit_dist_units if raw_obs.blocked else obs.first_hit_dist_units
+            hit_prog = raw_obs.hit_progress if raw_obs.blocked else obs.hit_progress
             ceil_pen = 28.0 if (obs.ceiling_blocked or raw_obs.ceiling_blocked) else 0.0
             # Check if impact point lies inside a confirmed indestructible obstacle zone!
             hit_indestructible = False
@@ -1340,20 +1345,43 @@ def plan_ballistic_turn(
                             break
                 tight_clean.append((t_cost, ang, sol, raw_obs))
             indestr_pen = 140.0 if hit_indestructible else 0.0
-            # On overhead-ceiling maps (e.g. Pirate Ship), never waste a turn firing steep high-lob angles
-            # into the upper roof when lower corridor-hugging angles aim through the middle gap!
-            roof_ang_pen = (0.45 * max(0.0, float(ang) - 56.0)) if has_ceiling else 0.0
+            # Respect blacklisted angle bands (e.g. from `dig_ineffective` or `invisible_obstacle`) in dig mode too!
+            dig_band_pen = 0.0
+            if blocked_angle_bands:
+                for band in blocked_angle_bands:
+                    if band.matches(float(ang), eff_facing, self_norm[0] if self_norm else None, self_norm[1] if self_norm else None):
+                        dig_band_pen = 35.0 * float(min(3, band.misses))
+                        break
+            # Strongly prioritize the EASIEST-TO-BREACH path:
+            # - Total solid rock (`*6.5`) + thickness of the FIRST barrier (`*3.0`, so shell #1-2 punches right through!)
+            # - Multi-barrier penalty (`+2.2` per extra separate floating wall/island)
+            # - Avoid point-blank self-blast walls (`<1.15u` from muzzle with `>=0.65u` rock)
+            # - Prefer thin enemy-side crust (`hp >= 0.78`, `solid_u <= 1.25u`) where shell #1 splashes/buries immediately!
+            point_blank_pen = 4.2 if (0.0 < hit_dist_u < 1.15 and first_seg_u >= 0.65) else 0.0
+            enemy_crust_bonus = (
+                -1.5
+                if (hit_prog >= 0.78 and solid_u <= 1.25 and not hit_indestructible and not (obs.ceiling_blocked or raw_obs.ceiling_blocked))
+                else 0.0
+            )
+            multi_wall_pen = max(0, int(seg_cnt) - 1) * 2.2
+            # On overhead-ceiling maps (e.g. Pirate Ship), gently steer away from upper roof without overriding thin breaches
+            roof_ang_pen = (0.15 * max(0.0, float(ang) - 56.0)) if has_ceiling else 0.0
             d_cost = (
                 (500.0 if (obs.out_of_bounds or raw_obs.out_of_bounds) else 0.0)
                 + indestr_pen
                 + ceil_pen
+                + dig_band_pen
+                + solid_u * 6.5
+                + first_seg_u * 3.0
+                + multi_wall_pen
+                + point_blank_pen
+                + enemy_crust_bonus
                 + roof_ang_pen
-                + solid_u * 3.2
-                + (1.2 * (sol.force - 92.0) if sol.force > 92.0 else 0.0)
-                + (0.8 * (18.0 - sol.force) if sol.force < 18.0 and dx > 2.5 else 0.0)
-                + 0.02 * abs(float(ang) - cur_ang)
+                + (0.45 * (sol.force - 92.0) if sol.force > 92.0 else 0.0)
+                + (0.40 * (18.0 - sol.force) if sol.force < 18.0 and dx > 2.5 else 0.0)
+                + 0.015 * abs(float(ang) - cur_ang)
             )
-            dig_candidates.append((d_cost, solid_u, hit_indestructible, ang, sol, obs))
+            dig_candidates.append((d_cost, solid_u, hit_indestructible, ang, sol, eff_obs))
 
     had_blocked = len(blocked_angles) > 0
     if raw_clean:
@@ -1716,8 +1744,9 @@ class BallisticTurnExecutor:
             )
             major_thinning = bool(
                 cur_plan is not None
-                and hypo_plan.obstacle_thickness_units <= max(0.55, cur_plan.obstacle_thickness_units * 0.45)
-                and (cur_plan.obstacle_thickness_units - hypo_plan.obstacle_thickness_units) >= 1.5
+                and cur_plan.obstacle_thickness_units >= 1.25
+                and hypo_plan.obstacle_thickness_units <= max(0.55, cur_plan.obstacle_thickness_units * 0.55)
+                and (cur_plan.obstacle_thickness_units - hypo_plan.obstacle_thickness_units) >= 0.85
             )
             if unlocks_from_unreachable or unlocks_clean or escapes_indestructible or cur_roof_stuck or major_thinning:
                 if hypo_plan.target_angle_deg > a_hi:
@@ -2207,14 +2236,20 @@ class BallisticTurnExecutor:
         trapped_roof = bool(plan is not None and (plan.obstruction.ceiling_blocked or plan.obstruction.out_of_bounds))
         trapped_unreachable = plan is None
         # Only trigger non-indestructible flight on genuine DEEP PIT traps (`dy >= 4.2` well below enemy AND
-        # thick `>= 2.2u` pit wall/overhang) — NEVER fly off high ground over ordinary breakable cover!
+        # thick `>= 2.2u` pit wall/overhang) or extreme thick-mountain blocks (`>= 3.2u` solid rock) —
+        # NEVER fly off high ground over ordinary breakable cover!
         trapped_deep_pit = bool(
             plan is not None
             and plan.is_dig_shot
             and dy >= 4.2
             and plan.obstacle_thickness_units >= 2.2
         )
-        if not (trapped_indestr or trapped_roof or trapped_unreachable or trapped_deep_pit):
+        trapped_thick_mountain = bool(
+            plan is not None
+            and plan.is_dig_shot
+            and plan.obstacle_thickness_units >= 3.2
+        )
+        if not (trapped_indestr or trapped_roof or trapped_unreachable or trapped_deep_pit or trapped_thick_mountain):
             return None
 
         fly_ready, _ = detect_flight_skill_ready(frame)
@@ -2472,6 +2507,7 @@ class BallisticTurnExecutor:
         should_probe = (
             front_plan is None
             or front_plan.indestructible_blocked
+            or (front_plan.is_dig_shot and front_plan.obstacle_thickness_units >= 1.45)
             or (dial.sector_max_deg is not None and dial.sector_max_deg <= 54.0)
             or (dial.sector_min_deg is not None and dial.sector_min_deg <= 18.0)
         )
@@ -2527,7 +2563,8 @@ class BallisticTurnExecutor:
             elif (
                 front_plan.is_dig_shot
                 and rev_plan.is_dig_shot
-                and (front_plan.obstacle_thickness_units - rev_plan.obstacle_thickness_units) >= 1.5
+                and (front_plan.obstacle_thickness_units - rev_plan.obstacle_thickness_units) >= 0.80
+                and rev_plan.obstacle_thickness_units <= front_plan.obstacle_thickness_units * 0.68
             ):
                 adopt_reverse = True
 
@@ -3005,6 +3042,52 @@ class BallisticTurnExecutor:
         rep.planned_angle_deg = plan.target_angle_deg
         rep.planned_force = plan.target_force
         rep.reverse_facing = bool(plan.use_reverse_facing)
+
+        # 2d. Facing safety sync: if a reverse probe or slope step left the character physically facing
+        # the wrong way relative to `plan.use_reverse_facing`, force-flip back BEFORE angle servoing
+        # so we NEVER clamp against the opposite-side dial limit and fire backwards!
+        want_facing = ("left" if req_facing == "right" else "right") if plan.use_reverse_facing else req_facing
+        if dial.facing is not None and dial.facing != want_facing:
+            btn_sync = BTN_FACE_RIGHT if want_facing == "right" else BTN_FACE_LEFT
+            for sync_try in range(2):
+                if self._stop_event is not None and self._stop_event.is_set():
+                    rep.reason = "stopped"
+                    return rep
+                self.driver.touch_hold_norm(*btn_sync, duration_ms=155 + sync_try * 65)
+                if not self._sleep(max(0.18, self.cfg.step_delay_s * 0.9)):
+                    rep.reason = "stopped"
+                    return rep
+                f_sy = self._grab()
+                if f_sy is not None:
+                    frame = f_sy
+                    d_sy = read_angle_dial_state(frame)
+                    if d_sy.facing is not None or d_sy.angle_deg is not None:
+                        dial = d_sy
+                    if dial.facing == want_facing:
+                        break
+            if dial.facing is not None and dial.facing != want_facing and not plan.use_reverse_facing:
+                rev_rescue = plan_reverse_ballistic_turn(
+                    dx=dx,
+                    dy=dy,
+                    wind_eff=wind_eff,
+                    dial=dial,
+                    params=self.params,
+                    det=det,
+                    tactic_style=self.cfg.tactic_style,
+                    known_weapon_span_deg=self.observed_weapon_span_deg,
+                    thick_obstacle_units=self.cfg.thick_obstacle_units,
+                    indestructible_zones=active_indestr,
+                    blocked_angle_bands=active_bands,
+                    facing_sign=req_facing_sign,
+                )
+                if rev_rescue is not None:
+                    self._log(
+                        f"🔄 回转正向受阻，自动切换有效反身倒挂弹道 {rev_rescue.target_dial_deg}°/{rev_rescue.target_force:.1f}力 避免反向开炮"
+                    )
+                    plan = rev_rescue
+                    rep.planned_angle_deg = plan.target_angle_deg
+                    rep.planned_force = plan.target_force
+                    rep.reverse_facing = True
 
         # 3. Closed-loop Angle Dial servoing FIRST (before spending stamina on props/Ultimate!)
         # For reverse-facing (`反身倒挂`), servo the Angle Dial to `plan.target_dial_deg = 180 - target_angle_deg`

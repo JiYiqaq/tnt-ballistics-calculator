@@ -85,6 +85,10 @@ class ObstructionResult:
     out_of_bounds: bool = False
     ceiling_blocked: bool = False  # True when colliding with or trying to lob over an overhead roof/cave ceiling
     minimap_points: List[Tuple[float, float]] = field(default_factory=list)
+    first_segment_units: float = 0.0  # thickness of the FIRST continuous solid barrier crossed (in 距)
+    max_segment_units: float = 0.0    # thickness of the thickest single solid barrier crossed (in 距)
+    segment_count: int = 0            # number of distinct solid walls/islands crossed
+    first_hit_dist_units: float = 0.0 # straight-line distance from self to first impact point (in 距)
 
 
 @dataclass
@@ -2401,7 +2405,10 @@ def build_terrain_and_ceiling_masks(
             if is_blurred_edge or is_hazy_parallax:
                 onnx_solid[iy, ix] = False
 
-    fused = (onnx_solid | classic_mask) & valid
+    # Probability-gated fusion: trust ONNX wherever it is confident open sky (`solid_prob < 0.25`)
+    # so crisp 1080p background clouds/bricks/waves/gears never inject fake rock walls, while still
+    # letting `classic_mask` rescue thin pixel-art ropes/bridges where ONNX is borderline (`p >= 0.25`)!
+    fused = (onnx_solid | (classic_mask & (solid_prob >= 0.25))) & valid
 
     # Clear player-dot upper-hemisphere body bubble so a living player is never buried underground by
     # overlapping background railings/cannons or pulsing dot halos, while keeping solid footing BELOW feet intact!
@@ -2645,18 +2652,49 @@ def check_trajectory_obstruction(
 
     first_hit: Optional[Tuple[float, float]] = None
     first_prog: float = 1.0
+    first_hit_dist_u: float = 0.0
     solid_dist_u: float = 0.0
+    first_seg_u: float = 0.0
+    max_seg_u: float = 0.0
+    seg_count: int = 0
+    in_solid: bool = False
+    cur_seg_u: float = 0.0
+    gap_air_u: float = 0.0
     oob = False
     ceil_hit = False
     launch_skip_idx = max(12, len(mm_pts) // 8)
 
+    def _close_seg() -> None:
+        nonlocal in_solid, cur_seg_u, gap_air_u, seg_count, first_seg_u, max_seg_u
+        if in_solid and cur_seg_u > 0.0:
+            seg_count += 1
+            if seg_count == 1:
+                first_seg_u = cur_seg_u
+            if cur_seg_u > max_seg_u:
+                max_seg_u = cur_seg_u
+        in_solid = False
+        cur_seg_u = 0.0
+        gap_air_u = 0.0
+
     for idx, (mx, my) in enumerate(mm_pts):
+        if idx > 0:
+            px, py = mm_pts[idx - 1]
+            step_du = float(np.hypot((mx - px) / max(1e-3, ppu_x), (my - py) / max(1e-3, ppu_y)))
+        else:
+            step_du = 0.15
+
         # Only skip muzzle clearance during initial launch (`idx < launch_skip_idx` and not descending
         # below our own feet) so steep ultra-close floating-island lobs NEVER ignore falling right back
         # onto our own platform and self-blasting into the pit!
         if idx < launch_skip_idx and my <= sy + 2.5 and (mx - sx) ** 2 + (my - sy) ** 2 < self_clr_sq:
+            if in_solid:
+                gap_air_u += max(0.05, step_du)
+                if gap_air_u > 0.22:
+                    _close_seg()
             continue
         if (mx - ex) ** 2 + (my - ey) ** 2 < target_clr_sq:
+            if in_solid:
+                _close_seg()
             continue
         # High arcs flying above the top of the minimap travel in open sky ONLY when no overhead ceiling
         # roof spans the top of the map; on cave / Pirate Ship / indoor roof maps, exiting `my < by1` is
@@ -2666,16 +2704,26 @@ def check_trajectory_obstruction(
                 if first_hit is None:
                     first_hit = (mx, float(by1))
                     first_prog = idx / total
+                    first_hit_dist_u = float(np.hypot((mx - sx) / max(1e-3, ppu_x), (float(by1) - sy) / max(1e-3, ppu_y)))
                 oob = True
                 ceil_hit = True
                 solid_dist_u += 0.25
+                in_solid = True
+                cur_seg_u += 0.25
+                gap_air_u = 0.0
+            elif in_solid:
+                _close_seg()
             continue
         if my > by2 or mx < bx1 or mx > bx2:
             if first_hit is None:
                 first_hit = (mx, my)
                 first_prog = idx / total
+                first_hit_dist_u = float(np.hypot((mx - sx) / max(1e-3, ppu_x), (my - sy) / max(1e-3, ppu_y)))
             oob = True
             solid_dist_u += 0.25
+            in_solid = True
+            cur_seg_u += 0.25
+            gap_air_u = 0.0
             continue
         ix = int(round(mx * scale))
         iy = int(round(my * scale))
@@ -2683,14 +2731,20 @@ def check_trajectory_obstruction(
             if first_hit is None:
                 first_hit = (mx, my)
                 first_prog = idx / total
+                first_hit_dist_u = float(np.hypot((mx - sx) / max(1e-3, ppu_x), (my - sy) / max(1e-3, ppu_y)))
             if has_ceil and my <= ceil_bot_y + 4.0:
                 ceil_hit = True
-            if idx > 0:
-                px, py = mm_pts[idx - 1]
-                du = float(np.hypot((mx - px) / max(1e-3, ppu_x), (my - py) / max(1e-3, ppu_y)))
-            else:
-                du = 0.15
-            solid_dist_u += max(0.08, du)
+            d_add = max(0.08, step_du)
+            solid_dist_u += d_add
+            in_solid = True
+            cur_seg_u += d_add
+            gap_air_u = 0.0
+        elif in_solid:
+            gap_air_u += max(0.05, step_du)
+            if gap_air_u > 0.22:
+                _close_seg()
+
+    _close_seg()
 
     return ObstructionResult(
         blocked=(first_hit is not None),
@@ -2700,6 +2754,10 @@ def check_trajectory_obstruction(
         out_of_bounds=oob,
         ceiling_blocked=ceil_hit,
         minimap_points=mm_pts,
+        first_segment_units=first_seg_u,
+        max_segment_units=max_seg_u,
+        segment_count=seg_count,
+        first_hit_dist_units=first_hit_dist_u,
     )
 
 
@@ -2774,7 +2832,20 @@ def recommend_tiered_shots(
     def dig_cost(ang: int, obs: ObstructionResult, pref: float) -> float:
         sec_pen = 0.0 if _in_sector(ang) else 0.85
         ceil_pen = 24.0 if obs.ceiling_blocked else 0.0
-        return (500.0 if obs.out_of_bounds else 0.0) + ceil_pen + obs.solid_distance_units + sec_pen + 0.004 * abs(float(ang) - pref)
+        multi_wall = max(0, int(obs.segment_count) - 1) * 0.35
+        self_blast = 0.65 if (0.0 < obs.first_hit_dist_units < 1.05 and obs.first_segment_units >= 0.70) else 0.0
+        crust_bonus = -0.22 if (obs.hit_progress >= 0.78 and obs.solid_distance_units <= 1.25 and not obs.ceiling_blocked) else 0.0
+        return (
+            (500.0 if obs.out_of_bounds else 0.0)
+            + ceil_pen
+            + obs.solid_distance_units
+            + 0.45 * obs.first_segment_units
+            + multi_wall
+            + self_blast
+            + crust_bonus
+            + sec_pen
+            + 0.004 * abs(float(ang) - pref)
+        )
 
     def pick_tier(
         tier_name: str,

@@ -1358,3 +1358,146 @@ def test_v2120_reverse_probe_stuck_facing_and_team_self_heal(monkeypatch):
     )
     farmer._lock_self_team_on_turn(np.zeros((1080, 1920, 3), dtype=np.uint8), det_vp)
     assert farmer._match_team == "blue"
+
+
+def test_v2130_easiest_breach_dig_selection_prefers_thin_single_barrier_and_respects_bands():
+    """Verify v2.13.0 easiest-to-breach dig engine:
+    1. `check_trajectory_obstruction` accurately reports `first_segment_units`, `max_segment_units`,
+       `segment_count`, and `first_hit_dist_units`.
+    2. `plan_ballistic_turn` picks the thinnest, easiest-to-punch-through trajectory instead of hammering
+       a thick wall (even when cur_angle starts right on the thick wall!).
+    3. `dig_candidates` respects `blocked_angle_bands` and pivots away from blacklisted thick angles.
+    """
+    from tnt_calc.physics import solve_force_for_angle
+    from tnt_calc.vision import check_trajectory_obstruction
+
+    params = PhysicsParams()
+    mask = np.zeros((198, 318), dtype=bool)
+    # Floor
+    mask[150:190, 10:308] = True
+    # Giant thick rock mountain blocking low/mid angles (y=105..150, x=125..190 -> ~4.3u thick!)
+    mask[105:150, 125:190] = True
+    # Thin upper spire tip blocking ALL mid/high angles (y=2..105, x=154..160 -> only ~0.45u thin!)
+    mask[2:105, 154:160] = True
+
+    det = FrameDetection(
+        self_dot=DotCandidate(x=75.0, y=148.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=245.0, y=148.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=mask,
+        terrain_scale=1.0,
+        dx=11.33,
+        dy=0.0,
+        facing=1,
+    )
+
+    # Check segment metrics on low angle (thick mountain) vs mid-high angle (thin spire tip)
+    sol_low = solve_force_for_angle(11.33, 0.0, 0.0, 32.0, params)
+    sol_hi = solve_force_for_angle(11.33, 0.0, 0.0, 56.0, params)
+    assert sol_low is not None and sol_hi is not None
+    obs_low = check_trajectory_obstruction(det, sol_low, 11.33, 0.0, 0.0, params, num_points=160)
+    obs_hi = check_trajectory_obstruction(det, sol_hi, 11.33, 0.0, 0.0, params, num_points=160)
+    assert obs_low.blocked and obs_low.segment_count >= 1
+    assert obs_low.first_segment_units > 2.2
+    assert obs_hi.blocked and obs_hi.segment_count == 1
+    assert obs_hi.first_segment_units < 1.0
+    assert obs_low.first_hit_dist_units > 2.0
+
+    # Planner starts aimed at 32° (thick mountain belly!) inside [25°..62°] -> MUST pivot up to thin spire tip!
+    dial = AngleDialState(facing="right", angle_deg=32.0, sector_min_deg=25.0, sector_max_deg=62.0, confidence=1.0)
+    plan = plan_ballistic_turn(dx=11.33, dy=0.0, wind_eff=0.0, dial=dial, params=params, det=det, facing_sign=1)
+    assert plan is not None and plan.is_dig_shot is True
+    assert plan.target_angle_deg >= 42  # Pivoted to thin spire tip instead of thick mountain belly at 32°!
+    assert plan.obstacle_thickness_units <= 0.65
+
+    # Blacklist that chosen dig angle -> `dig_candidates` MUST respect blocked_angle_bands and pivot away!
+    self_n = minimap_point_to_norm((75.0, 148.0), det.minimap_bounds)
+    assert self_n is not None
+    band = BlockedAngleBand(
+        angle_deg=float(plan.target_angle_deg),
+        half_width_deg=6.5,
+        facing_sign=1,
+        self_nx=self_n[0],
+        self_ny=self_n[1],
+        misses=2,
+    )
+    plan2 = plan_ballistic_turn(
+        dx=11.33, dy=0.0, wind_eff=0.0, dial=dial, params=params, det=det, facing_sign=1, blocked_angle_bands=[band]
+    )
+    assert plan2 is not None
+    assert abs(plan2.target_angle_deg - plan.target_angle_deg) >= 6
+
+
+def test_v2130_probability_gated_onnx_fusion_blocks_confident_sky_classic_fp(monkeypatch):
+    """Verify v2.13.0 probability-gated fusion:
+    - Confident ONNX open sky (`solid_prob < 0.25`) suppresses noisy classic-mask background false positives.
+    - Borderline ONNX thin ropes/platforms (`0.25 <= solid_prob < 0.58`) are still rescued when classic agrees.
+    """
+    from tnt_calc import minimap_seg, vision
+
+    H, W = 120, 200
+    mm = np.full((H, W, 3), (0.45, 0.68, 0.90), dtype=np.float32)  # Blue sky
+    mm[90:112, 10:190] = (0.18, 0.14, 0.10)  # Crisp dark ground with sharp sky edge
+    bnds = (4, 4, W - 4, H - 4)
+
+    classic = np.zeros((H, W), dtype=bool)
+    classic[20:45, 30:70] = True   # Fake noisy cloud in confident open sky
+    classic[70:76, 80:140] = True  # Thin rope bridge where ONNX is borderline (p=0.35)
+
+    solid_p = np.full((H, W), 0.05, dtype=np.float32)
+    solid_p[90:112, 10:190] = 0.90  # Confident ONNX ground
+    solid_p[70:76, 80:140] = 0.35   # Borderline thin rope
+    ceil_p = np.zeros((H, W), dtype=np.float32)
+
+    monkeypatch.setattr(vision, "build_terrain_mask", lambda *a, **kw: (classic.copy(), bnds))
+    monkeypatch.setattr(minimap_seg, "predict_minimap_probs", lambda *a, **kw: (solid_p, ceil_p))
+
+    fused, _, _, src = vision.build_terrain_and_ceiling_masks(mm, None, [], [], bounds=bnds, use_onnx=True)
+    assert src == "onnx_hybrid"
+    assert not fused[25:40, 35:65].any()       # Confident-sky classic FP completely blocked!
+    assert fused[71:75, 85:135].all()          # Borderline thin rope rescued cleanly!
+    assert fused[94:108, 20:180].all()         # Confident ONNX ground intact!
+
+
+def test_v2130_facing_sync_rescue_prevents_firing_backwards_when_probe_stuck():
+    """Verify v2.13.0 facing sync rescue: when reverse probe fails to flip back (`dial.facing != req_facing`),
+    `execute_turn` force-flips back before servoing, or switches to a valid reverse plan rather than firing backwards!
+    """
+    from tests.test_ballistic_ai_phase3 import _SimulatedBallisticBattleDriver
+
+    class _HeavyFlipDriver(_SimulatedBallisticBattleDriver):
+        def touch_hold_norm(self, rx: float, ry: float, duration_ms: int = 80):
+            # Simulates sticky slope where short right taps (<140ms) fail, but forceful >=150ms sync succeeds!
+            if abs(rx - 0.2216) < 0.03 and duration_ms < 140:
+                return (True, (425, 860))
+            return super().touch_hold_norm(rx, ry, duration_ms=duration_ms)
+
+    sim = _HeavyFlipDriver(stamina=240)
+    sim.facing = "left"
+    sim.angle_deg = 88.0
+    sim.sector_min_deg = 85.0
+    sim.sector_max_deg = 92.0  # Stuck on wrong facing (`left`) while enemy is to the RIGHT!
+    ex = BallisticTurnExecutor(
+        driver=sim,  # type: ignore[arg-type]
+        params=PhysicsParams(),
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(step_delay_s=0.01, use_ultimate=False, allow_slope_walk=False),
+    )
+    det = FrameDetection(
+        self_dot=DotCandidate(x=80.0, y=90.0, score=9.0, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=180.0, y=90.0, score=9.0, ring_ratio=1.0),
+        box_width=142.8,
+        dx=8.4,
+        dy=0.0,
+        facing=1,
+        wind_dir=0,
+        wind_mag=0.0,
+        wind_conf=0.9,
+    )
+    # Force-flip sync (`155ms >= 140ms`) must turn the character to `right` and fire cleanly!
+    rep = ex.execute_turn(sim.capture_frame(), det, match_team="blue")
+    assert rep.fired is True
+    assert sim.facing == "right"
