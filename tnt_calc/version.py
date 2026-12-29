@@ -3,5 +3,5 @@
 
 from __future__ import annotations
 
-APP_VERSION: str = "2.10.0"
+APP_VERSION: str = "2.11.0"
 APP_DISPLAY_NAME: str = "TNT 弹道计算器"

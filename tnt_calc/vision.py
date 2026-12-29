@@ -2371,7 +2371,7 @@ def build_terrain_and_ceiling_masks(
             _max3(np.abs(p3[4:, 2:-2, :] - p3[:-4, 2:-2, :])),
         )
         sharp_map = g1 / np.maximum(0.05, g3)
-        _, v_mm = _rgb_to_sv(mm_f[:, :, :3])
+        s_mm, v_mm = _rgb_to_sv(mm_f[:, :, :3])
         not_onnx_dil = _dilate_sep(~onnx_solid, 1)
         cm_dil4 = _dilate_sep(classic_mask, 4)
         for _cx1, _cy1, _cx2, _cy2, cxs, cys in _connected_components(extra_onnx):
@@ -2385,11 +2385,20 @@ def build_terrain_and_ceiling_masks(
             sky_edge = sub_m & not_onnx_dil & (~cm_dil4)
             if int(sky_edge.sum()) < 24:
                 continue
-            if (
+            is_blurred_edge = (
                 float(np.median(sharp_map[sky_edge])) < 0.46
                 and float(np.median(g1[sky_edge])) < 0.085
                 and float(np.percentile(v_mm[sky_edge], 10)) > 0.28
-            ):
+            )
+            inner_m = sub_m & (~_dilate_sep(~sub_m, 2))
+            in_g1_med = float(np.median(g1[inner_m])) if inner_m.any() else float(np.median(g1[iy, ix]))
+            is_hazy_parallax = (
+                in_g1_med < 0.068
+                and float(np.median(s_mm[iy, ix])) < 0.22
+                and float(np.percentile(v_mm[iy, ix], 10)) > 0.28
+                and float(np.mean(cys)) < float(y1) + 0.65 * float(mm_h)
+            )
+            if is_blurred_edge or is_hazy_parallax:
                 onnx_solid[iy, ix] = False
 
     fused = (onnx_solid | classic_mask) & valid
