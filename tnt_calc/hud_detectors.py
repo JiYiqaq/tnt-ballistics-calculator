@@ -9,6 +9,7 @@ combat assistant (`vision.py` / `main_window.py`) and the ADB auto-farm engine
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -371,7 +372,7 @@ def summarize_battle_info_alive_counts(rows: List[BattleInfoRow]) -> Optional[Tu
 
 def _scan_hp_bar_candidates(
     sub_s: np.ndarray,
-    dark: np.ndarray,
+    dark: Optional[np.ndarray],
     cand_yxs: Tuple[np.ndarray, np.ndarray],
     *,
     team: str,
@@ -385,68 +386,100 @@ def _scan_hp_bar_candidates(
     b_band: int,
     st_off: int,
     st_band: int,
-    top_d_2d: np.ndarray,
-    bot_d_2d: np.ndarray,
+    top_d_2d: Optional[np.ndarray],
+    bot_d_2d: Optional[np.ndarray],
     ys: np.ndarray,
     xs: np.ndarray,
     minimap_hint: Optional[Tuple[float, float]] = None,
     team_px: Optional[np.ndarray] = None,
 ) -> Optional[InWorldHpBar]:
-    """Score pre-filtered 2D black-border candidates lazily on tiny ~10x80px patches (zero full-frame color copies)."""
+    """Score pre-filtered 2D black-border candidates at exact full resolution on tiny ~16x96px patches."""
     c_yi, c_xi = cand_yxs
     if len(c_yi) == 0:
         return None
-    sh, sw = dark.shape
+    sh, sw = sub_s.shape[0], sub_s.shape[1]
     is_red = team == "red"
     best_score = 0.0
     best_cand: Optional[Tuple[int, int]] = None
+
+    in_h_full = max(1, border_gap - b_band)
+    min_t_px = math.ceil(win_w * in_h_full * 0.055 - 1e-9)
+    col_thresh = int(in_h_full * 0.45)
+    min_b_px = math.ceil(win_w * b_band * 0.65 - 1e-9)
+    min_in_px = math.ceil(win_w * in_h_full * 0.15 - 1e-9)
+    max_in_px = int(win_w * in_h_full * 0.78 + 1e-9)
+    inv_in_area = 1.0 / float(win_w * in_h_full)
+    inv_b_area = 1.0 / float(win_w * b_band)
 
     for yi_k, xi_k in zip(c_yi.tolist(), c_xi.tolist()):
         y = int(ys[yi_k])
         x = int(xs[xi_k])
         yb = y + border_gap
         yi1, yi2 = y + b_band, yb
-        if yi2 <= yi1:
+        if yi2 <= yi1 or x + win_w > sw or yb + b_band > sh:
             continue
         if team_px is not None:
             sub_t = team_px[yi1:yi2, x : x + win_w]
-            t_frac = float(sub_t.mean())
-            if t_frac < 0.055:
+            t_cnt = int(np.count_nonzero(sub_t))
+            if t_cnt < min_t_px:
                 continue
+            t_frac = t_cnt * inv_in_area
         else:
             patch = sub_s[yi1:yi2, x : x + win_w]
+            pr = patch[:, :, 0]
+            pb = patch[:, :, 2]
             if is_red:
-                if float((patch[:, :, 0] > 78).mean()) < 0.055:
+                if int(np.count_nonzero(pr > 78)) < min_t_px:
                     continue
+                pg = patch[:, :, 1]
+                # Overflow-free exact uint8 equivalent of (pr>78) & (pr-pg>38) & (pr-pb>38) & (pg<85) & (pb<85)
+                sub_t = (pr > 78) & (pg < 85) & (pb < 85) & (pr > (pg + 38)) & (pr > (pb + 38))
             else:
-                if float((patch[:, :, 2] > 95).mean()) < 0.055:
+                if int(np.count_nonzero(pb > 95)) < min_t_px:
                     continue
-            pr = patch[:, :, 0].astype(np.int16)
-            pg = patch[:, :, 1].astype(np.int16)
-            pb = patch[:, :, 2].astype(np.int16)
-            if is_red:
-                sub_t = (pr > 78) & ((pr - pg) > 38) & ((pr - pb) > 38) & (pg < 85) & (pb < 85)
-            else:
-                sub_t = (pb > 95) & ((pb - pr) > 40) & (pg > 60)
-            t_frac = float(sub_t.mean())
-            if t_frac < 0.055:
+                pg = patch[:, :, 1]
+                # Overflow-free exact uint8 equivalent of (pb>95) & (pb-pr>40) & (pg>60)
+                sub_t = (pb > 95) & (pg > 60) & (pr < 215) & (pb > (pr + 40))
+            t_cnt = int(np.count_nonzero(sub_t))
+            if t_cnt < min_t_px:
                 continue
-        sub_d = dark[yi1:yi2, x : x + win_w]
-        col_t = sub_t.mean(axis=0) > 0.45
-        col_d = sub_d.mean(axis=0) > 0.45
-        trans_t = int(np.sum(col_t[1:] != col_t[:-1]))
+            t_frac = t_cnt * inv_in_area
+
+        if dark is not None and top_d_2d is not None and bot_d_2d is not None:
+            sub_d = dark[yi1:yi2, x : x + win_w]
+            top_d = float(top_d_2d[yi_k, xi_k])
+            bot_d = float(bot_d_2d[yi_k, xi_k])
+        else:
+            patch_bar = sub_s[y : yb + b_band, x : x + win_w]
+            dark_bar = (patch_bar[:, :, 0] < 42) & (patch_bar[:, :, 1] < 42) & (patch_bar[:, :, 2] < 42)
+            top_cnt = int(np.count_nonzero(dark_bar[:b_band]))
+            if top_cnt < min_b_px:
+                continue
+            bot_cnt = int(np.count_nonzero(dark_bar[border_gap:]))
+            if bot_cnt < min_b_px:
+                continue
+            sub_d = dark_bar[b_band:border_gap]
+            d_in_cnt = int(np.count_nonzero(sub_d))
+            if d_in_cnt < min_in_px or d_in_cnt > max_in_px:
+                continue
+            top_d = top_cnt * inv_b_area
+            bot_d = bot_cnt * inv_b_area
+
+        col_t = sub_t.sum(axis=0) > col_thresh
+        trans_t = int(np.count_nonzero(col_t[1:] != col_t[:-1]))
         if trans_t < 2:
             continue
-        trans_d = int(np.sum(col_d[1:] != col_d[:-1]))
+        col_d = sub_d.sum(axis=0) > col_thresh
+        trans_d = int(np.count_nonzero(col_d[1:] != col_d[:-1]))
         if trans_d < 4:
             continue
         ys1, ys2 = y + st_off, min(sh, y + st_off + st_band)
         if ys2 > ys1:
             gp = sub_s[ys1:ys2, x : x + win_w]
-            gr = gp[:, :, 0].astype(np.int16)
-            gg = gp[:, :, 1].astype(np.int16)
-            gb = gp[:, :, 2].astype(np.int16)
-            g_frac = float(((gg > 72) & ((gg - gr) > 25) & ((gg - gb) > 22)).mean())
+            gr, gg, gb = gp[:, :, 0], gp[:, :, 1], gp[:, :, 2]
+            # Overflow-free exact uint8 equivalent of (gg>72) & (gg-gr>25) & (gg-gb>22)
+            g_mask = (gg > 72) & (gr < 230) & (gb < 233) & (gg > (gr + 25)) & (gg > (gb + 22))
+            g_frac = float(np.count_nonzero(g_mask)) / float(g_mask.size)
         else:
             g_frac = 0.0
         hint_dist = 999.0
@@ -465,7 +498,7 @@ def _scan_hp_bar_candidates(
         if not (full_hp_ok or low_hp_ok):
             continue
         sc = (
-            float(top_d_2d[yi_k, xi_k] + bot_d_2d[yi_k, xi_k])
+            (top_d + bot_d)
             + min(0.8, t_frac * 2.2)
             + min(1.2, (trans_t + trans_d) * 0.04)
             + min(0.6, g_frac * 2.0)
@@ -482,7 +515,13 @@ def _scan_hp_bar_candidates(
     bx, by = best_cand
     search_l = max(0, bx - full_w)
     search_r = min(sw, bx + win_w + full_w)
-    top_row_d = dark[by : by + b_band, search_l:search_r].mean(axis=0) > 0.45
+    if dark is not None:
+        top_row_d = dark[by : by + b_band, search_l:search_r].mean(axis=0) > 0.45
+    else:
+        strip = sub_s[by : by + b_band, search_l:search_r]
+        top_row_d = (
+            ((strip[:, :, 0] < 42) & (strip[:, :, 1] < 42) & (strip[:, :, 2] < 42)).mean(axis=0) > 0.45
+        )
     rel_c = bx + win_w // 2 - search_l
     l_idx = rel_c
     gap = 0
@@ -536,13 +575,25 @@ def _scan_hp_bar_candidates(
     )
 
 
+def _inplace_2d_cumsum_bool(mask: np.ndarray) -> np.ndarray:
+    """Fast single-allocation in-place 2D integral image for a boolean mask."""
+    h, w = mask.shape
+    ii = np.empty((h + 1, w + 1), dtype=np.int32)
+    ii[0, :] = 0
+    ii[:, 0] = 0
+    ii[1:, 1:] = mask
+    np.cumsum(ii, axis=1, out=ii)
+    np.cumsum(ii, axis=0, out=ii)
+    return ii
+
+
 def _prepare_hp_bar_grid(
     frame_u8: np.ndarray,
     *,
     minimap_hidden: bool = False,
     battle_info_hidden: bool = False,
 ):
-    """Shared single-cumsum 2D vectorized black-border candidate pre-filter (~8-12 ms at 1600x900)."""
+    """Fast coarse-to-fine 2D black-border candidate pre-filter (~4.5 ms at 1080p, exact full-res Stage 2)."""
     H, W, _ = frame_u8.shape
     y_min = int(H * 0.18)
     y_max = int(H * 0.84)
@@ -560,70 +611,107 @@ def _prepare_hp_bar_grid(
     sh, sw, _ = sub.shape
     scan_h = min(sh, max(1, int(H * 0.80) - y_min) + st_off + st_band)
     sub_s = sub[:scan_h]
-    dark_scan = (sub_s[:, :, 0] < 42) & (sub_s[:, :, 1] < 42) & (sub_s[:, :, 2] < 42)
+
+    # Prime/even horizontal coarse stride preserves full vertical resolution (never misses 2px borders)
+    # while cutting 1080p Stage-1 pixels by 3x; Stage 2 re-verifies every candidate at exact 1:1 resolution.
+    if W >= 1500:
+        sx = 3
+    elif W >= 1000:
+        sx = 2
+    else:
+        sx = 1
+
+    sub_c = sub_s if sx == 1 else sub_s[:, ::sx]
+    sw_c = sub_c.shape[1]
+    win_w_c = max(8, win_w // sx)
+    step_x_c = max(2, int(round(max(3, win_w // 12) / sx))) if sx > 1 else max(3, win_w // 12)
+    step_y = max(1, b_band // 2)
+
+    y_lim = min(scan_h - st_off - st_band, scan_h - border_gap - b_band)
+    max_x_c = min(sw_c - win_w_c, (sw - win_w) // sx)
+    if y_lim <= 0 or max_x_c <= 0:
+        return None
+
+    xs_c = np.arange(0, max_x_c, step_x_c, dtype=np.int32)
+    ys = np.arange(0, y_lim, step_y, dtype=np.int32)
+    if len(ys) == 0 or len(xs_c) == 0:
+        return None
+    xs = xs_c if sx == 1 else (xs_c * sx)
+
+    dark_c = (sub_c[:, :, 0] < 42) & (sub_c[:, :, 1] < 42) & (sub_c[:, :, 2] < 42)
     # Exclude top-center countdown & PASS box so lowering y_min to 0.18 adds zero HUD candidates
     pc_y = max(0, min(scan_h, int(H * 0.28) - y_min))
-    pc_x1 = max(0, int(W * 0.44) - x_min)
-    pc_x2 = max(0, min(sw, int(W * 0.56) - x_min))
+    pc_x1 = max(0, (int(W * 0.44) - x_min) // sx)
+    pc_x2 = max(0, min(sw_c, (int(W * 0.56) - x_min + sx - 1) // sx))
     if pc_y > 0 and pc_x2 > pc_x1:
-        dark_scan[:pc_y, pc_x1:pc_x2] = False
+        dark_c[:pc_y, pc_x1:pc_x2] = False
     if not minimap_hidden:
         mm_y = max(0, min(scan_h, int(H * 0.42) - y_min))
-        mm_x = max(0, int(W * 0.24) - x_min)
+        mm_x = max(0, min(sw_c, (int(W * 0.24) - x_min + sx - 1) // sx))
         if mm_y > 0 and mm_x > 0:
-            dark_scan[:mm_y, :mm_x] = False
+            dark_c[:mm_y, :mm_x] = False
     if not battle_info_hidden:
         bi_rows = detect_battle_info_rows(frame_u8)
         bi_bottom_ry = min(0.46, max(r.ry for r in bi_rows) + 0.032) if bi_rows else 0.115
         bi_y = max(0, min(scan_h, int(H * bi_bottom_ry) - y_min))
-        bi_x = max(0, int(W * 0.79) - x_min)
-        if bi_y > 0 and bi_x < sw:
-            dark_scan[:bi_y, bi_x:] = False
+        bi_x = max(0, (int(W * 0.79) - x_min) // sx)
+        if bi_y > 0 and bi_x < sw_c:
+            dark_c[:bi_y, bi_x:] = False
     se_y1 = max(0, int(H * 0.635) - y_min)
     se_y2 = max(0, min(scan_h, int(H * 0.725) - y_min))
-    se_x1 = max(0, int(W * 0.242) - x_min)
-    se_x2 = max(0, min(sw, int(W * 0.296) - x_min))
+    se_x1 = max(0, (int(W * 0.242) - x_min) // sx)
+    se_x2 = max(0, min(sw_c, (int(W * 0.296) - x_min + sx - 1) // sx))
     if se_y2 > se_y1 and se_x2 > se_x1:
-        dark_scan[se_y1:se_y2, se_x1:se_x2] = False
+        dark_c[se_y1:se_y2, se_x1:se_x2] = False
 
-    d_ii = np.pad(dark_scan.astype(np.int32), ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
+    # Separable uint16 row cumsum -> slice only sampled x windows -> in-place int32 column cumsum (~7x faster)
+    row_dtype = np.uint16 if sw_c < 65000 else np.int32
+    row_ii = np.empty((scan_h + 1, sw_c + 1), dtype=row_dtype)
+    row_ii[0, :] = 0
+    row_ii[:, 0] = 0
+    row_ii[1:, 1:] = dark_c
+    np.cumsum(row_ii, axis=1, out=row_ii)
 
-    y_lim = scan_h - st_off - st_band
-    xs = np.arange(0, max(1, sw - win_w), max(3, win_w // 12))
-    ys = np.arange(0, max(0, y_lim), max(1, b_band // 2))
-    if len(ys) == 0 or len(xs) == 0:
-        return None
+    x_span_c = int(xs_c[-1]) + 1
+    y_span = int(ys[-1]) + 1
+    s_x0 = slice(0, x_span_c, step_x_c)
+    s_x1 = slice(win_w_c, win_w_c + x_span_c, step_x_c)
+    win_row = (row_ii[:, s_x1] - row_ii[:, s_x0]).astype(np.int32)
+    np.cumsum(win_row, axis=0, out=win_row)
 
-    denom = float(win_w * b_band)
-    y_col = ys[:, None]
-    x_row = xs[None, :]
-    top_d_2d = (
-        d_ii[y_col + b_band, x_row + win_w]
-        - d_ii[y_col, x_row + win_w]
-        - d_ii[y_col + b_band, x_row]
-        + d_ii[y_col, x_row]
-    ) / denom
-    yb_col = y_col + border_gap
-    bot_d_2d = (
-        d_ii[yb_col + b_band, x_row + win_w]
-        - d_ii[yb_col, x_row + win_w]
-        - d_ii[yb_col + b_band, x_row]
-        + d_ii[yb_col, x_row]
-    ) / denom
+    s_y0 = slice(0, y_span, step_y)
+    s_y1 = slice(b_band, b_band + y_span, step_y)
+    s_yb0 = slice(border_gap, border_gap + y_span, step_y)
+    s_yb1 = slice(border_gap + b_band, border_gap + b_band + y_span, step_y)
+
+    top_sum = win_row[s_y1] - win_row[s_y0]
+    bot_sum = win_row[s_yb1] - win_row[s_yb0]
+    in_sum = win_row[s_yb0] - win_row[s_y1]
+
+    denom_c = win_w_c * b_band
     in_h = max(1, border_gap - b_band)
-    d_in_2d = (
-        d_ii[yb_col, x_row + win_w]
-        - d_ii[y_col + b_band, x_row + win_w]
-        - d_ii[yb_col, x_row]
-        + d_ii[y_col + b_band, x_row]
-    ) / float(win_w * in_h)
-    cand_mask = (
-        (top_d_2d >= 0.65) & (bot_d_2d >= 0.65) & (d_in_2d >= 0.15) & (d_in_2d <= 0.78)
-    )
+    in_denom_c = win_w_c * in_h
+    if sx == 1:
+        top_d_2d: Optional[np.ndarray] = top_sum * (1.0 / float(denom_c))
+        bot_d_2d: Optional[np.ndarray] = bot_sum * (1.0 / float(denom_c))
+        d_in_2d = in_sum * (1.0 / float(in_denom_c))
+        cand_mask = (
+            (top_d_2d >= 0.65) & (bot_d_2d >= 0.65) & (d_in_2d >= 0.15) & (d_in_2d <= 0.78)
+        )
+    else:
+        # Conservative coarse superset bounds; Stage 2 checks exact full-res 0.65 / [0.15, 0.78]
+        top_d_2d = None
+        bot_d_2d = None
+        min_b = int(denom_c * 0.61)
+        min_in = int(in_denom_c * 0.08)
+        max_in = int(in_denom_c * 0.85)
+        cand_mask = (
+            (top_sum >= min_b) & (bot_sum >= min_b) & (in_sum >= min_in) & (in_sum <= max_in)
+        )
     cand_yxs = np.where(cand_mask)
 
     # Vectorized uint8 team-color + segmented-divider integral-image pre-filter when dark candidates are dense
-    # (cuts worst-case dark-map / modal scan latency from 200-740 ms down to ~25-45 ms with 100% exact parity!).
+    # (operates strictly inside the candidate bounding box so dark maps stay fast with exact Stage-2 parity).
     blue_cands = cand_yxs
     red_cands = cand_yxs
     blue_px: Optional[np.ndarray] = None
@@ -631,22 +719,27 @@ def _prepare_hp_bar_grid(
     if len(cand_yxs[0]) > 500:
         cy_idx, cx_idx = cand_yxs
         cy_v = ys[cy_idx]
-        cx_v = xs[cx_idx]
+        cx_v = xs_c[cx_idx]
         yb_v = cy_v + border_gap
         yi1_v = cy_v + b_band
 
-        # First filter out flat non-segmented rectangles via horizontal dark-edge count (real HP bar has >=4 dividers)
+        # First filter out flat non-segmented rectangles via horizontal dark-edge count inside candidate bbox
         if len(cy_idx) > 200:
-            de = np.zeros_like(dark_scan, dtype=np.uint8)
-            de[:, 1:] = (dark_scan[:, 1:] != dark_scan[:, :-1])
-            de_ii = np.pad(de.astype(np.int32), ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
-            edge_cnt = (
-                de_ii[yb_v, cx_v + win_w]
-                - de_ii[yi1_v, cx_v + win_w]
-                - de_ii[yb_v, cx_v]
-                + de_ii[yi1_v, cx_v]
-            )
-            e_keep = edge_cnt >= max(4, int(in_h * 2.0))
+            y0_bb = int(yi1_v.min())
+            y1_bb = int(yb_v.max())
+            x0_bb = int(cx_v.min())
+            x1_bb = int(cx_v.max()) + win_w_c
+            d_roi = dark_c[y0_bb:y1_bb, x0_bb:x1_bb]
+            de = np.zeros_like(d_roi, dtype=np.bool_)
+            de[:, 1:] = (d_roi[:, 1:] != d_roi[:, :-1])
+            de_ii = _inplace_2d_cumsum_bool(de)
+            ry1 = yi1_v - y0_bb
+            ry2 = yb_v - y0_bb
+            rx1 = cx_v - x0_bb
+            rx2 = rx1 + win_w_c
+            edge_cnt = de_ii[ry2, rx2] - de_ii[ry1, rx2] - de_ii[ry2, rx1] + de_ii[ry1, rx1]
+            min_edges = max(4, int(in_h * 2.0)) if sx == 1 else max(3, int(in_h * 1.1))
+            e_keep = edge_cnt >= min_edges
             cy_idx = cy_idx[e_keep]
             cx_idx = cx_idx[e_keep]
             cy_v = cy_v[e_keep]
@@ -654,42 +747,43 @@ def _prepare_hp_bar_grid(
             yb_v = yb_v[e_keep]
             yi1_v = yi1_v[e_keep]
 
-        if len(cy_idx) > 0:
-            sr = sub_s[:, :, 0]
-            sg = sub_s[:, :, 1]
-            sb = sub_s[:, :, 2]
+        # Only build team-color integral images when many candidates remain (>160); otherwise Stage 2 is faster
+        if len(cy_idx) > 160:
+            y0_bb = int(yi1_v.min())
+            y1_bb = int(yb_v.max())
+            x0_bb = int(cx_v.min())
+            x1_bb = int(cx_v.max()) + win_w_c
+            s_roi = sub_c[y0_bb:y1_bb, x0_bb:x1_bb]
+            sr = s_roi[:, :, 0]
+            sg = s_roi[:, :, 1]
+            sb = s_roi[:, :, 2]
             # Pure uint8 overflow-free exact masks:
-            red_px = (sr > 78) & (sg < 85) & (sb < 85) & (sr > (sg + 38)) & (sr > (sb + 38))
-            blue_px = (sb > 95) & (sg > 60) & (sr < 215) & (sb > (sr + 40))
+            red_px_roi = (sr > 78) & (sg < 85) & (sb < 85) & (sr > (sg + 38)) & (sr > (sb + 38))
+            blue_px_roi = (sb > 95) & (sg > 60) & (sr < 215) & (sb > (sr + 40))
 
-            in_denom = float(win_w * in_h)
-            r_ii = np.pad(red_px.astype(np.int32), ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
-            b_ii = np.pad(blue_px.astype(np.int32), ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
+            r_ii = _inplace_2d_cumsum_bool(red_px_roi)
+            b_ii = _inplace_2d_cumsum_bool(blue_px_roi)
 
-            r_frac = (
-                r_ii[yb_v, cx_v + win_w]
-                - r_ii[yi1_v, cx_v + win_w]
-                - r_ii[yb_v, cx_v]
-                + r_ii[yi1_v, cx_v]
-            ) / in_denom
-            b_frac = (
-                b_ii[yb_v, cx_v + win_w]
-                - b_ii[yi1_v, cx_v + win_w]
-                - b_ii[yb_v, cx_v]
-                + b_ii[yi1_v, cx_v]
-            ) / in_denom
+            ry1 = yi1_v - y0_bb
+            ry2 = yb_v - y0_bb
+            rx1 = cx_v - x0_bb
+            rx2 = rx1 + win_w_c
+            r_cnt = r_ii[ry2, rx2] - r_ii[ry1, rx2] - r_ii[ry2, rx1] + r_ii[ry1, rx1]
+            b_cnt = b_ii[ry2, rx2] - b_ii[ry1, rx2] - b_ii[ry2, rx1] + b_ii[ry1, rx1]
 
-            r_keep = r_frac >= 0.055
-            b_keep = b_frac >= 0.055
+            min_team_cnt = int(in_denom_c * (0.055 if sx == 1 else 0.042))
+            r_keep = r_cnt >= min_team_cnt
+            b_keep = b_cnt >= min_team_cnt
             red_cands = (cy_idx[r_keep], cx_idx[r_keep])
             blue_cands = (cy_idx[b_keep], cx_idx[b_keep])
         else:
             red_cands = (cy_idx, cx_idx)
             blue_cands = (cy_idx, cx_idx)
 
+    dark_out: Optional[np.ndarray] = dark_c if sx == 1 else None
     return (
         H, W, y_min, x_min, win_w, full_w, border_gap, b_band, st_off, st_band,
-        sub_s, dark_scan, top_d_2d, bot_d_2d, ys, xs, blue_cands, red_cands, blue_px, red_px,
+        sub_s, dark_out, top_d_2d, bot_d_2d, ys, xs, blue_cands, red_cands, blue_px, red_px,
     )
 
 

@@ -454,3 +454,59 @@ def test_autofarmer_skips_analyze_rois_outside_battle_and_skips_terrain_in_snipe
     farmer._analyze_battle_frame(lobby_u8)
     assert len(roi_calls) >= 1
     assert all(flag is True for flag in roi_calls)
+
+
+# =============================================================================
+# 6. Fast Coarse-to-Fine In-World HP Bar Detector (`detect_inworld_hp_bars_both`)
+# =============================================================================
+
+
+def test_fast_inworld_hp_bars_both_accuracy_dark_cave_and_speed():
+    from tnt_calc.hud_detectors import detect_inworld_hp_bars_both
+
+    def _draw_hp_bar(frame: np.ndarray, cx_frac: float, cy_frac: float, team: str, hp_frac: float) -> None:
+        H, W, _ = frame.shape
+        full_w = int(round(W * 0.096))
+        border_gap = int(round(H * 0.0145))
+        b_band = int(round(H * 0.0033))
+        st_off = int(round(H * 0.021))
+        st_band = int(round(H * 0.0055))
+        div_px = max(2, int(round(W * 0.0018)))
+        x0 = int(round(W * cx_frac)) - full_w // 2
+        y0 = int(round(H * cy_frac)) - border_gap // 2
+        frame[y0 : y0 + b_band, x0 : x0 + full_w] = (15, 15, 15)
+        frame[y0 + border_gap : y0 + border_gap + b_band, x0 : x0 + full_w] = (15, 15, 15)
+        yi1, yi2 = y0 + b_band, y0 + border_gap
+        frame[yi1:yi2, x0 : x0 + full_w] = (28, 28, 28)
+        fill_w = int(round(full_w * hp_frac))
+        color = (220, 40, 40) if team == "red" else (45, 145, 240)
+        frame[yi1:yi2, x0 : x0 + fill_w] = color
+        seg_w = max(8, full_w // 12)
+        for sx in range(0, full_w, seg_w):
+            frame[yi1:yi2, x0 + sx : x0 + min(full_w, sx + div_px)] = (12, 12, 12)
+        frame[y0 + st_off : y0 + st_off + st_band, x0 : x0 + full_w] = (50, 210, 60)
+
+    rng = np.random.default_rng(7)
+    for (H, W) in ((720, 1280), (1080, 1920)):
+        frame = rng.integers(80, 220, size=(H, W, 3), dtype=np.uint8)
+        _draw_hp_bar(frame, 0.35, 0.55, "blue", hp_frac=0.28)
+        _draw_hp_bar(frame, 0.68, 0.48, "red", hp_frac=1.0)
+        blue_bar, red_bar = detect_inworld_hp_bars_both(frame)
+        assert blue_bar is not None and abs(blue_bar.bar_rx - 0.35) < 0.015 and abs(blue_bar.bar_ry - 0.55) < 0.015
+        assert red_bar is not None and abs(red_bar.bar_rx - 0.68) < 0.015 and abs(red_bar.bar_ry - 0.48) < 0.015
+
+        # Dense dark-cave stress frame (>500 coarse candidates) must still lock the real HP bar cleanly
+        cave = np.full((H, W, 3), 20, dtype=np.uint8)
+        cave[::3, ::2] = 120
+        _draw_hp_bar(cave, 0.52, 0.60, "red", hp_frac=0.85)
+        _, red_cave = detect_inworld_hp_bars_both(cave)
+        assert red_cave is not None and abs(red_cave.bar_rx - 0.52) < 0.030 and abs(red_cave.bar_ry - 0.60) < 0.015
+
+    # Speed sanity check on 1080p frame
+    f1080 = rng.integers(80, 220, size=(1080, 1920, 3), dtype=np.uint8)
+    detect_inworld_hp_bars_both(f1080)
+    t0 = time.perf_counter()
+    for _ in range(3):
+        detect_inworld_hp_bars_both(f1080)
+    avg_ms = (time.perf_counter() - t0) * 1000.0 / 3.0
+    assert avg_ms < 25.0, f"1080p detect_inworld_hp_bars_both unexpectedly slow: {avg_ms:.1f}ms"

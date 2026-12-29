@@ -1,15 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""Lean PyInstaller spec for TNT Ballistics Calculator (single-file Windows .exe).
+"""Lean PyInstaller spec for TNT Ballistics Calculator (portable Windows --onedir folder).
 
 Supports two build flavors from the same spec:
-- Default (`TNT_PURE_RELEASE` unset): full developer build -> `TNT弹道计算器.exe`
-- Pure redistribution (`TNT_PURE_RELEASE=1`): stripped build (no match recording, no debug screenshots/logs) -> `TNT弹道计算器_纯净版.exe`
+- Default (`TNT_PURE_RELEASE` unset): full build -> `dist/TNT弹道计算器/TNT弹道计算器.exe` (+ `_internal/`)
+- Pure redistribution (`TNT_PURE_RELEASE=1`): stripped build (no match recording, no debug screenshots/logs) -> `dist/TNT弹道计算器_纯净版/TNT弹道计算器_纯净版.exe` (+ `_internal/`)
 """
 
 import os
 from pathlib import Path
 
-from PyInstaller.building.api import EXE, PYZ
+from PyInstaller.building.api import COLLECT, EXE, PYZ
 from PyInstaller.building.build_main import Analysis
 
 PURE_RELEASE = os.environ.get("TNT_PURE_RELEASE", "").strip().lower() in ("1", "true", "yes", "on")
@@ -129,16 +129,13 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name=APP_EXE_NAME,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -146,4 +143,14 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon="assets/app_icon.ico",
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name=APP_EXE_NAME,
 )
