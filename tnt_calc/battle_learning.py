@@ -36,7 +36,7 @@ import numpy as np
 
 from .hud_detectors import detect_battle_info_rows
 from .physics import PhysicsParams, position_at, velocity_at
-from .vision import DotCandidate, FrameDetection
+from .vision import DotCandidate, FrameDetection, detect_overhead_ceiling
 
 # Empirically fitted Q7 TNT Flight Skill physics (6 live flights, 36°..80°, wind -8.9..+9.5):
 # - Wind-immune (`wind_accel = 0.0`)
@@ -132,6 +132,7 @@ class ShotOutcomeSnapshot:
     hit_patch_solid_ratio: Optional[float]
     map_fingerprint: str = ""
     flight_expected_norm: Optional[Tuple[float, float]] = None
+    enemy_hp_source: str = ""
 
 
 @dataclass
@@ -279,10 +280,11 @@ def read_top_hud_hp_ratios(frame: Optional[np.ndarray]) -> Optional[Tuple[float,
         f_abv = _active_fill_mask(abv)
         bar_frac = float((f_bar.mean(axis=0) >= 0.35).mean())
         abv_frac = float((f_abv.mean(axis=0) >= 0.35).mean())
-        # Reject uniform green/red backgrounds where the nameplate strip above is equally filled
-        if abv_frac >= 0.45:
-            return None
         diff = float(np.abs(sub.astype(np.float32).mean(axis=(0, 1)) - abv.astype(np.float32).mean(axis=(0, 1))).mean())
+        # Reject uniform green/red backgrounds where the nameplate strip above is equally filled AND has
+        # virtually no color/luminance step against the HP bar (still allows crisp HP bars over green forest canopies!)
+        if abv_frac >= 0.55 and diff < 12.0:
+            return None
         if bar_frac >= 0.04 and diff >= 8.0:
             any_real_bar = True
         vals.append(round(bar_frac, 4))
@@ -292,26 +294,33 @@ def read_top_hud_hp_ratios(frame: Optional[np.ndarray]) -> Optional[Tuple[float,
     return (vals[0], vals[1])
 
 
-def read_enemy_hp_ratio(frame: Optional[np.ndarray], match_team: str) -> Optional[float]:
-    """Read total enemy team HP bar ratio (prefers fixed Top-Center HUD bars, falls back to BattleInfo)."""
+def read_enemy_hp_ratio_with_source(frame: Optional[np.ndarray], match_team: str) -> Tuple[Optional[float], str]:
+    """Read `(enemy_hp_ratio, source_tag)` (`'top_hud'` or `'battle_info'`) so cross-turn HP comparisons
+    NEVER subtract incompatible HUD bar scales!"""
     if frame is None or match_team not in ("red", "blue"):
-        return None
+        return (None, "")
     top_hp = read_top_hud_hp_ratios(frame)
     if top_hp is not None:
         blue_hp, red_hp = top_hp
-        return red_hp if match_team == "blue" else blue_hp
+        return (red_hp if match_team == "blue" else blue_hp, "top_hud")
 
     enemy_team = "blue" if match_team == "red" else "red"
     try:
         rows = detect_battle_info_rows(frame)
     except Exception:
-        return None
+        return (None, "")
     enemy_rows = [r for i, r in enumerate(rows) if i > 0 and r.team == enemy_team]
     if not enemy_rows:
         enemy_rows = [r for r in rows if r.team == enemy_team]
     if not enemy_rows:
-        return None
-    return round(float(sum(max(0.0, float(r.hp_green_frac)) for r in enemy_rows)), 4)
+        return (None, "")
+    return (round(float(sum(max(0.0, float(r.hp_green_frac)) for r in enemy_rows)), 4), "battle_info")
+
+
+def read_enemy_hp_ratio(frame: Optional[np.ndarray], match_team: str) -> Optional[float]:
+    """Read total enemy team HP bar ratio (prefers fixed Top-Center HUD bars, falls back to BattleInfo)."""
+    val, _ = read_enemy_hp_ratio_with_source(frame, match_team)
+    return val
 
 
 class BattleMemoryStore:
@@ -470,16 +479,20 @@ def evaluate_previous_shot(
             msg = f"✈ 上回合飞行着陆核验完成（落点归一化偏差 {err_norm:.3f}）"
         return ShotEvaluationResult(outcome="flight_landed", summary=msg)
 
-    # 2. Combat shot HP delta check
-    cur_enemy_hp = read_enemy_hp_ratio(cur_frame, match_team)
+    # 2. Combat shot HP delta check (strictly compare matching HUD sources!)
+    cur_enemy_hp, cur_hp_src = read_enemy_hp_ratio_with_source(cur_frame, match_team)
     prev_enemy_hp = last_shot.enemy_hp_before
+    prev_hp_src = str(getattr(last_shot, "enemy_hp_source", "") or "")
     if cur_enemy_hp is None or prev_enemy_hp is None or prev_enemy_hp <= 0.005:
+        return ShotEvaluationResult(outcome="unknown")
+    if prev_hp_src and cur_hp_src and prev_hp_src != cur_hp_src:
         return ShotEvaluationResult(outcome="unknown")
 
     hp_drop = round(float(prev_enemy_hp - cur_enemy_hp), 4)
     if hp_drop >= 0.012 or (prev_enemy_hp > 0.01 and cur_enemy_hp <= 0.002):
         match_memory["shots_evaluated"] = int(match_memory.get("shots_evaluated", 0)) + 1
         match_memory["shots_hit"] = int(match_memory.get("shots_hit", 0)) + 1
+        match_memory["consec_zero_dmg_digs"] = 0
         return ShotEvaluationResult(
             outcome="hit",
             hp_drop=hp_drop,
@@ -488,63 +501,111 @@ def evaluate_previous_shot(
 
     # Enemy HP INCREASED significantly (e.g. Medkit / pet heal): do NOT misclassify as invisible obstacle!
     if hp_drop <= -0.020:
+        match_memory["consec_zero_dmg_digs"] = 0
         return ShotEvaluationResult(
             outcome="enemy_healed",
             hp_drop=hp_drop,
             summary=f"ℹ 敌方上回合血量回升 {-hp_drop * 100:.1f}%（疑似加血/吸血），不计入空炮黑名单",
         )
 
-    # Zero enemy damage (`-0.020 < hp_drop < 0.008`): diagnose indestructible obstacle vs invisible obstacle!
+    # Zero enemy damage (`-0.020 < hp_drop < 0.008`): diagnose indestructible obstacle vs ineffective dig vs invisible obstacle!
     if hp_drop < 0.008:
         match_memory["shots_evaluated"] = int(match_memory.get("shots_evaluated", 0)) + 1
 
         # Case A: Previous shot was a dig/breach shot hitting a known obstacle point
-        if last_shot.was_dig_shot and last_shot.hit_point_norm is not None and last_shot.hit_patch_solid_ratio is not None:
-            cur_solid = measure_solid_ratio_at_norm(cur_det, last_shot.hit_point_norm, radius_px=6)
-            if (
-                cur_solid is not None
-                and cur_solid >= 0.42
-                and cur_solid >= float(last_shot.hit_patch_solid_ratio) - 0.12
-            ):
-                zone = IndestructibleZone(
-                    nx=float(last_shot.hit_point_norm[0]),
-                    ny=float(last_shot.hit_point_norm[1]),
-                    radius=0.058,
-                    confirmations=1,
-                    last_seen_ts=time.time(),
+        if last_shot.was_dig_shot:
+            if last_shot.hit_point_norm is not None and last_shot.hit_patch_solid_ratio is not None:
+                cur_solid = measure_solid_ratio_at_norm(cur_det, last_shot.hit_point_norm, radius_px=6)
+                if (
+                    cur_solid is not None
+                    and cur_solid >= 0.42
+                    and cur_solid >= float(last_shot.hit_patch_solid_ratio) - 0.12
+                ):
+                    match_memory["consec_zero_dmg_digs"] = 0
+                    zone = IndestructibleZone(
+                        nx=float(last_shot.hit_point_norm[0]),
+                        ny=float(last_shot.hit_point_norm[1]),
+                        radius=0.058,
+                        confirmations=1,
+                        last_seen_ts=time.time(),
+                    )
+                    zones: List[IndestructibleZone] = match_memory.setdefault("indestructible_zones", [])
+                    if not any(z.contains_norm(zone.nx, zone.ny, pad=0.01) for z in zones):
+                        zones.append(zone)
+                    if memory_store is not None and last_shot.map_fingerprint:
+                        memory_store.record_indestructible_zone(last_shot.map_fingerprint, zone)
+                    return ShotEvaluationResult(
+                        outcome="indestructible_detected",
+                        hp_drop=hp_drop,
+                        new_zone=zone,
+                        summary=(
+                            f"🛡 检测到不可破坏障碍物！上回合破障弹撞击点 ({zone.nx:.2f},{zone.ny:.2f}) "
+                            f"掩体几乎未损毁（实心率 {last_shot.hit_patch_solid_ratio:.2f}→{cur_solid:.2f}）且敌方 0 掉血，"
+                            "已标记为无敌区，后续禁止继续傻轰 22，优先绕角或飞行脱困"
+                        ),
+                    )
+
+            # Consecutive zero-damage dig escalation: if 2+ consecutive dig turns from the same spot
+            # deal 0 enemy damage, blacklist this blocked angle band so the AI switches angle or uses Flight
+            # instead of hammering an unbreachable thick wall 4 turns in a row!
+            consec = int(match_memory.get("consec_zero_dmg_digs", 0)) + 1
+            match_memory["consec_zero_dmg_digs"] = consec
+            if consec >= 2 and last_shot.self_xy_norm is not None:
+                band = BlockedAngleBand(
+                    angle_deg=float(last_shot.angle_deg),
+                    half_width_deg=6.5,
+                    facing_sign=int(last_shot.facing_sign),
+                    self_nx=float(last_shot.self_xy_norm[0]),
+                    self_ny=float(last_shot.self_xy_norm[1]),
+                    misses=consec,
                 )
-                zones: List[IndestructibleZone] = match_memory.setdefault("indestructible_zones", [])
-                if not any(z.contains_norm(zone.nx, zone.ny, pad=0.01) for z in zones):
-                    zones.append(zone)
-                if memory_store is not None and last_shot.map_fingerprint:
-                    memory_store.record_indestructible_zone(last_shot.map_fingerprint, zone)
+                bands: List[BlockedAngleBand] = match_memory.setdefault("blocked_angle_bands", [])
+                merged = False
+                for b in bands:
+                    if b.matches(band.angle_deg, band.facing_sign, band.self_nx, band.self_ny):
+                        b.misses += 1
+                        b.half_width_deg = min(10.0, b.half_width_deg + 2.0)
+                        merged = True
+                        break
+                if not merged:
+                    bands.append(band)
                 return ShotEvaluationResult(
-                    outcome="indestructible_detected",
+                    outcome="dig_ineffective",
                     hp_drop=hp_drop,
-                    new_zone=zone,
+                    new_band=band,
                     summary=(
-                        f"🛡 检测到不可破坏障碍物！上回合破障弹撞击点 ({zone.nx:.2f},{zone.ny:.2f}) "
-                        f"掩体几乎未损毁（实心率 {last_shot.hit_patch_solid_ratio:.2f}→{cur_solid:.2f}）且敌方 0 掉血，"
-                        "已标记为无敌区，后续禁止继续傻轰 22，优先绕角或飞行脱困"
+                        f"⚠ 连续 {consec} 回合破障弹（{last_shot.angle_deg:.0f}°）均造成 0 伤害，疑似过厚/难穿障碍，"
+                        f"已暂避 {band.angle_deg:.0f}°±{band.half_width_deg:.0f}° 角度带以切换绕角或飞行脱困"
                     ),
                 )
 
         # Case B: Allegedly unobstructed shot (or ultimate) yielded 0 damage -> blacklist angle band at this spot!
         if (not last_shot.was_dig_shot) and last_shot.self_xy_norm is not None:
+            match_memory["consec_zero_dmg_digs"] = 0
+            # On non-ceiling maps, a low/mid shot (`<= 64°`) hitting a near-muzzle wall/hub (e.g. FerrisWheel rim
+            # or UFO hub) physically blocks LOWER angles too: bias the band downward `[angle-10°, angle+7°]`
+            # so the next turn climbs OVER the wall instead of ducking lower into it!
+            has_ceil = bool(detect_overhead_ceiling(cur_det)[0]) if cur_det.terrain_mask is not None else False
+            if float(last_shot.angle_deg) <= 64.0 and not has_ceil:
+                band_center = max(10.0, float(last_shot.angle_deg) - 1.5)
+                band_hw = 8.5
+            else:
+                band_center = float(last_shot.angle_deg)
+                band_hw = 4.5
             band = BlockedAngleBand(
-                angle_deg=float(last_shot.angle_deg),
-                half_width_deg=4.5,
+                angle_deg=band_center,
+                half_width_deg=band_hw,
                 facing_sign=int(last_shot.facing_sign),
                 self_nx=float(last_shot.self_xy_norm[0]),
                 self_ny=float(last_shot.self_xy_norm[1]),
                 misses=1,
             )
-            bands: List[BlockedAngleBand] = match_memory.setdefault("blocked_angle_bands", [])
+            bands = match_memory.setdefault("blocked_angle_bands", [])
             merged = False
             for b in bands:
-                if b.matches(band.angle_deg, band.facing_sign, band.self_nx, band.self_ny):
+                if b.matches(float(last_shot.angle_deg), band.facing_sign, band.self_nx, band.self_ny):
                     b.misses += 1
-                    b.half_width_deg = min(8.0, b.half_width_deg + 1.5)
+                    b.half_width_deg = min(12.0, b.half_width_deg + 2.5)
                     merged = True
                     break
             if not merged:

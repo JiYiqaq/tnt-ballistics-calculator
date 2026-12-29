@@ -3943,8 +3943,17 @@ def apply_inworld_hp_fusion(
     if inworld_blue is None and inworld_red is None:
         return det
 
+    # Cross-team overlap deduplication (guards direct callers passing overlapping blue & red HP bars)
+    if inworld_blue is not None and inworld_red is not None:
+        if float(np.hypot(inworld_blue.body_rx - inworld_red.body_rx, inworld_blue.body_ry - inworld_red.body_ry)) < 0.055:
+            if inworld_blue.score >= inworld_red.score:
+                inworld_red = None
+            else:
+                inworld_blue = None
+
     blues = list(det.blue_dots)
     reds = list(det.red_dots)
+    iw_enemy_raw = inworld_red if self_team == "blue" else inworld_blue
     if det.box_rect is not None:
         bx1_o, by1_o, bx2_o, by2_o = det.box_rect
         bw_o = max(1.0, bx2_o - bx1_o)
@@ -3955,6 +3964,9 @@ def apply_inworld_hp_fusion(
         for iw_bar, team_dots in ((inworld_blue, blues), (inworld_red, reds)):
             if iw_bar is None:
                 continue
+            is_enemy_bar = iw_bar is iw_enemy_raw
+            # Require stronger score for enemy in-world bar when inserting synthetic dots (rejects faint blue/red pets & scenery!)
+            min_synth_score = 3.35 if is_enemy_bar else 3.20
             proj_x = bx1_o + iw_bar.body_rx * bw_o
             proj_y = by1_o + min(1.0, iw_bar.body_ry + 0.055) * bh_o
             if team_dots:
@@ -3968,7 +3980,7 @@ def apply_inworld_hp_fusion(
                     team_dots.sort(key=lambda d: -(d.score + (3.0 if d is anchor_d else 0.0)))
                     if not det.inworld_fusion_source:
                         det.inworld_fusion_source = "inworld_anchor"
-                elif iw_bar.score >= 3.2 and box_aspect_valid:
+                elif iw_bar.score >= min_synth_score and box_aspect_valid:
                     # Only prepend a synthesized in-world dot ahead of existing minimap dots when `box_rect`
                     # has a valid 16:9 viewport aspect AND no strong real ringed dot (`score>=6.5, rr>=0.60`
                     # inside `box_rect`, or unmistakable crisp player dot `score>=7.8, rr>=0.85` anywhere on map)
@@ -3984,7 +3996,7 @@ def apply_inworld_hp_fusion(
                         team_dots.insert(0, DotCandidate(x=proj_x, y=proj_y, score=9.5, ring_ratio=0.75))
                         if not det.inworld_fusion_source:
                             det.inworld_fusion_source = "inworld_anchor"
-            elif box_aspect_valid:
+            elif box_aspect_valid and (not is_enemy_bar or iw_bar.score >= min_synth_score):
                 team_dots.append(DotCandidate(x=proj_x, y=proj_y, score=6.4, ring_ratio=0.75))
                 if not det.inworld_fusion_source:
                     det.inworld_fusion_source = "inworld_anchor"
@@ -4030,6 +4042,20 @@ def apply_inworld_hp_fusion(
 
     iw_self = inworld_blue if self_team == "blue" else inworld_red
     iw_enemy = inworld_red if self_team == "blue" else inworld_blue
+    # Guard against off-screen enemies falsely triggering an in-world enemy bar on our viewport
+    enemy_clearly_offscreen = False
+    if det.enemy_dot is not None and det.box_rect is not None:
+        bx1_c, by1_c, bx2_c, by2_c = det.box_rect
+        bw_c = max(1.0, bx2_c - bx1_c)
+        if (
+            det.enemy_dot.ring_ratio >= 0.75
+            and det.enemy_dot.score >= 7.5
+            and (det.enemy_dot.x < bx1_c - 0.22 * bw_c or det.enemy_dot.x > bx2_c + 0.22 * bw_c)
+        ):
+            enemy_clearly_offscreen = True
+    if enemy_clearly_offscreen or (iw_enemy is not None and iw_enemy.score < 3.35 and (det.dx is None or det.dx >= 4.5)):
+        iw_enemy = None
+
     det.inworld_self_norm = (iw_self.body_rx, iw_self.body_ry) if iw_self is not None else None
     det.inworld_enemy_norm = (iw_enemy.body_rx, iw_enemy.body_ry) if iw_enemy is not None else None
     if iw_self is not None and iw_enemy is not None:
@@ -4042,7 +4068,17 @@ def apply_inworld_hp_fusion(
         dy_iw = (iw_self.body_ry - iw_enemy.body_ry) * (max(1.0, units_per_screen) / va)
         facing_iw = 1 if (iw_enemy.body_rx >= iw_self.body_rx) else -1
         hud_clipped = (iw_self.span_ratio < 0.72) or (iw_enemy.span_ratio < 0.72)
-        if dx_iw >= 0.15:
+        # Never let a weak in-world enemy bar collapse a strong minimap distance (>= 5.5u) to close range (< 3.0u)
+        strong_mm_far = (
+            det.dx is not None
+            and det.dx >= 5.5
+            and det.enemy_dot is not None
+            and det.enemy_dot.ring_ratio >= 0.75
+            and det.enemy_dot.score >= 7.5
+            and dx_iw < 3.0
+            and (iw_self.score < 3.5 or iw_enemy.score < 3.5)
+        )
+        if dx_iw >= 0.15 and not strong_mm_far:
             if hud_clipped and det.dx is not None and abs(dx_iw - det.dx) > 0.45:
                 det.dy = dy_iw
                 det.inworld_fusion_source = "inworld_hybrid"
@@ -4159,16 +4195,21 @@ def analyze_battle_frame(
         scene_cls=scene_cls,
         roi_h_frac=MINIMAP_ROI[3] - MINIMAP_ROI[1],
     )
-    # Conditional tall-minimap fallback (e.g. Lotus Lantern extending to y≈0.331):
-    # only invoked when box_rect is missing OR the minimap bottom edge is flush with the 0.31 crop cut!
+    # Conditional tall-minimap fallback (e.g. Lotus Lantern / CastleWalls extending to y≈0.335):
+    # invoked when box_rect is missing OR the minimap bottom edge is flush with the 0.31 crop cut AND
+    # any player dot is missing, weak (`ring_ratio < 0.65` / `score < 7.0`), or suspiciously close (`dx < 2.2`)!
     mm_h_std = mm_rgb.shape[0]
-    maybe_tall_cropped = (
-        det.box_rect is None
-        or (
-            (det.self_dot is None or det.enemy_dot is None)
-            and (det.minimap_bounds is None or det.minimap_bounds[3] >= mm_h_std - 10)
-        )
+    bottom_flush = det.minimap_bounds is None or det.minimap_bounds[3] >= mm_h_std - 10
+    weak_or_missing_dot = (
+        det.self_dot is None
+        or det.enemy_dot is None
+        or det.self_dot.ring_ratio < 0.65
+        or det.enemy_dot.ring_ratio < 0.65
+        or det.self_dot.score < 7.0
+        or det.enemy_dot.score < 7.0
+        or (det.dx is not None and det.dx < 2.2 and det.inworld_fusion_source != "inworld_both")
     )
+    maybe_tall_cropped = det.box_rect is None or (bottom_flush and weak_or_missing_dot)
     if maybe_tall_cropped:
         ty1, ty2 = int(H * TALL_MINIMAP_ROI[1]), int(H * TALL_MINIMAP_ROI[3])
         tx1, tx2 = int(W * TALL_MINIMAP_ROI[0]), int(W * TALL_MINIMAP_ROI[2])
@@ -4185,9 +4226,16 @@ def analyze_battle_frame(
             scene_cls=scene_cls,
             roi_h_frac=TALL_MINIMAP_ROI[3] - TALL_MINIMAP_ROI[1],
         )
-        std_score = (2 if det.box_rect is not None else 0) + (1 if det.self_dot is not None else 0) + (1 if det.enemy_dot is not None else 0)
-        tall_score = (2 if det_tall.box_rect is not None else 0) + (1 if det_tall.self_dot is not None else 0) + (1 if det_tall.enemy_dot is not None else 0)
-        if tall_score > std_score:
+
+        def _dot_q(d_obj: Optional[DotCandidate]) -> float:
+            if d_obj is None:
+                return 0.0
+            return 1.0 + 0.6 * float(d_obj.ring_ratio) + 0.05 * min(12.0, float(d_obj.score))
+
+        std_score = (2.0 if det.box_rect is not None else 0.0) + _dot_q(det.self_dot) + _dot_q(det.enemy_dot)
+        tall_bezel_bonus = 0.35 if (det_tall.minimap_bounds is not None and det_tall.minimap_bounds[3] < mm_tall.shape[0] - 6) else 0.0
+        tall_score = (2.0 if det_tall.box_rect is not None else 0.0) + _dot_q(det_tall.self_dot) + _dot_q(det_tall.enemy_dot) + tall_bezel_bonus
+        if tall_score > std_score + 0.15:
             det_tall.used_tall_minimap = True
             det = det_tall
             mm_rgb = mm_tall

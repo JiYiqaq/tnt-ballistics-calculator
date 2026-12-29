@@ -735,6 +735,14 @@ def detect_inworld_hp_bars_both(
         st_off=st_off, st_band=st_band, top_d_2d=top_d_2d, bot_d_2d=bot_d_2d,
         ys=ys, xs=xs, minimap_hint=red_hint, team_px=red_px,
     )
+    # Cross-team overlap deduplication: two players cannot occupy the exact same character HP bar;
+    # when red & blue match the same character sprite (e.g. blue bar + red pet/border), keep ONLY the stronger!
+    if blue_bar is not None and red_bar is not None:
+        if float(np.hypot(blue_bar.body_rx - red_bar.body_rx, blue_bar.body_ry - red_bar.body_ry)) < 0.055:
+            if blue_bar.score >= red_bar.score:
+                red_bar = None
+            else:
+                blue_bar = None
     return (blue_bar, red_bar)
 
 

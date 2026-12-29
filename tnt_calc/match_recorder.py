@@ -432,9 +432,14 @@ def _scan_power_bar_patch(pb: np.ndarray, *, strict_red_tick: bool = False) -> T
 
     # 2a. Real game persistent last-shot translucent crimson bar from 0 -> F_last (RGB ~ [146, 48, 45]).
     # Over bright blue sky, B rises to ~89 so `r - b` narrows to ~42-55 while `r - g` stays >= 70;
-    # using `(r - g) > 46` & `(r - b) > 32` + `gap <= 7` bridges major ticks cleanly without false breaks!
-    # While actively charging (gold bar covers [0..gold_last_on]), probe just past the gold leading edge.
-    crimson_col = ((r > 100) & ((r - g) > 46) & ((r - b) > 32) & (g < 95)).mean(axis=0) > 0.36
+    # requiring BOTH upper and lower halves to carry crimson fill rejects red map scenery (e.g. ChineseKnot)
+    # bleeding through ONLY the lower half of the empty translucent power bar while keeping 100% of real fills!
+    crim_mask = (r > 100) & ((r - g) > 46) & ((r - b) > 32) & (g < 95)
+    if pb.shape[0] >= 6:
+        mh_c = pb.shape[0] // 2
+        crimson_col = (crim_mask[:mh_c, :].mean(axis=0) > 0.30) & (crim_mask[mh_c:, :].mean(axis=0) > 0.30)
+    else:
+        crimson_col = crim_mask.mean(axis=0) > 0.45
     power_mark: Optional[float] = None
     scan_start = 0 if gold_last_on < 0 else min(bar_w - 1, gold_last_on + 2)
     probe_end = min(bar_w, scan_start + max(start_zone, 8))

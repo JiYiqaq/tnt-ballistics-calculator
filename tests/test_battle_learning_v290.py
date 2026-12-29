@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+import pytest
 
 from tnt_calc.auto_farm import AutoFarmStats
 from tnt_calc.ballistic_ai import (
@@ -1116,3 +1117,244 @@ def test_tight_clearance_clean_tier2_and_descending_self_blast_and_oob_cap_v2100
     obs_oob = check_trajectory_obstruction(det_gap, sol_oob, 8.0, 0.0, 0.0, params, num_points=160)
     assert obs_oob.out_of_bounds is True
     assert obs_oob.solid_distance_units < 60.0
+
+
+def test_v2120_power_bar_red_bg_immunity_and_calibrator_physical_bounds():
+    """Verify v2.12.0 Fix 4:
+    1. Red map cloth bleeding through ONLY the lower half of the empty translucent power bar
+       (e.g. ChineseKnot 77..84%) never extends `power_mark` past the real full-height crimson fill (76%).
+    2. `PowerChargeCalibrator` keeps `offset_ms >= 20ms`, caps single-shot offset steps to `<= 45ms`,
+       and rejects `> 6.5` force outlier jumps once warmed up (`samples >= 5`).
+    """
+    from tnt_calc.match_recorder import _scan_power_bar_patch
+
+    pb = np.full((38, 800, 3), (85, 92, 96), dtype=np.uint8)
+    # Real translucent crimson last-shot bar from 0..76% across BOTH upper & lower halves
+    fill_end = int(round(0.76 * 799))
+    pb[:, : fill_end + 1] = (160, 35, 36)
+    # Red ChineseKnot cloth bleeding ONLY through lower half from 77..86% while upper half stays neutral grey
+    pb[20:, fill_end + 1 : int(round(0.86 * 799))] = (155, 28, 34)
+    pf, pm = _scan_power_bar_patch(pb, strict_red_tick=True)
+    assert pf == 0.0
+    assert pm is not None and 75.0 <= pm <= 77.0
+
+    # Calibrator physical bounds & outlier immunity
+    cal = PowerChargeCalibrator(ms_per_force=51.25, offset_ms=145.0)
+    for f_val in (30.0, 45.0, 60.0, 75.0, 50.0):
+        cal.observe_actual_force(target_force=f_val, held_ms=int(round(145.0 + 51.25 * f_val)), actual_force=f_val)
+    assert cal.samples == 5
+    off_before = cal.offset_ms
+    # Outlier +7.1 jump (like ChineseKnot 76.6 -> 83.7) must be completely rejected!
+    cal.observe_actual_force(target_force=76.6, held_ms=4083, actual_force=83.7)
+    assert cal.offset_ms == pytest.approx(off_before)
+    # Even repeated +5.0 bias steps cannot push offset_ms below physical floor 20.0ms or jump > 45ms/shot!
+    cal.observe_actual_force(target_force=70.0, held_ms=3732, actual_force=75.0)
+    assert abs(cal.offset_ms - off_before) <= 45.5
+    assert cal.offset_ms >= 20.0
+    cal_low = PowerChargeCalibrator(ms_per_force=51.25, offset_ms=50.0)
+    for _ in range(5):
+        cal_low.observe_actual_force(target_force=70.0, held_ms=3638, actual_force=75.0)
+    assert cal_low.offset_ms == pytest.approx(20.0)
+
+
+def test_v2120_inworld_hp_dedup_offscreen_guard_and_single_phantom_enemy_jump():
+    """Verify v2.12.0 Fixes 2 & 3:
+    1. Overlapping blue/red in-world HP bars at the exact same character deduplicate to the stronger team.
+    2. Off-screen confirmed minimap enemy blocks bogus `inworld_hybrid` dy overwrite & low-score `inworld_both`.
+    3. Single-candidate (`len(enemy_list) == 1`) phantom enemy teleport `> 5.5` units is rejected cleanly.
+    """
+    from tnt_calc.hud_detectors import InWorldHpBar
+    from tnt_calc.vision import apply_inworld_hp_fusion
+
+    # 1. Cross-team overlap dedup
+    det1 = FrameDetection(
+        box_rect=(60.0, 40.0, 260.0, 160.0),
+        box_width=200.0,
+        box_height=120.0,
+        viewport_aspect=16.0 / 9.0,
+        blue_dots=[DotCandidate(x=156.0, y=118.0, score=8.5, ring_ratio=1.0)],
+        red_dots=[],
+    )
+    ib_same = InWorldHpBar(team="blue", body_rx=0.48, body_ry=0.59, bar_rx=0.49, bar_ry=0.69, span_ratio=0.95, score=4.3)
+    ir_same = InWorldHpBar(team="red", body_rx=0.482, body_ry=0.593, bar_rx=0.492, bar_ry=0.693, span_ratio=0.90, score=3.37)
+    d_dedup = apply_inworld_hp_fusion(det1, inworld_blue=ib_same, inworld_red=ir_same, self_team="blue")
+    assert d_dedup.inworld_self_norm is not None
+    assert d_dedup.inworld_enemy_norm is None
+    assert d_dedup.enemy_dot is None  # Did NOT synthesize phantom red dot right on top of self!
+
+    # 2. Off-screen enemy blocks bogus inworld_hybrid dy overwrite
+    det2 = FrameDetection(
+        box_rect=(136.0, 4.0, 342.0, 126.0),
+        box_width=206.0,
+        box_height=122.0,
+        viewport_aspect=16.0 / 9.0,
+        red_dots=[DotCandidate(x=240.0, y=53.0, score=10.3, ring_ratio=1.0)],
+        blue_dots=[DotCandidate(x=451.0, y=99.0, score=10.5, ring_ratio=1.0)],
+    )
+    ir_self = InWorldHpBar(team="red", body_rx=0.50, body_ry=0.40, bar_rx=0.50, bar_ry=0.48, span_ratio=0.95, score=4.2)
+    ib_bogus = InWorldHpBar(team="blue", body_rx=0.62, body_ry=0.25, bar_rx=0.62, bar_ry=0.33, span_ratio=0.60, score=3.4)
+    d_off = apply_inworld_hp_fusion(det2, inworld_blue=ib_bogus, inworld_red=ir_self, self_team="red")
+    assert d_off.inworld_enemy_norm is None
+    assert d_off.dy is not None and d_off.dy < -2.0  # Preserved true minimap dy ~ -2.5 instead of +0.80!
+
+    # 3. Single-candidate phantom jump guard
+    from tests.test_ballistic_ai_phase3 import _SimulatedBallisticBattleDriver
+
+    ex = BallisticTurnExecutor(
+        driver=_SimulatedBallisticBattleDriver(),  # type: ignore[arg-type]
+        params=PhysicsParams(),
+        calibrator=PowerChargeCalibrator(),
+    )
+    det_jump = FrameDetection(
+        self_dot=DotCandidate(x=100.0, y=120.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=160.0, y=120.0, score=6.8, ring_ratio=0.45),
+        blue_dots=[DotCandidate(x=100.0, y=120.0, score=9.5, ring_ratio=1.0)],
+        red_dots=[DotCandidate(x=160.0, y=120.0, score=6.8, ring_ratio=0.45)],
+        box_width=200.0,
+        box_height=112.0,
+        dx=3.6,
+        dy=0.0,
+        facing=1,
+    )
+    mm_mem = {"last_enemy_xy": (300.0, 120.0), "last_dx": 12.0, "last_facing": 1}
+    det_ref = ex._refine_detection_with_match_memory(det_jump, "blue", mm_mem)
+    assert det_ref.enemy_dot is None and det_ref.dx is None
+
+
+def test_v2120_hp_source_guard_dig_ineffective_and_muzzle_wall_band():
+    """Verify v2.12.0 Fix 6:
+    1. Mismatched HP sources (`battle_info` vs `top_hud`) return `unknown` rather than fake heal/hit.
+    2. Two consecutive zero-damage dig turns emit `dig_ineffective` + `BlockedAngleBand`.
+    3. Non-ceiling low/mid `invisible_obstacle` (`45°`) blocks downward `[35..52°]` so next turn climbs UP!
+    """
+    from tnt_calc.battle_learning import ShotOutcomeSnapshot, evaluate_previous_shot
+
+    # Paint a synthetic frame with crisp top-center HUD HP bars (blue=0.80, red=0.90)
+    f_hud = np.full((1080, 1920, 3), 38, dtype=np.uint8)
+    y1, y2 = int(round(0.0535 * 1080)), int(round(0.0615 * 1080))
+    lx1, lx2 = int(round(0.330 * 1920)), int(round(0.422 * 1920))
+    rx1, rx2 = int(round(0.606 * 1920)), int(round(0.698 * 1920))
+    f_hud[y1:y2, lx1 : lx1 + int((lx2 - lx1) * 0.80)] = (40, 210, 50)
+    f_hud[y1:y2, rx1 : rx1 + int((rx2 - rx1) * 0.90)] = (40, 210, 50)
+
+    det_clear = FrameDetection(
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=np.zeros((198, 318), dtype=bool),
+        terrain_scale=1.0,
+    )
+
+    # 1. Mismatched HP source -> cleanly returns `unknown` (never confuses BattleInfo 0.16 vs TopHUD 0.80!)
+    snap_mismatch = ShotOutcomeSnapshot(
+        turn_idx=1, angle_deg=45.0, force=50.0, dx=10.0, dy=0.0, wind_eff=0.0, facing_sign=1,
+        was_dig_shot=False, was_flight=False, was_ultimate=False,
+        enemy_hp_before=0.16, enemy_hp_source="battle_info",
+        self_xy_norm=(0.25, 0.50), hit_point_norm=None, hit_patch_solid_ratio=None,
+    )
+    ev_m = evaluate_previous_shot(last_shot=snap_mismatch, cur_frame=f_hud, cur_det=det_clear, match_team="red", match_memory={})
+    assert ev_m is not None and ev_m.outcome == "unknown"
+
+    # 2. Consecutive zero-damage dig turns -> 2nd turn escalates to `dig_ineffective` with BlockedAngleBand
+    mem_dig: dict = {}
+    snap_dig = ShotOutcomeSnapshot(
+        turn_idx=1, angle_deg=73.0, force=85.0, dx=11.5, dy=0.5, wind_eff=0.0, facing_sign=-1,
+        was_dig_shot=True, was_flight=False, was_ultimate=False,
+        enemy_hp_before=0.80, enemy_hp_source="top_hud",
+        self_xy_norm=(0.75, 0.50), hit_point_norm=(0.50, 0.50), hit_patch_solid_ratio=0.30,
+    )
+    ev1 = evaluate_previous_shot(last_shot=snap_dig, cur_frame=f_hud, cur_det=det_clear, match_team="red", match_memory=mem_dig)
+    assert ev1 is not None and ev1.outcome == "unknown" and mem_dig["consec_zero_dmg_digs"] == 1
+    ev2 = evaluate_previous_shot(last_shot=snap_dig, cur_frame=f_hud, cur_det=det_clear, match_team="red", match_memory=mem_dig)
+    assert ev2 is not None and ev2.outcome == "dig_ineffective" and ev2.new_band is not None
+    assert len(mem_dig["blocked_angle_bands"]) == 1
+
+    # 3. Non-ceiling low/mid invisible_obstacle (`45°`) creates upward-biased muzzle-wall band blocking `39°` too!
+    mem_muz: dict = {}
+    snap_low = ShotOutcomeSnapshot(
+        turn_idx=1, angle_deg=45.0, force=50.0, dx=12.0, dy=-2.5, wind_eff=0.0, facing_sign=1,
+        was_dig_shot=False, was_flight=False, was_ultimate=False,
+        enemy_hp_before=0.80, enemy_hp_source="top_hud",
+        self_xy_norm=(0.40, 0.40), hit_point_norm=None, hit_patch_solid_ratio=None,
+    )
+    ev_low = evaluate_previous_shot(last_shot=snap_low, cur_frame=f_hud, cur_det=det_clear, match_team="red", match_memory=mem_muz)
+    assert ev_low is not None and ev_low.outcome == "invisible_obstacle" and ev_low.new_band is not None
+    assert ev_low.new_band.matches(39.0, 1, 0.40, 0.40) is True   # Blocks ducking downward into the wall!
+    assert ev_low.new_band.matches(45.0, 1, 0.40, 0.40) is True
+    assert ev_low.new_band.matches(58.0, 1, 0.40, 0.40) is False  # Leaves higher climb angles open!
+
+
+def test_v2120_reverse_probe_stuck_facing_and_team_self_heal(monkeypatch):
+    """Verify v2.12.0 Fixes 1 & 5:
+    1. `_probe_reverse_facing_if_beneficial` never returns stale `req_facing` dial when flip-back fails.
+    2. `SniperAutoFarmer._lock_self_team_on_turn` self-heals a stale confidence-3 lock when BattleInfo row0
+       and top golden border / viewport box both confirm the opposite team.
+    """
+    from tnt_calc.auto_farm import AutoFarmConfig, SniperAutoFarmer
+    from tnt_calc.hud_detectors import BattleInfoRow
+    from tests.test_ballistic_ai_phase3 import _SimulatedBallisticBattleDriver
+
+    # 1. Reverse probe flip-back stuck on `left` must NEVER return stale `dial.facing == 'right'`!
+    class _StuckLeftDriver(_SimulatedBallisticBattleDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.right_tries = 0
+
+        def touch_hold_norm(self, rx: float, ry: float, duration_ms: int = 100):
+            # Allows turning LEFT (back_facing), ignores RIGHT (simulates slope jam)
+            if rx < 0.14:
+                self.facing = "left"
+                self.angle_deg = 88.0
+                self.sector_min_deg = 85.0
+                self.sector_max_deg = 92.0  # Unreachable for dx=11.6, dy=7.7 -> triggers flip-back!
+            else:
+                self.right_tries += 1
+            return (True, "ok")
+
+    sim = _StuckLeftDriver()
+    sim.facing = "right"
+    sim.angle_deg = -5.0
+    sim.sector_min_deg = -14.0
+    sim.sector_max_deg = 28.0
+    ex = BallisticTurnExecutor(
+        driver=sim,  # type: ignore[arg-type]
+        params=PhysicsParams(),
+        calibrator=PowerChargeCalibrator(),
+        turn_cfg=BallisticTurnConfig(step_delay_s=0.01, use_ultimate=False),
+    )
+    dial_init = AngleDialState(facing="right", angle_deg=-5.0, sector_min_deg=-14.0, sector_max_deg=28.0, confidence=1.0)
+    _, dial_out, plan_out = ex._probe_reverse_facing_if_beneficial(
+        sim.capture_frame(),
+        FrameDetection(),
+        dial_init,
+        None,
+        dx=11.6,
+        dy=7.7,
+        wind_eff=-7.6,
+        req_facing_sign=1,
+        req_facing="right",
+        indestructible_zones=(),
+        blocked_angle_bands=(),
+    )
+    assert sim.right_tries == 3
+    assert plan_out is None
+    assert dial_out.facing == "left"  # Must reflect live facing, NEVER stale "right"!
+
+    # 2. Tier-3 team lock self-healing when stale 'red' contradicts live BattleInfo row0='blue' + viewport box
+    farmer = SniperAutoFarmer(driver=None, config=AutoFarmConfig())  # type: ignore[arg-type]
+    farmer._match_team = "red"
+    farmer._match_team_locked = True
+    farmer._match_team_confidence = 3
+    monkeypatch.setattr(
+        "tnt_calc.auto_farm.detect_battle_info_rows",
+        lambda _f: [
+            BattleInfoRow(team="blue", ry=0.14, tap_rx=0.89, hp_green_frac=0.9, badge_strength=0.8),
+            BattleInfoRow(team="red", ry=0.23, tap_rx=0.89, hp_green_frac=0.6, badge_strength=0.8),
+        ],
+    )
+    monkeypatch.setattr("tnt_calc.auto_farm.detect_active_turn_team_from_top_bar", lambda _f: "blue")
+    det_vp = FrameDetection(
+        box_rect=(100.0, 4.0, 328.0, 137.0),
+        blue_dots=[DotCandidate(x=216.0, y=71.0, score=10.0, ring_ratio=1.0)],
+        red_dots=[DotCandidate(x=454.0, y=222.0, score=9.0, ring_ratio=1.0)],
+    )
+    farmer._lock_self_team_on_turn(np.zeros((1080, 1920, 3), dtype=np.uint8), det_vp)
+    assert farmer._match_team == "blue"

@@ -97,6 +97,7 @@ from .vision import (
     analyze_rois,
     classify_game_scene,
     detect_pass_button,
+    reassign_team_on_detection,
 )
 
 
@@ -1022,31 +1023,78 @@ class SniperAutoFarmer:
                 scene_cls=scene_cls,
                 roi_h_frac=_TALL_MINIMAP_ROI[3] - _TALL_MINIMAP_ROI[1],
             )
+            def _dot_q(d_obj: Any) -> float:
+                if d_obj is None:
+                    return 0.0
+                return 1.0 + 0.6 * float(d_obj.ring_ratio) + 0.05 * min(12.0, float(d_obj.score))
+
+            std_q = (2.0 if det.box_rect is not None else 0.0) + _dot_q(det.self_dot) + _dot_q(det.enemy_dot)
+            tall_bezel_bonus = (
+                0.35
+                if (det_tall.minimap_bounds is not None and det_tall.minimap_bounds[3] < mm_tall.shape[0] - 6)
+                else 0.0
+            )
+            tall_q = (
+                (2.0 if det_tall.box_rect is not None else 0.0)
+                + _dot_q(det_tall.self_dot)
+                + _dot_q(det_tall.enemy_dot)
+                + tall_bezel_bonus
+            )
             if (
                 _frames_enemy(det_tall)
                 or (not _frames_enemy(det) and det_tall.box_rect is not None and det_tall.enemy_dot is not None and det.enemy_dot is None)
                 or (det.box_rect is None and det_tall.box_rect is not None)
+                or (not _frames_enemy(det) and det_tall.box_rect is not None and tall_q > std_q + 0.25)
             ):
                 det_tall.used_tall_minimap = True
                 det = det_tall
         return scene_cls, det
 
     def _lock_self_team_on_turn(self, frame_u8: np.ndarray, det: FrameDetection) -> None:
-        """Lock our team (blue/red) on our turn start with a strict confidence hierarchy.
+        """Lock our team (blue/red) on our turn start with a strict confidence hierarchy + self-healing.
 
         Confidence tiers:
         - Tier 3 (authoritative): Top-right BattleInfo action queue `rows[0].team`
-          (when PASS is visible, `rows[0]` is ALWAYS the currently acting player = us!).
+          (cross-checked against top golden border so a 150ms turn-handover slide animation never freezes
+          the enemy's team for the whole match!).
         - Tier 2 (high): Top HUD active-turn player card golden glow border.
         - Tier 1 (fallback): In-world HP bar XOR or minimap PASS/viewport-box inference.
         """
+        rows = detect_battle_info_rows(frame_u8)
+        has_auth_queue = len(rows) >= 2 or (len(rows) == 1 and rows[0].ry <= 0.21)
+        top_team = detect_active_turn_team_from_top_bar(frame_u8)
+
+        # Runtime self-healing contradiction guard: even if Tier 3 previously locked during a brief
+        # turn-handover animation (e.g. enemy row0 still sliding out when PASS appeared), if live
+        # `BattleInfo row0` now disagrees with `self._match_team` AND either `top_team` agrees with
+        # `row0` OR `box_rect` contains `row0`'s dot while our locked team has NO dot inside `box_rect`,
+        # immediately heal `self._match_team` so we never suffer 4 turns of blind `dx=8.0` fallback!
         if self._match_team_confidence >= 3:
+            if has_auth_queue and rows[0].team in ("blue", "red") and rows[0].team != self._match_team:
+                cand_team = rows[0].team
+                vp_confirms = False
+                if det.box_rect is not None:
+                    bx1, by1, bx2, by2 = det.box_rect
+                    bw, bh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+                    in_b = lambda d: (bx1 - 0.12 * bw) <= d.x <= (bx2 + 0.12 * bw) and (by1 - 0.15 * bh) <= d.y <= (by2 + 0.15 * bh)
+                    cand_dots = det.blue_dots if cand_team == "blue" else det.red_dots
+                    cur_dots = det.blue_dots if self._match_team == "blue" else det.red_dots
+                    vp_confirms = any(in_b(d) for d in cand_dots) and not any(in_b(d) for d in cur_dots)
+                if top_team == cand_team or vp_confirms:
+                    self._match_team = cand_team
+                    self._match_team_locked = True
+                    self._log(
+                        f"🔄 阵营自愈纠偏：战斗信息首行与{'顶部回合头像' if top_team == cand_team else '视口点位'}一致指向"
+                        f"{'红队' if cand_team == 'red' else '蓝队'}，已纠正"
+                    )
+                    self._match_recorder.record_team_locked(cand_team, 3, "battle_info_self_heal")
             return
 
-        # Tier 3: BattleInfo action-queue top row (100% authoritative on our turn, overrides weak earlier guesses)
-        rows = detect_battle_info_rows(frame_u8)
-        if len(rows) >= 2 or (len(rows) == 1 and rows[0].ry <= 0.21):
+        # Tier 3: BattleInfo action-queue top row (defer if top golden border actively contradicts it mid-handover!)
+        if has_auth_queue:
             queue_team = rows[0].team
+            if top_team in ("blue", "red") and top_team != queue_team:
+                return
             changed = (queue_team != self._match_team) or (self._match_team_confidence < 3)
             self._match_team = queue_team
             self._match_team_locked = True
@@ -1058,7 +1106,6 @@ class SniperAutoFarmer:
 
         # Tier 2: Top HUD golden active-turn player card border
         if self._match_team_confidence < 2:
-            top_team = detect_active_turn_team_from_top_bar(frame_u8)
             if top_team in ("blue", "red"):
                 self._match_team = top_team
                 self._match_team_locked = True
@@ -1869,6 +1916,10 @@ class SniperAutoFarmer:
 
     def _execute_ballistic_ai_turn(self, frame: np.ndarray, det: FrameDetection) -> bool:
         """True Ballistic AI turn: turn toward enemy, solve weapon-sector arc (or walk onto slope), servo angle, stack obstacle-aware combo / Ultimate, and fire!"""
+        prev_team = self._match_team
+        self._lock_self_team_on_turn(frame, det)
+        if self._match_team != prev_team:
+            reassign_team_on_detection(det, self._match_team, units_per_screen=self.config.units_per_screen)
         params = self.config.physics_params or PhysicsParams(units_per_screen=self.config.units_per_screen)
         known_span = getattr(self, "_known_weapon_span_deg", None)
         executor = BallisticTurnExecutor(
@@ -1900,7 +1951,7 @@ class SniperAutoFarmer:
         if rep.prev_shot_outcome == "hit":
             self.stats.ballistic_evaluated += 1
             self.stats.ballistic_hits += 1
-        elif rep.prev_shot_outcome in ("indestructible_detected", "invisible_obstacle"):
+        elif rep.prev_shot_outcome in ("indestructible_detected", "invisible_obstacle", "dig_ineffective"):
             self.stats.ballistic_evaluated += 1
         if executor.observed_weapon_span_deg is not None:
             self._known_weapon_span_deg = executor.observed_weapon_span_deg

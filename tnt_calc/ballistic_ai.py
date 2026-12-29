@@ -38,6 +38,7 @@ from .battle_learning import (
     minimap_point_to_norm,
     plan_flight_escape,
     read_enemy_hp_ratio,
+    read_enemy_hp_ratio_with_source,
 )
 from .hud_detectors import (
     InWorldHpBar,
@@ -176,9 +177,20 @@ class PowerChargeCalibrator:
     2-parameter online slope + offset adaptation so any emulator/FPS converges automatically.
     """
 
-    def __init__(self, ms_per_force: float = 51.25, offset_ms: float = 160.0) -> None:
+    def __init__(
+        self,
+        ms_per_force: float = 51.25,
+        offset_ms: float = 160.0,
+        *,
+        min_offset_ms: Optional[float] = None,
+    ) -> None:
         self.ms_per_force = float(np.clip(ms_per_force, 42.0, 60.0))
-        self.offset_ms = float(np.clip(offset_ms, -140.0, 380.0))
+        # Physical touchscreen dispatch on emulators always has a positive overhead floor (>= 20 ms);
+        # allow negative offsets only when caller explicitly starts below 20 ms (e.g. zero-offset unit tests).
+        self._min_offset_ms = (
+            float(min_offset_ms) if min_offset_ms is not None else (20.0 if offset_ms >= 20.0 else -140.0)
+        )
+        self.offset_ms = float(np.clip(offset_ms, self._min_offset_ms, 380.0))
         self.samples: int = 0
         self._history: List[Tuple[float, float]] = []
 
@@ -207,15 +219,18 @@ class PowerChargeCalibrator:
         ):
             return
         err_force = float(actual_force) - float(target_force)
-        # Reject false crimson-pixel glitches (e.g. post-shot explosions/victory overlays causing ±15力 jumps)
-        # and 15s turn-timer cutoff truncations so calibrator offset never runs away to -120ms or +450ms!
-        if abs(err_force) > 9.5 or (held_ms >= 3300 and err_force < -7.5):
+        # Reject false crimson-pixel glitches (e.g. red map cloth bleeding through empty power bar or
+        # 15s turn-timer cutoff truncations) so calibrator offset never runs away into negative values!
+        max_err = 6.5 if self.samples >= 5 else 9.5
+        if abs(err_force) > max_err or (held_ms >= 3300 and err_force < -6.5):
             return
         implied_offset = float(held_ms) - self.ms_per_force * float(actual_force)
         alpha = 0.55 if self.samples < 3 else 0.35
-        self.offset_ms = float(
-            np.clip((1.0 - alpha) * self.offset_ms + alpha * implied_offset, -140.0, 380.0)
-        )
+        target_offset = (1.0 - alpha) * self.offset_ms + alpha * implied_offset
+        if self.samples >= 3:
+            delta_off = float(np.clip(target_offset - self.offset_ms, -45.0, 45.0))
+            target_offset = self.offset_ms + delta_off
+        self.offset_ms = float(np.clip(target_offset, self._min_offset_ms, 320.0))
         self.samples += 1
 
         # Gentle 2-parameter online (slope, offset) OLS adaptation once we have >= 4 clean samples
@@ -233,9 +248,11 @@ class PowerChargeCalibrator:
                 if denom > 1e-3:
                     fit_slope = float(np.sum((fs - f_mean) * (ms - m_mean)) / denom)
                     fit_offset = m_mean - fit_slope * f_mean
-                    if 45.0 <= fit_slope <= 56.0 and -140.0 <= fit_offset <= 380.0:
+                    if 45.0 <= fit_slope <= 56.0 and self._min_offset_ms <= fit_offset <= 320.0:
                         self.ms_per_force = float(np.clip(0.70 * self.ms_per_force + 0.30 * fit_slope, 45.0, 56.0))
-                        self.offset_ms = float(np.clip(0.70 * self.offset_ms + 0.30 * fit_offset, -140.0, 380.0))
+                        self.offset_ms = float(
+                            np.clip(0.70 * self.offset_ms + 0.30 * fit_offset, self._min_offset_ms, 320.0)
+                        )
 
 
 # Empirically extracted 12x8 binary templates + aspect ratios for TNT Angle Dial center digits (0..9)
@@ -1908,6 +1925,7 @@ class BallisticTurnExecutor:
         plan: BallisticShotPlan,
         *,
         walked_this_turn: bool = False,
+        max_prop_budget_s: Optional[float] = None,
     ) -> Tuple[np.ndarray, List[str], bool]:
         """Tactical obstacle-aware Ultimate & stamina-driven skill combinator (`+43% 增伤`, `+2 连发`).
 
@@ -2015,7 +2033,11 @@ class BallisticTurnExecutor:
                         slots = classify_skill_bar_slots(frame)
 
             # Closed-loop stamina continuation: spend any remaining stamina on affordable items in priority order!
+            prop_t0 = time.monotonic()
             while remaining and len(props_used) < 4:
+                if max_prop_budget_s is not None and (time.monotonic() - prop_t0) >= max_prop_budget_s:
+                    self._log("⏱ 剩余回合时间紧张，跳过后续可选道具立即蓄力开火以防 15s 超时")
+                    break
                 picked_idx: Optional[int] = None
                 picked_slot: Optional[SkillSlotState] = None
                 for q_i, k_cand in enumerate(remaining):
@@ -2354,14 +2376,15 @@ class BallisticTurnExecutor:
         match_memory: Optional[Dict[str, Any]],
     ) -> FrameDetection:
         """Prefer enemy dot candidate closest to previous turn's confirmed enemy position when multiple
-        candidates exist (rejecting scorched crater rims & background mushrooms!)."""
+        candidates exist, and reject single-candidate phantom teleports / weak specks (e.g. glowing lanterns
+        or red roof bricks when the real enemy dot blinked dim or sat just below MINIMAP_ROI!)."""
         if not match_memory or det.self_dot is None or det.box_width is None or det.box_width <= 20.0:
             return det
         prev_ex = match_memory.get("last_enemy_xy")
         if prev_ex is None or det.inworld_enemy_norm is not None:
             return det
         enemy_list = det.red_dots if match_team == "blue" else det.blue_dots
-        if len(enemy_list) < 2:
+        if not enemy_list:
             return det
         px, py = float(prev_ex[0]), float(prev_ex[1])
         ppu_x = det.box_width / max(1.0, self.params.units_per_screen)
@@ -2374,7 +2397,8 @@ class BallisticTurnExecutor:
             else 999.0
         )
         if (
-            best_e is not cur_e
+            len(enemy_list) >= 2
+            and best_e is not cur_e
             and best_jump_u <= 3.5
             and cur_jump_u >= best_jump_u + 2.5
             and best_e.ring_ratio >= 0.65
@@ -2396,6 +2420,28 @@ class BallisticTurnExecutor:
                 if 0.55 * ppu_x <= cand_y <= 1.50 * ppu_x:
                     ppu_y = cand_y
             det.dy = dy_px / ppu_y
+            return det
+
+        # Single-candidate phantom jump guard: if the ONLY detected enemy dot jumped > 5.5 units in 1 turn
+        # AND either has weak ring/score (`ring_ratio < 0.72` or `score < 8.2`) OR flipped facing 180°
+        # against a confirmed far enemy (`prev_dx >= 4.0`) with `ring_ratio < 0.90`, discard the phantom
+        # decoy so `_needs_geom_recheck` re-grabs or falls back cleanly to confirmed `match_memory`!
+        prev_f = match_memory.get("last_facing")
+        prev_dx = match_memory.get("last_dx")
+        flipped_far = (
+            prev_f in (-1, 1)
+            and det.facing in (-1, 1)
+            and det.facing != prev_f
+            and prev_dx is not None
+            and float(prev_dx) >= 4.0
+        )
+        if cur_e is not None and cur_jump_u >= 5.5:
+            weak_phantom = (cur_e.ring_ratio < 0.72) or (cur_e.score < 8.2) or (flipped_far and cur_e.ring_ratio < 0.90)
+            if weak_phantom:
+                det.enemy_dot = None
+                det.dx = None
+                det.dy = None
+                det.facing = None
         return det
 
     def _probe_reverse_facing_if_beneficial(
@@ -2493,12 +2539,14 @@ class BallisticTurnExecutor:
             )
             return (frame, dial_back, rev_plan)
 
-        # Back-facing did not yield a better reverse shot -> flip cleanly back toward enemy!
+        # Back-facing did not yield a better reverse shot -> flip cleanly back toward enemy (up to 3 escalating tries)!
         if dial_back.facing == back_facing:
-            for turn_try in range(2):
+            flipped_back = False
+            last_df = dial_back
+            for turn_try in range(3):
                 if self._stop_event is not None and self._stop_event.is_set():
                     break
-                nudge_ms = max(55, int(self.cfg.turn_nudge_ms) + turn_try * 30)
+                nudge_ms = max(55, int(self.cfg.turn_nudge_ms) + turn_try * 40)
                 self.driver.touch_hold_norm(*btn_front, duration_ms=nudge_ms)
                 if not self._sleep(max(0.16, self.cfg.step_delay_s * 0.85)):
                     break
@@ -2506,9 +2554,19 @@ class BallisticTurnExecutor:
                 if f_f is not None:
                     frame = f_f
                     d_f = read_angle_dial_state(frame)
+                    if d_f.facing is not None or d_f.angle_deg is not None:
+                        last_df = d_f
                     if d_f.facing == req_facing:
                         dial = d_f
+                        flipped_back = True
                         break
+            if not flipped_back and last_df.facing == back_facing:
+                # NEVER return stale `dial` claiming `req_facing` when live character is still facing `back_facing`!
+                if rev_plan is not None:
+                    self._log("⚠ 反身试探后回转正向受阻，改为沿用有效反身倒挂弹道避免打反")
+                    return (frame, last_df, rev_plan)
+                self._log("⚠ 反身试探后回转正向未生效，同步真实角度盘朝向防止调角失控")
+                dial = last_df
         return (frame, dial, front_plan)
 
     def execute_turn(
@@ -2520,6 +2578,7 @@ class BallisticTurnExecutor:
         match_memory: Optional[Dict[str, Any]] = None,
     ) -> BallisticShotReport:
         rep = BallisticShotReport()
+        turn_t0 = time.monotonic()
         frame = first_frame
 
         # 0. Close open chat overlay if present
@@ -2630,7 +2689,7 @@ class BallisticTurnExecutor:
                 if not any(z.contains_norm(kz.nx, kz.ny, pad=0.01) for z in active_indestr):
                     active_indestr.append(kz)
         active_bands: List[BlockedAngleBand] = list((match_memory or {}).get("blocked_angle_bands", []))
-        enemy_hp_before = read_enemy_hp_ratio(frame, match_team)
+        enemy_hp_before, enemy_hp_src = read_enemy_hp_ratio_with_source(frame, match_team)
 
         # Snapshot pre-turn HUD state (skill slots, ultimate readiness, calibrator) for full match telemetry
         slots_init = classify_skill_bar_slots(frame)
@@ -3078,10 +3137,13 @@ class BallisticTurnExecutor:
                         )
 
         # 4. Stack obstacle-aware burst props (`22` when blocked / `11` when clear) & Ultimate (ONLY when clear!)
+        est_hold_s = self.calibrator.hold_ms_for_force(fire_force) / 1000.0
+        rem_prop_budget_s = max(0.35, 13.8 - (time.monotonic() - turn_t0) - est_hold_s)
         frame, props_used, ult_used = self._activate_burst_props_and_ultimate(
             frame,
             plan,
             walked_this_turn=(moved_dir is not None),
+            max_prop_budget_s=rem_prop_budget_s,
         )
         rep.props_used = props_used
         rep.ultimate_used = ult_used
@@ -3173,6 +3235,7 @@ class BallisticTurnExecutor:
                 hit_point_norm=hp_norm,
                 hit_patch_solid_ratio=hp_solid,
                 map_fingerprint=map_fp,
+                enemy_hp_source=enemy_hp_src,
             )
 
         # 6. Post-shot crimson marker readout & online closed-loop calibrator update
