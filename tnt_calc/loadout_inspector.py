@@ -233,13 +233,128 @@ def match_template_ncc(
     return (round(cx_norm, 4), round(cy_norm, 4), round(best_sc, 4))
 
 
+def detect_startup_crash_report_screen(frame_u8: np.ndarray) -> Optional[Tuple[float, float]]:
+    """Detect Q-Seven's post-crash `ExitReportActivity` (`TNT · 启动检查`) screen.
+
+    When `TNT Q-Seven` exits abnormally (native crash), relaunching `ExitReportActivity` pauses
+    on a dark-navy (`#101C2C`) diagnostic log screen with 3 symmetrical bottom gray Material
+    buttons: `[保存报告] [复制报告] [继续进入游戏]`.
+
+    Uses a dynamic vertical scan (`y ∈ [0.83, 1.00]`) so the detector adapts cleanly across
+    720p/1080p/1440p resolutions and 160–480 Android DPI settings, returning the normalized
+    `(cx, cy)` center of the rightmost `继续进入游戏` button (or `None` if not on this screen).
+    """
+    if frame_u8 is None or frame_u8.ndim != 3:
+        return None
+    H, W, _ = frame_u8.shape
+    if H < 120 or W < 200:
+        return None
+
+    def _is_navy(roi: np.ndarray) -> np.ndarray:
+        r = roi[:, :, 0].astype(np.int16)
+        g = roi[:, :, 1].astype(np.int16)
+        b = roi[:, :, 2].astype(np.int16)
+        return (r >= 4) & (r <= 42) & (g >= 14) & (g <= 54) & (b >= 26) & (b <= 76) & ((b - r) >= 10)
+
+    # Fast-reject (<0.1ms on regular game screens): clean dark-navy top-right + uniform dark-navy upper body
+    top_right = frame_u8[int(H * 0.02) : int(H * 0.25) : 2, int(W * 0.60) : int(W * 0.96) : 2]
+    if float(_is_navy(top_right).mean()) < 0.80:
+        return None
+    upper = frame_u8[int(H * 0.04) : int(H * 0.84) : 4, ::4]
+    if float(_is_navy(upper).mean()) < 0.58:
+        return None
+
+    # Locate the horizontal 3-button neutral-gray strip dynamically inside the bottom 17% of the screen
+    band_y0 = int(H * 0.83)
+    band = frame_u8[band_y0:H, :]
+    br = band[:, :, 0].astype(np.int16)
+    bg = band[:, :, 1].astype(np.int16)
+    bb = band[:, :, 2].astype(np.int16)
+    gray_m = (
+        (br >= 58) & (br <= 138)
+        & (bg >= 58) & (bg <= 138)
+        & (bb >= 58) & (bb <= 144)
+        & (np.abs(br - bb) <= 22)
+        & (np.abs(br - bg) <= 18)
+    )
+    white_m = (br >= 165) & (bg >= 165) & (bb >= 165) & (np.abs(br - bb) <= 26)
+    gw_m = gray_m | white_m
+
+    row_frac = gw_m[:, int(W * 0.03) : int(W * 0.97)].mean(axis=1)
+    best_r0, best_r1 = -1, -1
+    cur_r0 = -1
+    for i, val in enumerate(row_frac):
+        if val >= 0.78:
+            if cur_r0 < 0:
+                cur_r0 = i
+        elif cur_r0 >= 0:
+            if (i - 1 - cur_r0) > (best_r1 - best_r0):
+                best_r0, best_r1 = cur_r0, i - 1
+            cur_r0 = -1
+    if cur_r0 >= 0 and (len(row_frac) - 1 - cur_r0) > (best_r1 - best_r0):
+        best_r0, best_r1 = cur_r0, len(row_frac) - 1
+    if best_r0 < 0:
+        return None
+
+    btn_h = best_r1 - best_r0 + 1
+    if btn_h < max(6, int(H * 0.025)) or btn_h > int(H * 0.125):
+        return None
+
+    y0 = band_y0 + best_r0
+    y1 = band_y0 + best_r1 + 1
+    pad = max(1, btn_h // 8)
+    iy0, iy1 = best_r0 + pad, best_r1 + 1 - pad
+    if iy1 <= iy0:
+        iy0, iy1 = best_r0, best_r1 + 1
+
+    # Verify all 3 equal-width gray buttons ([保存报告] | [复制报告] | [继续进入游戏])
+    for bx0, bx1 in ((0.030, 0.322), (0.355, 0.645), (0.678, 0.970)):
+        c0, c1 = int(W * bx0), int(W * bx1)
+        if float(gray_m[iy0:iy1, c0:c1].mean()) < 0.68 or float(gw_m[iy0:iy1, c0:c1].mean()) < 0.84:
+            return None
+
+    # Verify the two narrow dark-navy gaps between buttons (~1/3 and ~2/3 across screen)
+    min_gap_cols = max(2, int(W * 0.002))
+    for gx0, gx1 in ((0.326, 0.350), (0.650, 0.674)):
+        g_roi = band[iy0:iy1, int(W * gx0) : int(W * gx1)]
+        col_navy = _is_navy(g_roi).mean(axis=0)
+        if int((col_navy >= 0.65).sum()) < min_gap_cols:
+            return None
+
+    # Verify dark-navy padding strip underneath the 3 buttons
+    if y1 + 3 < H:
+        bm0 = min(H - 2, y1 + max(2, int(H * 0.004)))
+        bm1 = min(H, y1 + max(4, int(H * 0.028)))
+        if bm1 > bm0:
+            bot_margin = frame_u8[bm0:bm1, int(W * 0.05) : int(W * 0.95)]
+            if float(_is_navy(bot_margin).mean()) < 0.75:
+                return None
+
+    # Return exact detected center of the rightmost '继续进入游戏' button
+    right_x0 = int(W * 0.66)
+    right_col_gw = gw_m[iy0:iy1, right_x0:].mean(axis=0)
+    r_xs = np.where(right_col_gw >= 0.60)[0]
+    if len(r_xs) >= 10:
+        cx_norm = (right_x0 + float(r_xs[0] + r_xs[-1]) * 0.5) / float(W)
+    else:
+        cx_norm = 0.824
+    cy_norm = ((y0 + y1) * 0.5) / float(H)
+    cx_norm = float(np.clip(cx_norm, 0.74, 0.90))
+    cy_norm = float(np.clip(cy_norm, 0.85, 0.97))
+    return (round(cx_norm, 4), round(cy_norm, 4))
+
+
 def detect_login_or_splash_screen(frame_u8: np.ndarray) -> str:
-    """Detect `'login_form'`, `'splash_gate'`, or `'none'` across Q-Seven, 这不是TNT, and Qt5 TNT servers."""
+    """Detect `'exit_report'`, `'login_form'`, `'splash_gate'`, or `'none'` across TNT servers."""
     if frame_u8 is None or frame_u8.ndim != 3:
         return "none"
     H, W, _ = frame_u8.shape
     if H < 120 or W < 200:
         return "none"
+
+    # 0. Post-crash startup check screen ('TNT · 启动检查' -> '继续进入游戏')
+    if detect_startup_crash_report_screen(frame_u8) is not None:
+        return "exit_report"
 
     # 1. Login Form: centered login button at (0.36..0.64, 0.644..0.708)
     btn = frame_u8[int(H * 0.646) : int(H * 0.706), int(W * 0.365) : int(W * 0.635)]

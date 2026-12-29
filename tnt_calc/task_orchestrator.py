@@ -41,6 +41,7 @@ from .hud_detectors import (
 from .loadout_inspector import (
     LoadoutInspector,
     detect_login_or_splash_screen,
+    detect_startup_crash_report_screen,
     find_dock_bag_button,
     is_bag_open,
     load_template_rgb,
@@ -690,11 +691,28 @@ class TaskOrchestrator:
                 if will_farm_matches and self.cfg.verify_and_equip_loadout and self.cfg.combat_mode != "ballistic_ai" and not loadout_verified_this_job:
                     cur_probe = driver.capture_frame()
                     cur_scr = detect_lifecycle_screen(cur_probe) if cur_probe is not None else "unknown"
-                    if cur_scr in ("splash_gate", "login_form"):
+                    if cur_scr == "exit_report" and not self.cfg.auto_launch_and_login:
+                        tap_xy = (
+                            detect_startup_crash_report_screen(cur_probe)
+                            if cur_probe is not None
+                            else None
+                        ) or srv.login_layout.exit_report_continue_xy
+                        self._log(
+                            f"检测到【TNT · 启动检查】闪退报告界面，点击【继续进入游戏】({tap_xy[0]:.3f}, {tap_xy[1]:.3f})...",
+                            tag,
+                        )
+                        if cur_probe is not None:
+                            self._emit_frame(cur_probe, tap_xy)
+                        driver.tap_norm(*tap_xy)
+                        if not self._sleep(2.2):
+                            return False
+                        cur_probe = driver.capture_frame()
+                        cur_scr = detect_lifecycle_screen(cur_probe) if cur_probe is not None else "unknown"
+                    if cur_scr in ("exit_report", "splash_gate", "login_form"):
                         if self.cfg.auto_launch_and_login and retries < self.cfg.max_watchdog_retries:
                             retries += 1
                             self._log(
-                                f"⚠ 战前核对前检测到停留在开屏/登录界面 ({cur_scr})，先返回自动登录 (第 {retries}/{self.cfg.max_watchdog_retries} 次)...",
+                                f"⚠ 战前核对前检测到停留在启动检查/开屏/登录界面 ({cur_scr})，先返回自动登录 (第 {retries}/{self.cfg.max_watchdog_retries} 次)...",
                                 tag,
                             )
                             continue
@@ -1035,6 +1053,7 @@ class TaskOrchestrator:
                 return False
 
         credentials_submitted = False
+        last_exit_report_tap = 0.0
         last_splash_tap = 0.0
         last_login_tap = 0.0
         ingame_confirm_scr = ""
@@ -1091,6 +1110,20 @@ class TaskOrchestrator:
 
             ingame_confirm_scr = ""
             ingame_confirm_hits = 0
+
+            if scr == "exit_report" and (time.monotonic() - last_exit_report_tap) >= 2.5:
+                tap_xy = detect_startup_crash_report_screen(frame) or srv.login_layout.exit_report_continue_xy
+                self._set_state("LOGIN_GATE", "跳过闪退【启动检查】", srv.name)
+                self._log(
+                    f"检测到【TNT · 启动检查】闪退报告界面，点击【继续进入游戏】({tap_xy[0]:.3f}, {tap_xy[1]:.3f})...",
+                    tag,
+                )
+                self._emit_frame(frame, tap_xy)
+                driver.tap_norm(*tap_xy)
+                last_exit_report_tap = time.monotonic()
+                if not self._sleep(2.2):
+                    return False
+                continue
 
             if scr == "splash_gate" and (time.monotonic() - last_splash_tap) >= 2.8:
                 self._set_state("LOGIN_GATE", "点击开屏【开始游戏】", srv.name)
@@ -1159,6 +1192,18 @@ class TaskOrchestrator:
             if scr == "disconnected":
                 self._log("⚠ 建房途中检测到【无法连接到服务器】", tag)
                 return False
+
+            if scr == "exit_report":
+                tap_xy = detect_startup_crash_report_screen(frame) or srv.login_layout.exit_report_continue_xy
+                self._log(
+                    f"检测到【TNT · 启动检查】闪退报告界面，点击【继续进入游戏】({tap_xy[0]:.3f}, {tap_xy[1]:.3f})...",
+                    tag,
+                )
+                self._emit_frame(frame, tap_xy)
+                driver.tap_norm(*tap_xy)
+                if not self._sleep(2.2):
+                    return False
+                continue
 
             if scr in ("splash_gate", "login_form"):
                 self._log(f"⚠ 建房途中检测到游戏停留在开屏/登录界面 ({scr})，转回登录流程", tag)
@@ -1257,6 +1302,18 @@ class TaskOrchestrator:
             if scr == "disconnected":
                 self._log("⚠ 退回主城途中检测到【无法连接到服务器】", tag)
                 return False
+
+            if scr == "exit_report":
+                tap_xy = detect_startup_crash_report_screen(frame) or srv.login_layout.exit_report_continue_xy
+                self._log(
+                    f"检测到【TNT · 启动检查】闪退报告界面，点击【继续进入游戏】({tap_xy[0]:.3f}, {tap_xy[1]:.3f})...",
+                    tag,
+                )
+                self._emit_frame(frame, tap_xy)
+                driver.tap_norm(*tap_xy)
+                if not self._sleep(2.2):
+                    return False
+                continue
 
             if scr in ("splash_gate", "login_form"):
                 return False

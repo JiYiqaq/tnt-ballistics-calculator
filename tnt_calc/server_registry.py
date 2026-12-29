@@ -79,6 +79,7 @@ class ServerLoginLayout:
     individually overridable per server for future custom builds.
     """
 
+    exit_report_continue_xy: Tuple[float, float] = (0.824, 0.935)
     splash_start_xy: Tuple[float, float] = (0.514, 0.869)
     username_box_xy: Tuple[float, float] = (0.620, 0.503)
     password_box_xy: Tuple[float, float] = (0.500, 0.590)
@@ -86,6 +87,7 @@ class ServerLoginLayout:
 
     def to_dict(self) -> Dict:
         return {
+            "exit_report_continue_xy": list(self.exit_report_continue_xy),
             "splash_start_xy": list(self.splash_start_xy),
             "username_box_xy": list(self.username_box_xy),
             "password_box_xy": list(self.password_box_xy),
@@ -104,6 +106,7 @@ class ServerLoginLayout:
             return default
 
         return cls(
+            exit_report_continue_xy=_xy("exit_report_continue_xy", (0.824, 0.935)),
             splash_start_xy=_xy("splash_start_xy", (0.514, 0.869)),
             username_box_xy=_xy("username_box_xy", (0.620, 0.503)),
             password_box_xy=_xy("password_box_xy", (0.500, 0.590)),

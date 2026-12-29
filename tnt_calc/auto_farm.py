@@ -75,6 +75,10 @@ from .auto_match_recorder import (
     DEFAULT_MAX_FRAMES_PER_AUTO_MATCH,
     DEFAULT_MAX_RECORDED_MATCHES,
 )
+from .loadout_inspector import (
+    detect_login_or_splash_screen,
+    detect_startup_crash_report_screen,
+)
 from .match_recorder import (
     ARCHIVE_SCREEN_JPG_QUALITY,
     DEFAULT_MAX_TOTAL_LOG_MB,
@@ -862,6 +866,7 @@ class SniperAutoFarmer:
         self._card_flipped_for_match: bool = False
         self._post_match_settle_latch: bool = False
         self._last_popup_tap_ts: float = -999.0
+        self._last_exit_report_tap_ts: float = -999.0
         self._unknown_since_ts: float = 0.0
         self._consecutive_popup_taps: int = 0
         self._last_popup_save_ts: float = -999.0
@@ -880,6 +885,7 @@ class SniperAutoFarmer:
         self._card_flipped_for_match = False
         self._post_match_settle_latch = False
         self._last_card_tap_ts = -999.0
+        self._last_exit_report_tap_ts = -999.0
         self.stats = AutoFarmStats(
             state="CONNECTING",
             state_label="连接模拟器中...",
@@ -2293,7 +2299,22 @@ class SniperAutoFarmer:
                             break
                         continue
 
-                # ---- Branch 3: Settlement / Card Flip / Loading / Popups ----
+                # ---- Branch 3: Post-Crash Startup Check / Settlement / Card Flip / Loading / Popups ----
+                exit_report_xy = detect_startup_crash_report_screen(frame)
+                if exit_report_xy is not None:
+                    self._unknown_since_ts = 0.0
+                    self._consecutive_popup_taps = 0
+                    if (now - self._last_exit_report_tap_ts) >= 3.0:
+                        self._set_state("LOGIN_GATE", "跳过闪退【启动检查】", "点击【继续进入游戏】")
+                        self._log(
+                            f"检测到【TNT · 启动检查】闪退报告界面，点击【继续进入游戏】({exit_report_xy[0]:.3f}, {exit_report_xy[1]:.3f})"
+                        )
+                        self._tap_norm_logged(exit_report_xy[0], exit_report_xy[1], "继续进入游戏")
+                        self._last_exit_report_tap_ts = now
+                    if not self._sleep(1.8):
+                        break
+                    continue
+
                 kind, tap_xy = detect_settlement_or_popup(frame, stable_scene)
                 if kind == "score_table":
                     self._unknown_since_ts = 0.0
@@ -2380,6 +2401,11 @@ class SniperAutoFarmer:
                             self._log(f"⚠ {stop_reason}")
                             self._set_state("CRASHED", "检测到游戏闪退", stop_reason)
                             break
+                    if stuck_s >= 6.0 and detect_login_or_splash_screen(frame) in ("splash_gate", "login_form"):
+                        stop_reason = "检测到游戏已退回开屏/登录界面，移交看门狗自动重连"
+                        self._log(f"⚠ {stop_reason}")
+                        self._set_state("CRASHED", "检测到退回登录页", stop_reason)
+                        break
                     if stuck_s >= 10.0 and detect_server_disconnected_banner(frame):
                         self._save_debug_frame(frame, "watchdog_disconnect")
                         stop_reason = "检测到【无法连接到服务器】断线横幅，移交看门狗自动重连"

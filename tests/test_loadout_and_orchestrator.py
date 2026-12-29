@@ -989,3 +989,223 @@ def test_cold_launch_login_guard_loadout_block_and_fast_room_nav_abort(tmp_path:
     assert drv_cold.started_pkg is True
     assert drv_cold.inputs == ["100001", "TestPass123!"]
     assert drv_cold.stage == "city"
+
+
+def _make_exit_report_frame(
+    width: int = 1920,
+    height: int = 1080,
+    btn_y0: float = 0.906,
+    btn_y1: float = 0.963,
+) -> np.ndarray:
+    """Build a synthetic Q-Seven `TNT · 启动检查` (`ExitReportActivity`) crash report screen."""
+    frame = np.full((height, width, 3), (16, 28, 44), dtype=np.uint8)
+    # Top-left warm title + white crash log text lines (strictly in left half)
+    frame[int(height * 0.035) : int(height * 0.062), int(width * 0.015) : int(width * 0.16)] = (220, 200, 165)
+    for row_frac in (0.09, 0.14, 0.18, 0.22, 0.30, 0.42, 0.56, 0.68, 0.78):
+        y = int(height * row_frac)
+        frame[y : y + max(2, height // 140), int(width * 0.015) : int(width * 0.42)] = (210, 215, 225)
+    # Three symmetrical neutral-gray Material buttons ([保存报告] | [复制报告] | [继续进入游戏])
+    by0, by1 = int(height * btn_y0), int(height * btn_y1)
+    ty0, ty1 = int(height * ((btn_y0 + btn_y1) * 0.5 - 0.008)), int(height * ((btn_y0 + btn_y1) * 0.5 + 0.008))
+    for bx0, bx1 in ((0.019, 0.334), (0.342, 0.658), (0.666, 0.981)):
+        frame[by0:by1, int(width * bx0) : int(width * bx1)] = (92, 92, 94)
+        frame[ty0:ty1, int(width * (bx0 + 0.11)) : int(width * (bx1 - 0.11))] = (236, 236, 238)
+    return frame
+
+
+def test_startup_crash_report_detection_and_dpi_adaptation():
+    """Verify `TNT · 启动检查` (`ExitReportActivity`) visual detection across 1080p, DPI-shifted 720p, and negative guards."""
+    from tnt_calc.loadout_inspector import _is_room_or_hall_dock_screen, detect_startup_crash_report_screen
+
+    # 1. Standard 1920x1080 layout
+    f_1080 = _make_exit_report_frame(1920, 1080, btn_y0=0.906, btn_y1=0.963)
+    xy_1080 = detect_startup_crash_report_screen(f_1080)
+    assert xy_1080 is not None
+    assert 0.80 <= xy_1080[0] <= 0.85
+    assert 0.92 <= xy_1080[1] <= 0.95
+    assert detect_login_or_splash_screen(f_1080) == "exit_report"
+    assert detect_lifecycle_screen(f_1080) == "exit_report"
+    assert _is_room_or_hall_dock_screen(f_1080) is False
+
+    # 2. DPI-shifted 1280x720 layout (buttons shifted higher due to larger Android dp scale)
+    f_dpi = _make_exit_report_frame(1280, 720, btn_y0=0.870, btn_y1=0.945)
+    xy_dpi = detect_startup_crash_report_screen(f_dpi)
+    assert xy_dpi is not None
+    assert 0.80 <= xy_dpi[0] <= 0.85
+    assert 0.895 <= xy_dpi[1] <= 0.920
+    assert detect_login_or_splash_screen(f_dpi) == "exit_report"
+
+    # 3. Negative guard: plain dark navy background without bottom 3 buttons
+    navy_only = np.full((720, 1280, 3), (16, 28, 44), dtype=np.uint8)
+    assert detect_startup_crash_report_screen(navy_only) is None
+    assert detect_login_or_splash_screen(navy_only) == "none"
+
+    # 4. Negative guard: single unbroken gray bar (missing the two narrow dark-navy button gaps)
+    single_bar = np.full((720, 1280, 3), (16, 28, 44), dtype=np.uint8)
+    single_bar[int(720 * 0.906) : int(720 * 0.963), int(1280 * 0.02) : int(1280 * 0.98)] = (92, 92, 94)
+    assert detect_startup_crash_report_screen(single_bar) is None
+
+
+def test_startup_crash_report_end_to_end_recovery(tmp_path: Path):
+    """End-to-end regression for post-crash `TNT · 启动检查` auto-continue:
+    1. `LoadoutInspector` on `exit_report` performs zero bag taps and sets `blocked_on_login=True`.
+    2. `TaskOrchestrator._launch_and_login` after crash automatically taps `继续进入游戏` (~0.824, 0.935),
+       then proceeds through `splash_gate -> login_form -> main_city`.
+    3. `TaskOrchestrator._navigate_to_arena_room` taps `继续进入游戏` when encountering `exit_report`.
+    4. `SniperAutoFarmer` taps `继续进入游戏` immediately when encountering `exit_report`.
+    """
+    from tnt_calc.auto_farm import AutoFarmConfig, SniperAutoFarmer
+
+    reg = ServerRegistry(path=tmp_path / "state.json")
+    vault = AccountVault(path=tmp_path / "vault.json")
+    q7 = reg.get_server(BUILTIN_SERVER_QSEVEN)
+    assert q7 is not None
+    acc = vault.add_or_update_account(
+        server_id=BUILTIN_SERVER_QSEVEN,
+        username="100001",
+        password="TestPass123!",
+    )
+
+    exit_f = _make_exit_report_frame(1920, 1080)
+
+    splash = np.full((720, 1280, 3), 24, dtype=np.uint8)
+    splash[int(720 * 0.805) : int(720 * 0.935), int(1280 * 0.415) : int(1280 * 0.613)] = (14, 24, 36)
+    splash[int(720 * 0.855) : int(720 * 0.885), int(1280 * 0.460) : int(1280 * 0.568)] = (203, 185, 148)
+
+    login_f = np.full((720, 1280, 3), 24, dtype=np.uint8)
+    login_f[int(720 * 0.32) : int(720 * 0.91), int(1280 * 0.325) : int(1280 * 0.675)] = (7, 16, 26)
+    login_f[int(720 * 0.644) : int(720 * 0.710), int(1280 * 0.358) : int(1280 * 0.642)] = (206, 167, 105)
+
+    city_f = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+    dock_bag = load_template_rgb("assets/templates/common/dock_bag_btn.png")
+    assert dock_bag is not None
+    _paste_template(city_f, dock_bag, 0.615, 0.942)
+
+    room_f = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+    room_f[int(1080 * 0.62) : int(1080 * 0.72), int(1920 * 0.86) : int(1920 * 0.93)] = (230, 105, 25)
+
+    # (1) LoadoutInspector never clicks dock bag on exit_report
+    class _ExitOnlyDriver:
+        def __init__(self) -> None:
+            self.taps: List[Tuple[float, float]] = []
+
+        def capture_frame(self) -> np.ndarray:
+            return exit_f
+
+        def tap_norm(self, rx: float, ry: float) -> Tuple[bool, Tuple[int, int]]:
+            self.taps.append((rx, ry))
+            return (True, (0, 0))
+
+    drv_exit = _ExitOnlyDriver()
+    rep = LoadoutInspector(driver=drv_exit, manifest=q7, step_delay_s=0.01).inspect_and_equip_all()  # type: ignore[arg-type]
+    assert rep.bag_opened is False
+    assert rep.blocked_on_login is True
+    assert drv_exit.taps == []
+
+    # (2) _launch_and_login after crash passes exit_report -> splash -> login -> main_city
+    class _CrashRecoveryDriver:
+        def __init__(self) -> None:
+            self.last_error = ""
+            self.started_pkg = False
+            self.stage = "exit_report"
+            self.inputs: List[str] = []
+            self.taps: List[Tuple[float, float]] = []
+
+        def get_top_package(self) -> str:
+            return "com.android.launcher3" if not self.started_pkg else q7.package_name
+
+        def start_package(self, pkg: str, comp: str = "") -> bool:
+            self.started_pkg = True
+            return True
+
+        def force_stop_package(self, pkg: str) -> bool:
+            return True
+
+        def capture_frame(self) -> np.ndarray:
+            if self.stage == "exit_report":
+                return exit_f
+            if self.stage == "splash":
+                return splash
+            if self.stage == "login":
+                return login_f
+            return city_f
+
+        def tap_norm(self, rx: float, ry: float) -> Tuple[bool, Tuple[int, int]]:
+            self.taps.append((round(rx, 3), round(ry, 3)))
+            if self.stage == "exit_report" and 0.74 <= rx <= 0.92 and 0.88 <= ry <= 0.97:
+                self.stage = "splash"
+            elif self.stage == "splash":
+                self.stage = "login"
+            elif self.stage == "login" and len(self.inputs) == 2:
+                self.stage = "city"
+            return (True, (0, 0))
+
+        def clear_and_input_text_norm(self, rx: float, ry: float, text: str, clear_count: int = 20) -> bool:
+            self.inputs.append(text)
+            return True
+
+    orch = TaskOrchestrator(registry=reg, vault=vault, pipeline_config=AutomationPipelineConfig())
+    orch._sleep = lambda _s: True  # type: ignore[method-assign]
+    drv_rec = _CrashRecoveryDriver()
+    ok = orch._launch_and_login(drv_rec, q7, acc, "TestPass123!", force_restart=True, tag="test")  # type: ignore[arg-type]
+    assert ok is True
+    assert drv_rec.started_pkg is True
+    assert len(drv_rec.taps) >= 3
+    assert 0.80 <= drv_rec.taps[0][0] <= 0.85 and 0.92 <= drv_rec.taps[0][1] <= 0.95
+    assert drv_rec.inputs == ["100001", "TestPass123!"]
+    assert drv_rec.stage == "city"
+
+    # (3) _navigate_to_arena_room clicks '继续进入游戏' when encountering exit_report
+    class _NavExitDriver:
+        def __init__(self) -> None:
+            self.stage = "exit_report"
+            self.taps: List[Tuple[float, float]] = []
+
+        def capture_frame(self) -> np.ndarray:
+            return exit_f if self.stage == "exit_report" else room_f
+
+        def tap_norm(self, rx: float, ry: float) -> Tuple[bool, Tuple[int, int]]:
+            self.taps.append((round(rx, 3), round(ry, 3)))
+            if self.stage == "exit_report" and 0.74 <= rx <= 0.92 and 0.88 <= ry <= 0.97:
+                self.stage = "room"
+            return (True, (0, 0))
+
+    drv_nav = _NavExitDriver()
+    assert orch._navigate_to_arena_room(drv_nav, q7, tag="test") is True  # type: ignore[arg-type]
+    assert len(drv_nav.taps) == 1
+    assert 0.80 <= drv_nav.taps[0][0] <= 0.85 and 0.92 <= drv_nav.taps[0][1] <= 0.95
+
+    # (4) SniperAutoFarmer directly taps '继续进入游戏' on exit_report
+    class _FakeDev:
+        display_label = "emulator-5554 · 1920x1080"
+
+    class _FarmerExitDriver:
+        def __init__(self) -> None:
+            self.serial = "emulator-5554"
+            self.last_error = ""
+            self.screen_size = (1920, 1080)
+            self.taps: List[Tuple[float, float]] = []
+            self.farmer_ref: Optional[SniperAutoFarmer] = None
+
+        def connect_first_available(self, _serial: str = "") -> _FakeDev:
+            return _FakeDev()
+
+        def capture_frame(self) -> np.ndarray:
+            return exit_f
+
+        def tap_norm(self, rx: float, ry: float) -> Tuple[bool, Tuple[int, int]]:
+            self.taps.append((round(rx, 3), round(ry, 3)))
+            if self.farmer_ref is not None:
+                self.farmer_ref.stop("verified_exit_report_tap")
+            return (True, (0, 0))
+
+    drv_farm = _FarmerExitDriver()
+    farmer = SniperAutoFarmer(
+        AutoFarmConfig(save_debug_screens=False),
+        driver=drv_farm,  # type: ignore[arg-type]
+    )
+    drv_farm.farmer_ref = farmer
+    farmer._sleep = lambda _s: not farmer._stop_event.is_set()  # type: ignore[method-assign]
+    farmer._run_loop()
+    assert len(drv_farm.taps) == 1
+    assert 0.80 <= drv_farm.taps[0][0] <= 0.85 and 0.92 <= drv_farm.taps[0][1] <= 0.95
