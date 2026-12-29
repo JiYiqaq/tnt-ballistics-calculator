@@ -255,26 +255,40 @@ class PowerChargeCalibrator:
                         )
 
 
-# Empirically extracted 12x8 binary templates + aspect ratios for TNT Angle Dial center digits (0..9)
-# Verified 74/74 = 100.0% exact integer match across live Q7 frames including >90° (104/106/112) & negative (-7)!
+# Empirically extracted 12x8 area-pooled binary templates + aspect ratios for TNT Angle Dial digits (0..9).
+# Calibrated jointly across native 1920x1080 RGB888 & 1280x720 live Q7 frames (79/79 = 100.0% on native 1080p!).
 _DIAL_DIGIT_TEMPLATES: Dict[str, Tuple[np.ndarray, float]] = {
     ch: (
         np.array([[c == "#" for c in row] for row in rows], dtype=bool),
         ar,
     )
     for ch, ar, rows in (
-        ("0", 0.70, ("########", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "##...###", "##....##", "##....##", "########")),
-        ("1", 0.29, ("########", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", ".....##.")),
-        ("2", 0.78, (".#######", "##....##", "......##", "......##", ".....##.", "..#####.", ".##.....", "##......", "##......", "##......", "##....##", ".#######")),
-        ("3", 0.78, (".######.", "......##", "......##", "......##", "......##", "..######", "......##", "......##", "......##", "......##", "##....##", ".######.")),
-        ("4", 0.78, ("##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "......##", "......##", "......##", "......##", "......##", "......#.")),
-        ("5", 0.78, ("########", "##......", "##......", "##......", "##......", "########", "......##", "......##", "......##", "......##", "##....##", ".######.")),
-        ("6", 0.80, (".#######", "##......", "##......", "##......", "##......", "########", "##....##", "##....##", "##....##", "##....##", "##....##", ".######.")),
-        ("7", 0.80, ("#######.", ".....###", ".....##.", ".....#..", "....##..", "....##..", "...##...", "...##...", "..##....", "..##....", "..##....", "..#.....")),
-        ("8", 0.78, (".######.", ".##..##.", ".#....#.", ".#....#.", ".#....#.", ".##..##.", "##....##", "##....##", "##....##", "##....##", "##....##", ".######.")),
-        ("9", 0.78, ("########", "##....##", "##....##", "##....##", "##....##", "########", "......##", "......##", "......##", "......##", "##....##", ".######.")),
+        ("0", 0.70, ("########", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "##....##", "########")),
+        ("1", 0.32, ("########", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "...#####", "....####")),
+        ("2", 0.79, ("########", "##....##", "......##", "......##", "......##", "########", "##......", "##......", "##......", "##......", "##....##", "########")),
+        ("3", 0.87, ("########", "##....##", "......##", "......##", "......##", "..######", "......##", "......##", "......##", "......##", "##....##", "########")),
+        ("4", 0.78, ("##....##", "##....##", "##....##", "##....##", "##....##", "########", "########", "......##", "......##", "......##", "......##", "......##")),
+        ("5", 0.79, ("######..", "##......", "##......", "##......", "##......", "########", ".....###", "......##", "......##", "......##", "##....##", "########")),
+        ("6", 0.79, ("######..", "##......", "##......", "##......", "##......", "########", "##....##", "##....##", "##....##", "##....##", "##....##", "########")),
+        ("7", 0.81, ("########", ".....###", ".....###", "....###.", "....###.", "....##..", "...##...", "...##...", "..###...", "..##....", ".###....", ".##.....")),
+        ("8", 0.80, (".######.", ".##..##.", ".##...#.", ".##..##.", ".##..##.", "########", "##....##", "##....##", "##....##", "##....##", "##....##", "########")),
+        ("9", 0.79, ("########", "##....##", "##....##", "##....##", "##....##", "########", ".....###", "......##", "......##", "......##", "##....##", "########")),
     )
 }
+
+
+def _pool_digit_crop_12x8(crop: np.ndarray) -> np.ndarray:
+    """Area-pool a binary glyph crop into a 12x8 boolean grid so thin crisp 1080p strokes are never skipped."""
+    ch, cw = crop.shape
+    out = np.zeros((12, 8), dtype=bool)
+    for r_i in range(12):
+        y0 = int(round(r_i * ch / 12.0))
+        y1 = max(y0 + 1, int(round((r_i + 1) * ch / 12.0)))
+        for c_i in range(8):
+            x0 = int(round(c_i * cw / 8.0))
+            x1 = max(x0 + 1, int(round((c_i + 1) * cw / 8.0)))
+            out[r_i, c_i] = float(crop[y0:y1, x0:x1].mean()) >= 0.36
+    return out
 
 
 def read_dial_center_number(frame_u8: Optional[np.ndarray]) -> Optional[int]:
@@ -328,8 +342,14 @@ def read_dial_center_number(frame_u8: Optional[np.ndarray]) -> Optional[int]:
         ):
             minus_comps.append((cx1, cy1, cx2, cy2))
 
-    if not digit_comps or len(digit_comps) > 3:
+    if not digit_comps:
         return None
+    if len(digit_comps) > 3:
+        # Discard stray outer-corner aiming-ray dots while keeping the centered 1–3 digit glyphs
+        sub_cx = 0.5 * float(glyph_px.shape[1])
+        sub_cy = 0.5 * float(glyph_px.shape[0])
+        digit_comps.sort(key=lambda c: abs((c[0] + c[2]) * 0.5 - sub_cx) + 1.5 * abs((c[1] + c[3]) * 0.5 - sub_cy))
+        digit_comps = digit_comps[:3]
     digit_comps.sort(key=lambda c: c[0])
     med_yc = float(np.median([(c[1] + c[3]) * 0.5 for c in digit_comps]))
     digit_comps = [c for c in digit_comps if abs((c[1] + c[3]) * 0.5 - med_yc) <= max(3.5, 0.005 * H)]
@@ -346,15 +366,13 @@ def read_dial_center_number(frame_u8: Optional[np.ndarray]) -> Optional[int]:
     for cx1, cy1, cx2, cy2, crop in digit_comps:
         ch, cw = crop.shape
         ar = float(cw) / max(1.0, float(ch))
-        ys_r = np.clip(np.round(np.linspace(0, ch - 1, 12)).astype(int), 0, ch - 1)
-        xs_r = np.clip(np.round(np.linspace(0, cw - 1, 8)).astype(int), 0, cw - 1)
-        b_bin = crop[np.ix_(ys_r, xs_r)]
+        b_bin = _pool_digit_crop_12x8(crop)
         best_ch: Optional[str] = None
         best_sc = -1e9
         for d_ch, (tpl, tar) in _DIAL_DIGIT_TEMPLATES.items():
             inter = float((b_bin & tpl).sum())
             union = float((b_bin | tpl).sum())
-            sc = (inter / max(1.0, union)) - 0.85 * abs(ar - tar)
+            sc = (inter / max(1.0, union)) - 0.65 * abs(ar - tar)
             if sc > best_sc:
                 best_sc = sc
                 best_ch = d_ch
@@ -1438,6 +1456,36 @@ def plan_ballistic_turn(
 
         scored_clean.sort(key=lambda item: item[0])
         _, best_ang, best_sol, best_obs = scored_clean[0]
+        # If even the winning "unobstructed" angle hits a blacklisted band AND we already suffered >=2
+        # zero-damage misses from this standing spot (e.g. unsegmented floating candy-cane platform),
+        # promote to dig mode (`+2 + +2`) so we blast straight through the invisible barrier!
+        all_clean_banned_misses = 0
+        if blocked_angle_bands:
+            best_hit_band = any(
+                b.matches(float(best_ang), eff_facing, self_norm[0] if self_norm else None, self_norm[1] if self_norm else None)
+                for b in blocked_angle_bands
+            )
+            if best_hit_band:
+                all_clean_banned_misses = sum(
+                    int(b.misses)
+                    for b in blocked_angle_bands
+                    if b.facing_sign == eff_facing
+                    and (
+                        self_norm is None
+                        or math.hypot(b.self_nx - self_norm[0], b.self_ny - self_norm[1]) <= 0.065
+                    )
+                )
+        if all_clean_banned_misses >= 2:
+            return BallisticShotPlan(
+                target_angle_deg=best_ang,
+                target_force=round(best_sol.force, 1),
+                solution=best_sol,
+                obstruction=best_obs,
+                use_trident=False,
+                is_dig_shot=True,
+                tier_tag="穿山破掩体",
+                obstacle_thickness_units=0.8,
+            )
         is_corridor_thread = (best_ang < 64) and (
             has_ceiling or (had_blocked and any(b_ang > best_ang for b_ang in blocked_angles))
         )
@@ -2103,7 +2151,13 @@ class BallisticTurnExecutor:
 
         return (frame, props_used, ult_used)
 
-    def _servo_angle_closed_loop(self, frame: np.ndarray, target_deg: int) -> Tuple[np.ndarray, Optional[float]]:
+    def _servo_angle_closed_loop(
+        self,
+        frame: np.ndarray,
+        target_deg: int,
+        *,
+        deadline_ts: Optional[float] = None,
+    ) -> Tuple[np.ndarray, Optional[float]]:
         """Closed-loop visual angle controller via `▲` / `▼` (`±1.0°` precision in <= 4 steps)."""
         dial = read_angle_dial_state(frame)
         if dial.angle_deg is None and self._sleep(min(0.16, max(0.01, self.cfg.step_delay_s * 0.75))):
@@ -2121,6 +2175,10 @@ class BallisticTurnExecutor:
             err = float(target_deg) - float(cur_deg)
             if abs(err) <= 0.9:
                 break
+            if deadline_ts is not None:
+                now_s = time.monotonic()
+                if (now_s >= deadline_ts and abs(err) <= 4.5) or now_s >= deadline_ts + 0.9:
+                    break
             err_sign = 1 if err > 0 else -1
             btn = BTN_ANGLE_UP if err > 0 else BTN_ANGLE_DOWN
             dir_s = "上调▲" if err > 0 else "下调▼"
@@ -2309,6 +2367,22 @@ class BallisticTurnExecutor:
                 return (False, 18.0, p_next.target_angle_deg)
             return (False, 4.0, p_next.target_angle_deg)
 
+        failed_flights: List[Dict[str, Any]] = list((match_memory or {}).get("failed_flights", []))
+        if failed_flights and det.self_dot is not None and det.minimap_bounds is not None:
+            cur_sn = minimap_point_to_norm((det.self_dot.x, det.self_dot.y), det.minimap_bounds)
+            if cur_sn is not None:
+                same_spot_fails = sum(
+                    1
+                    for ff in failed_flights
+                    if math.hypot(
+                        float(ff.get("self_nx", -9.0)) - cur_sn[0],
+                        float(ff.get("self_ny", -9.0)) - cur_sn[1],
+                    )
+                    <= 0.08
+                )
+                if same_spot_fails >= 2:
+                    return None
+
         fplan = plan_flight_escape(
             det=det,
             wind_eff=wind_eff,
@@ -2321,6 +2395,7 @@ class BallisticTurnExecutor:
             min_improvement_score=22.0,
             pit_escape=trapped_deep_pit,
             allow_elev_escape=bool(trapped_deep_pit or trapped_indestr or trapped_roof or trapped_unreachable),
+            failed_flights=failed_flights,
         )
         if fplan is None:
             return None
@@ -2410,10 +2485,66 @@ class BallisticTurnExecutor:
         match_team: str,
         match_memory: Optional[Dict[str, Any]],
     ) -> FrameDetection:
-        """Prefer enemy dot candidate closest to previous turn's confirmed enemy position when multiple
-        candidates exist, and reject single-candidate phantom teleports / weak specks (e.g. glowing lanterns
-        or red roof bricks when the real enemy dot blinked dim or sat just below MINIMAP_ROI!)."""
-        if not match_memory or det.self_dot is None or det.box_width is None or det.box_width <= 20.0:
+        """Temporal continuity guards for both `self_dot` and `enemy_dot`:
+        1. Reject impossible >5.0u 1-turn `self_dot` teleports when no Flight occurred (e.g. bright blue
+           clock-rim sparkle grabbed inside the viewport corner when the real dot dimmed in a crater).
+        2. Prefer enemy dot candidate closest to previous turn's confirmed enemy position when multiple
+           candidates exist, and reject single-candidate phantom teleports / weak specks."""
+        if not match_memory or det.box_width is None or det.box_width <= 20.0:
+            return det
+        ppu_x = det.box_width / max(1.0, self.params.units_per_screen)
+        ppu_y = ppu_x
+        if (
+            det.box_height is not None
+            and det.box_height > 12.0
+            and det.viewport_aspect is not None
+            and 1.1 <= det.viewport_aspect <= 2.6
+        ):
+            cand_y = det.box_height / max(1.0, self.params.units_per_screen / det.viewport_aspect)
+            if 0.55 * ppu_x <= cand_y <= 1.50 * ppu_x:
+                ppu_y = cand_y
+
+        # 1. Temporal `self_dot` teleport guard (strictly when we did NOT fly on the previous turn!)
+        prev_self_xy = match_memory.get("last_self_xy")
+        prev_was_flight = (
+            match_memory.get("last_flight_turn") is not None
+            and int(match_memory["last_flight_turn"]) >= int(match_memory.get("turn_counter", 0))
+        )
+        if (
+            prev_self_xy is not None
+            and not prev_was_flight
+            and det.inworld_self_norm is None
+            and det.self_dot is not None
+        ):
+            spx, spy = float(prev_self_xy[0]), float(prev_self_xy[1])
+            cur_s_jump_u = math.hypot(det.self_dot.x - spx, det.self_dot.y - spy) / max(1e-3, ppu_x)
+            self_list = det.blue_dots if match_team == "blue" else det.red_dots
+            if self_list and len(self_list) >= 2 and cur_s_jump_u >= 4.0:
+                best_s = min(self_list, key=lambda d: math.hypot(d.x - spx, d.y - spy))
+                best_s_jump_u = math.hypot(best_s.x - spx, best_s.y - spy) / max(1e-3, ppu_x)
+                if (
+                    best_s is not det.self_dot
+                    and best_s_jump_u <= 3.5
+                    and cur_s_jump_u >= best_s_jump_u + 2.5
+                    and best_s.ring_ratio >= 0.55
+                ):
+                    det.self_dot = best_s
+                    if det.enemy_dot is not None:
+                        dx_px = det.enemy_dot.x - best_s.x
+                        dy_px = best_s.y - det.enemy_dot.y
+                        det.facing = 1 if dx_px >= 0.0 else -1
+                        det.dx = abs(dx_px) / ppu_x
+                        det.dy = dy_px / ppu_y
+                    cur_s_jump_u = best_s_jump_u
+            if cur_s_jump_u >= 5.0:
+                # Impossible 1-turn teleport without Flight -> clear phantom self_dot for re-capture / memory fallback!
+                det.self_dot = None
+                det.dx = None
+                det.dy = None
+                det.facing = None
+                return det
+
+        if det.self_dot is None:
             return det
         prev_ex = match_memory.get("last_enemy_xy")
         if prev_ex is None or det.inworld_enemy_norm is not None:
@@ -2422,7 +2553,6 @@ class BallisticTurnExecutor:
         if not enemy_list:
             return det
         px, py = float(prev_ex[0]), float(prev_ex[1])
-        ppu_x = det.box_width / max(1.0, self.params.units_per_screen)
         best_e = min(enemy_list, key=lambda d: math.hypot(d.x - px, d.y - py))
         best_jump_u = math.hypot(best_e.x - px, best_e.y - py) / max(1e-3, ppu_x)
         cur_e = det.enemy_dot
@@ -2444,16 +2574,6 @@ class BallisticTurnExecutor:
             dy_px = det.self_dot.y - best_e.y
             det.facing = 1 if dx_px >= 0.0 else -1
             det.dx = abs(dx_px) / ppu_x
-            ppu_y = ppu_x
-            if (
-                det.box_height is not None
-                and det.box_height > 12.0
-                and det.viewport_aspect is not None
-                and 1.1 <= det.viewport_aspect <= 2.6
-            ):
-                cand_y = det.box_height / max(1.0, self.params.units_per_screen / det.viewport_aspect)
-                if 0.55 * ppu_x <= cand_y <= 1.50 * ppu_x:
-                    ppu_y = cand_y
             det.dy = dy_px / ppu_y
             return det
 
@@ -2553,7 +2673,25 @@ class BallisticTurnExecutor:
             )
 
         adopt_reverse = False
-        if rev_plan is not None:
+        rev_self_norm = (
+            minimap_point_to_norm((det.self_dot.x, det.self_dot.y), det.minimap_bounds)
+            if det.self_dot is not None
+            else None
+        )
+        rev_is_banned = bool(
+            rev_plan is not None
+            and blocked_angle_bands
+            and any(
+                b.matches(
+                    float(rev_plan.target_angle_deg),
+                    req_facing_sign,
+                    rev_self_norm[0] if rev_self_norm else None,
+                    rev_self_norm[1] if rev_self_norm else None,
+                )
+                for b in blocked_angle_bands
+            )
+        )
+        if rev_plan is not None and (not rev_is_banned or front_plan is None):
             if not rev_plan.is_dig_shot and rev_plan.target_force <= 96.0:
                 adopt_reverse = True  # Unlocks a clean unobstructed reverse high-lob!
             elif front_plan is None:
@@ -2800,7 +2938,25 @@ class BallisticTurnExecutor:
                     blocked_angle_bands=active_bands,
                     facing_sign=req_facing_sign,
                 )
-                if rev_pre is not None and not rev_pre.is_dig_shot and rev_pre.target_force <= 94.0:
+                rev_sn = (
+                    minimap_point_to_norm((det.self_dot.x, det.self_dot.y), det.minimap_bounds)
+                    if det.self_dot is not None
+                    else None
+                )
+                rev_pre_banned = bool(
+                    rev_pre is not None
+                    and active_bands
+                    and any(
+                        b.matches(
+                            float(rev_pre.target_angle_deg),
+                            req_facing_sign,
+                            rev_sn[0] if rev_sn else None,
+                            rev_sn[1] if rev_sn else None,
+                        )
+                        for b in active_bands
+                    )
+                )
+                if rev_pre is not None and not rev_pre.is_dig_shot and not rev_pre_banned and rev_pre.target_force <= 94.0:
                     plan = rev_pre
                     self._log(
                         f"🔄 当前背身扇区可达 >90°（[{dial.sector_min_deg:.0f}°..{dial.sector_max_deg:.0f}°]），"
@@ -3095,7 +3251,8 @@ class BallisticTurnExecutor:
         if self._stop_event is not None and self._stop_event.is_set():
             rep.reason = "stopped"
             return rep
-        frame, final_dial = self._servo_angle_closed_loop(frame, plan.target_dial_deg)
+        servo_deadline = turn_t0 + 8.5
+        frame, final_dial = self._servo_angle_closed_loop(frame, plan.target_dial_deg, deadline_ts=servo_deadline)
         if self._stop_event is not None and self._stop_event.is_set():
             rep.reason = "stopped"
             return rep

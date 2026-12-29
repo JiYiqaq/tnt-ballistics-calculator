@@ -463,7 +463,7 @@ def evaluate_previous_shot(
     if last_shot is None:
         return None
 
-    # 1. Flight relocation verification
+    # 1. Flight relocation verification (detect wall-slam failed flights so we don't repeat them!)
     if last_shot.was_flight:
         cur_self_norm = (
             minimap_point_to_norm((cur_det.self_dot.x, cur_det.self_dot.y), cur_det.minimap_bounds)
@@ -476,7 +476,30 @@ def evaluate_previous_shot(
                 cur_self_norm[0] - last_shot.flight_expected_norm[0],
                 cur_self_norm[1] - last_shot.flight_expected_norm[1],
             )
-            msg = f"✈ 上回合飞行着陆核验完成（落点归一化偏差 {err_norm:.3f}）"
+            moved_norm = (
+                math.hypot(
+                    cur_self_norm[0] - last_shot.self_xy_norm[0],
+                    cur_self_norm[1] - last_shot.self_xy_norm[1],
+                )
+                if last_shot.self_xy_norm is not None
+                else 999.0
+            )
+            if err_norm >= 0.14 and moved_norm <= 0.10 and last_shot.self_xy_norm is not None:
+                failed_list: List[Dict[str, Any]] = match_memory.setdefault("failed_flights", [])
+                failed_list.append(
+                    {
+                        "facing_sign": int(last_shot.facing_sign),
+                        "angle_deg": float(last_shot.angle_deg),
+                        "self_nx": float(last_shot.self_xy_norm[0]),
+                        "self_ny": float(last_shot.self_xy_norm[1]),
+                    }
+                )
+                msg = (
+                    f"⚠ 上回合飞行疑似撞障未脱困（落点偏差 {err_norm:.3f}、位移 {moved_norm:.3f}），"
+                    f"已暂避该站位 {last_shot.angle_deg:.0f}°±14° 飞行起飞角"
+                )
+            else:
+                msg = f"✈ 上回合飞行着陆核验完成（落点归一化偏差 {err_norm:.3f}）"
         return ShotEvaluationResult(outcome="flight_landed", summary=msg)
 
     # 2. Combat shot HP delta check (strictly compare matching HUD sources!)
@@ -582,15 +605,34 @@ def evaluate_previous_shot(
         # Case B: Allegedly unobstructed shot (or ultimate) yielded 0 damage -> blacklist angle band at this spot!
         if (not last_shot.was_dig_shot) and last_shot.self_xy_norm is not None:
             match_memory["consec_zero_dmg_digs"] = 0
-            # On non-ceiling maps, a low/mid shot (`<= 64°`) hitting a near-muzzle wall/hub (e.g. FerrisWheel rim
-            # or UFO hub) physically blocks LOWER angles too: bias the band downward `[angle-10°, angle+7°]`
-            # so the next turn climbs OVER the wall instead of ducking lower into it!
+            # On non-ceiling maps, a low/mid shot (`<= 46°`) hitting an unsegmented lip/mound right in front
+            # of the muzzle blocks the entire low wedge: ban upward `[angle-8°, angle+16°]` so the next turn
+            # leaps straight into High Lob (`>= 60°`) instead of creeping `+8°` turn after turn (`25->33->41`)!
+            # On a 2nd low/mid invisible-obstacle miss from the same spot, extend ban up to `max(angle+20°, 58°)`.
             has_ceil = bool(detect_overhead_ceiling(cur_det)[0]) if cur_det.terrain_mask is not None else False
-            if float(last_shot.angle_deg) <= 64.0 and not has_ceil:
-                band_center = max(10.0, float(last_shot.angle_deg) - 1.5)
+            ang_f = float(last_shot.angle_deg)
+            bands = match_memory.setdefault("blocked_angle_bands", [])
+            same_spot_low_misses = sum(
+                1
+                for b in bands
+                if b.facing_sign == int(last_shot.facing_sign)
+                and b.angle_deg <= 55.0
+                and math.hypot(b.self_nx - float(last_shot.self_xy_norm[0]), b.self_ny - float(last_shot.self_xy_norm[1])) <= 0.065
+            )
+            if ang_f <= 42.0 and not has_ceil:
+                if same_spot_low_misses >= 1:
+                    hi_ban = max(ang_f + 20.0, 58.0)
+                    lo_ban = max(-10.0, ang_f - 10.0)
+                    band_center = 0.5 * (lo_ban + hi_ban)
+                    band_hw = 0.5 * (hi_ban - lo_ban)
+                else:
+                    band_center = ang_f + 4.0
+                    band_hw = 12.0
+            elif ang_f <= 64.0 and not has_ceil:
+                band_center = max(10.0, ang_f - 1.5)
                 band_hw = 8.5
             else:
-                band_center = float(last_shot.angle_deg)
+                band_center = ang_f
                 band_hw = 4.5
             band = BlockedAngleBand(
                 angle_deg=band_center,
@@ -600,12 +642,17 @@ def evaluate_previous_shot(
                 self_ny=float(last_shot.self_xy_norm[1]),
                 misses=1,
             )
-            bands = match_memory.setdefault("blocked_angle_bands", [])
             merged = False
             for b in bands:
-                if b.matches(float(last_shot.angle_deg), band.facing_sign, band.self_nx, band.self_ny):
+                if b.matches(ang_f, band.facing_sign, band.self_nx, band.self_ny):
                     b.misses += 1
-                    b.half_width_deg = min(12.0, b.half_width_deg + 2.5)
+                    if ang_f <= 42.0 and not has_ceil:
+                        lo_b = min(b.angle_deg - b.half_width_deg, ang_f - 8.0)
+                        hi_b = max(b.angle_deg + b.half_width_deg, max(ang_f + 18.0, 58.0))
+                        b.angle_deg = 0.5 * (lo_b + hi_b)
+                        b.half_width_deg = min(36.0, 0.5 * (hi_b - lo_b))
+                    else:
+                        b.half_width_deg = min(14.0, b.half_width_deg + 2.5)
                     merged = True
                     break
             if not merged:
@@ -680,7 +727,14 @@ def _trace_flight_landing(
         if my >= by1 + 1.0:
             cx = int(round(mx * sc))
             cy = int(round(my * sc))
-            if 0 <= cx < W and 0 <= cy < H and mask[cy, cx]:
+            hit_solid = 0 <= cx < W and 0 <= cy < H and bool(mask[cy, cx])
+            # Add a small ±1px character-body clearance envelope during flight ascent (t >= 0.34s)
+            # so trajectories that graze right through wide walls/helms (e.g. PirateShip helm) are rejected!
+            if not hit_solid and t >= 0.34 and 2 <= cx < W - 2 and 2 <= cy < H - 2:
+                _, vy_chk = velocity_at(t, angle_deg, force, 0.0, flight_params)
+                if vy_chk >= -0.05:
+                    hit_solid = bool(mask[cy - 1 : cy + 2, cx - 1 : cx + 2].mean() >= 0.55)
+            if hit_solid:
                 # Ignore first 0.28s right next to launch feet
                 if t < 0.28:
                     prev_t = t
@@ -799,6 +853,7 @@ def plan_flight_escape(
     min_improvement_score: float = 15.0,
     pit_escape: bool = False,
     allow_elev_escape: bool = False,
+    failed_flights: Sequence[Dict[str, Any]] = (),
 ) -> Optional[FlightEscapePlan]:
     """Search for a 100%-cliff-safe TNT Flight relocation that escapes an indestructible/trapped spot.
 
@@ -848,12 +903,26 @@ def plan_flight_escape(
     cand_forces = [20.0, 26.0, 32.0, 38.0, 44.0, 50.0, 58.0, 66.0, 74.0, 82.0]
 
     best_plan: Optional[FlightEscapePlan] = None
+    self_norm_cur = minimap_point_to_norm((det.self_dot.x, det.self_dot.y), det.minimap_bounds)
     # Prioritize flying toward enemy side (or backing up ONLY if it unlocks clean attack / high-ground pit escape)
     facing_candidates = [int(req_facing_sign), -int(req_facing_sign)]
 
     for f_sign in facing_candidates:
         f_name = "right" if f_sign > 0 else "left"
         for ang in cand_angles:
+            if failed_flights and self_norm_cur is not None:
+                skip_failed = any(
+                    int(ff.get("facing_sign", 0)) == f_sign
+                    and abs(float(ff.get("angle_deg", -999.0)) - float(ang)) <= 14.0
+                    and math.hypot(
+                        float(ff.get("self_nx", -9.0)) - self_norm_cur[0],
+                        float(ff.get("self_ny", -9.0)) - self_norm_cur[1],
+                    )
+                    <= 0.08
+                    for ff in failed_flights
+                )
+                if skip_failed:
+                    continue
             for force in cand_forces:
                 land = _trace_flight_landing(
                     det,

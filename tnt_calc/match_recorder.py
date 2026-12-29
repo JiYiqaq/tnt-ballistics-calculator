@@ -431,15 +431,17 @@ def _scan_power_bar_patch(pb: np.ndarray, *, strict_red_tick: bool = False) -> T
             power_fill = round(min(100.0, max(0.0, (last_on / max(1, bar_w - 1)) * 100.0)), 1)
 
     # 2a. Real game persistent last-shot translucent crimson bar from 0 -> F_last (RGB ~ [146, 48, 45]).
-    # Over bright blue sky, B rises to ~89 so `r - b` narrows to ~42-55 while `r - g` stays >= 70;
-    # requiring BOTH upper and lower halves to carry crimson fill rejects red map scenery (e.g. ChineseKnot)
-    # bleeding through ONLY the lower half of the empty translucent power bar while keeping 100% of real fills!
-    crim_mask = (r > 100) & ((r - g) > 46) & ((r - b) > 32) & (g < 95)
+    # Over bright blue sky/cyan ocean waves, lower-half B rises to ~87 so `r - b` narrows to ~22-30 while
+    # upper-half stays strongly crimson (`r - g > 46, r - b > 32`); requiring strong upper-half crimson AND
+    # consistent lower-half crimson rejects red lower-edge map scenery (e.g. ChineseKnot) while staying 100%
+    # accurate over bright cyan shark-ocean backgrounds!
+    crim_top = (r > 100) & ((r - g) > 46) & ((r - b) > 32) & (g < 95)
+    crim_bot = (r > 96) & ((r - g) > 34) & ((r - b) > 18) & (g < 98)
     if pb.shape[0] >= 6:
         mh_c = pb.shape[0] // 2
-        crimson_col = (crim_mask[:mh_c, :].mean(axis=0) > 0.30) & (crim_mask[mh_c:, :].mean(axis=0) > 0.30)
+        crimson_col = (crim_top[:mh_c, :].mean(axis=0) > 0.30) & (crim_bot[mh_c:, :].mean(axis=0) > 0.30)
     else:
-        crimson_col = crim_mask.mean(axis=0) > 0.45
+        crimson_col = crim_top.mean(axis=0) > 0.45
     power_mark: Optional[float] = None
     scan_start = 0 if gold_last_on < 0 else min(bar_w - 1, gold_last_on + 2)
     probe_end = min(bar_w, scan_start + max(start_zone, 8))

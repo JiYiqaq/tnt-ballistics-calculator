@@ -731,7 +731,7 @@ class AdbDriver:
         if not self.serial:
             self.last_error = "未选择 ADB 设备"
             return False
-        dur = max(20, min(5000, int(duration_ms)))
+        dur = max(20, min(5600, int(duration_ms)))
         ix, iy = int(x), int(y)
         rc, _, _ = self._run(
             ["-s", self.serial, "shell", "input", "swipe", str(ix), str(iy), str(ix), str(iy), str(dur)],

@@ -1501,3 +1501,291 @@ def test_v2130_facing_sync_rescue_prevents_firing_backwards_when_probe_stuck():
     rep = ex.execute_turn(sim.capture_frame(), det, match_team="blue")
     assert rep.fired is True
     assert sim.facing == "right"
+
+
+def test_v2150_dial_ocr_1080p_square_font_and_adb_hold_5600ms_and_ocean_power_bar():
+    """Verify v2.15.0 core sensor & actuator fixes:
+    1. Area-pooled Angle Dial center OCR reads crisp 1080p square 7-segment digits `93`, `95`, `124`
+       accurately (eliminating live 1080p `2->0 / 3->9 / 9->0` misreads that broke `>90°` facing!).
+    2. `AdbDriver.touch_hold` allows up to 5600ms (no 5000ms / 94.1 force truncation on 95..99.5 shots!).
+    3. `_scan_power_bar_patch` reads translucent crimson fills accurately over bright cyan shark-ocean
+       waves (lower half `r-g ~ 44, r-b ~ 28`) while staying immune to red-only lower-edge cloth.
+    """
+    from tnt_calc.adb_driver import AdbDriver
+    from tnt_calc.ballistic_ai import DIAL_CENTER_XY, _DIAL_DIGIT_TEMPLATES, read_dial_center_number
+    from tnt_calc.match_recorder import _scan_power_bar_patch
+
+    # 1. Synthetic crisp 1920x1080 dial center rendering for `124`, `95`, `93`
+    def _render_1080p_dial_num(num_str: str) -> np.ndarray:
+        H, W = 1080, 1920
+        frame = np.full((H, W, 3), (45, 55, 65), dtype=np.uint8)
+        cx, cy = int(round(DIAL_CENTER_XY[0] * W)), int(round(DIAL_CENTER_XY[1] * H))
+        gh = 24
+        widths = [8 if ch == "1" else 19 for ch in num_str]
+        gap = 5
+        tot_w = sum(widths) + gap * (len(widths) - 1)
+        x_cur = cx - tot_w // 2
+        y0 = cy - gh // 2
+        # Dark outline halo behind digits
+        frame[y0 - 3 : y0 + gh + 3, x_cur - 4 : x_cur + tot_w + 4] = (18, 22, 28)
+        for ch, gw in zip(num_str, widths):
+            tpl, _ = _DIAL_DIGIT_TEMPLATES[ch]
+            for py in range(gh):
+                tr = min(11, int(py * 12 / gh))
+                for px in range(gw):
+                    tc = min(7, int(px * 8 / gw))
+                    if tpl[tr, tc]:
+                        frame[y0 + py, x_cur + px] = (242, 244, 246)
+            x_cur += gw + gap
+        return frame
+
+    for expected in (124, 95, 93, 29, 32, 42, 59):
+        assert read_dial_center_number(_render_1080p_dial_num(str(expected))) == expected
+
+    # 2. AdbDriver.touch_hold preserves 5250ms (was previously truncated to 5000ms -> 94.1 force!)
+    drv = AdbDriver()
+    drv.serial = "emulator-5554"
+    sent_args: List[List[str]] = []
+
+    def _fake_run(args, timeout=3.0, text=True):
+        sent_args.append(list(args))
+        return (0, "", "")
+
+    drv._run = _fake_run  # type: ignore[method-assign]
+    assert drv.touch_hold(1680, 910, duration_ms=5250) is True
+    assert sent_args and sent_args[0][-1] == "5250"
+
+    # 3. Ocean wave lower-half attenuation inside crimson power bar still reads ~50.0 (not 36!)
+    pb = np.full((26, 600, 3), (45, 95, 115), dtype=np.uint8)
+    fill_end = int(round(0.50 * 599))
+    pb[:13, : fill_end + 1] = (128, 66, 76)   # Upper half strong crimson
+    pb[13:, : fill_end + 1] = (116, 71, 87)   # Lower half over bright cyan ocean wave (`r-g=45, r-b=29`)
+    pf, pm = _scan_power_bar_patch(pb, strict_red_tick=True)
+    assert pf == 0.0
+    assert pm is not None and 48.5 <= pm <= 51.5
+
+
+def test_v2150_temporal_self_dot_teleport_guard_rejects_clock_sparkle():
+    """Verify v2.15.0 Fix 5: when no Flight occurred on the previous turn, an impossible >5u 1-turn
+    `self_dot` teleport (e.g. Clock map blue rim sparkle when real dot blinked dim) is rejected cleanly.
+    """
+    from tests.test_ballistic_ai_phase3 import _SimulatedBallisticBattleDriver
+
+    sim = _SimulatedBallisticBattleDriver()
+    ex = BallisticTurnExecutor(
+        driver=sim,  # type: ignore[arg-type]
+        params=PhysicsParams(),
+        calibrator=PowerChargeCalibrator(),
+    )
+    mem = {"turn_counter": 5, "last_self_xy": (75.0, 61.0), "last_enemy_xy": (324.0, 181.0), "last_facing": 1, "last_dx": 13.6}
+
+    # Single phantom self_dot jumping 11.8u right to (291, 54) -> must be rejected!
+    det_jump = FrameDetection(
+        self_dot=DotCandidate(x=291.0, y=54.0, score=7.9, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=324.0, y=181.0, score=7.6, ring_ratio=1.0),
+        blue_dots=[DotCandidate(x=291.0, y=54.0, score=7.9, ring_ratio=1.0)],
+        red_dots=[DotCandidate(x=324.0, y=181.0, score=7.6, ring_ratio=1.0)],
+        box_width=216.0,
+        dx=1.85,
+        dy=-6.5,
+        facing=1,
+    )
+    refined = ex._refine_detection_with_match_memory(det_jump, "blue", mem)
+    assert refined.self_dot is None
+    assert refined.dx is None
+
+    # After an actual Flight turn (`last_flight_turn == turn_counter`), large self relocation IS allowed!
+    mem_fly = dict(mem, last_flight_turn=5)
+    det_fly = FrameDetection(
+        self_dot=DotCandidate(x=291.0, y=54.0, score=9.0, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=324.0, y=181.0, score=9.0, ring_ratio=1.0),
+        blue_dots=[DotCandidate(x=291.0, y=54.0, score=9.0, ring_ratio=1.0)],
+        red_dots=[DotCandidate(x=324.0, y=181.0, score=9.0, ring_ratio=1.0)],
+        box_width=216.0,
+        dx=1.85,
+        dy=-6.5,
+        facing=1,
+    )
+    refined_fly = ex._refine_detection_with_match_memory(det_fly, "blue", mem_fly)
+    assert refined_fly.self_dot is not None
+    assert refined_fly.dx == pytest.approx(1.85)
+
+
+def test_v2150_low_angle_invisible_obstacle_jumps_over_and_all_banned_promotes_dig():
+    """Verify v2.15.0 Fix 6:
+    1. Low-angle (`25°`) invisible obstacle miss bans upward `[17°..41°]` (not stopping at `32°`!),
+       and a 2nd low miss expands up to `58°` so the AI jumps straight to High Lob instead of climbing +8°/turn.
+    2. When even the winning clean angle hits an active blacklist band with >=2 misses from this spot,
+       `plan_ballistic_turn` promotes to dig mode (`is_dig_shot=True`) to blast through unsegmented barriers.
+    """
+    params = PhysicsParams()
+    mask = np.zeros((198, 318), dtype=bool)
+    det = FrameDetection(
+        self_dot=DotCandidate(x=75.0, y=140.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=245.0, y=140.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=mask,
+        terrain_scale=1.0,
+        dx=11.33,
+        dy=0.0,
+        facing=1,
+    )
+    self_n = minimap_point_to_norm((75.0, 140.0), det.minimap_bounds)
+    assert self_n is not None
+
+    # Build minimal frame with unchanged enemy HP on top HUD
+    from tnt_calc.battle_learning import read_enemy_hp_ratio_with_source
+
+    f_hp = np.zeros((720, 1280, 3), dtype=np.uint8)
+    f_hp[34:48, 725:895] = (50, 220, 80)  # Right team (enemy) green bar
+    hp_init, hp_src = read_enemy_hp_ratio_with_source(f_hp, "blue")
+    assert hp_init is not None and hp_init > 0.5
+    mem: Dict[str, Any] = {}
+    snap1 = ShotOutcomeSnapshot(
+        turn_idx=1,
+        angle_deg=25.0,
+        force=48.7,
+        dx=11.33,
+        dy=0.0,
+        wind_eff=0.0,
+        facing_sign=1,
+        was_dig_shot=False,
+        was_flight=False,
+        was_ultimate=False,
+        enemy_hp_before=hp_init,
+        self_xy_norm=self_n,
+        hit_point_norm=None,
+        hit_patch_solid_ratio=None,
+        enemy_hp_source=hp_src,
+    )
+    ev1 = evaluate_previous_shot(
+        last_shot=snap1,
+        cur_frame=f_hp,
+        cur_det=det,
+        match_team="blue",
+        match_memory=mem,
+    )
+    assert ev1 is not None and ev1.outcome == "invisible_obstacle"
+    bands = mem["blocked_angle_bands"]
+    assert len(bands) == 1
+    # Must block `33°` too (`25+4 ± 12 = [17..41]`), preventing the old `25 -> 33 -> 41` creep!
+    assert bands[0].matches(33.0, 1, self_n[0], self_n[1]) is True
+
+    # If ALL clean angles in narrow sector [20°..35°] are blacklisted with >=2 misses -> promote to dig!
+    bands[0].misses = 2
+    dial_narrow = AngleDialState(facing="right", angle_deg=25.0, sector_min_deg=20.0, sector_max_deg=35.0, confidence=1.0)
+    plan_dig = plan_ballistic_turn(
+        dx=11.33,
+        dy=0.0,
+        wind_eff=0.0,
+        dial=dial_narrow,
+        params=params,
+        det=det,
+        facing_sign=1,
+        blocked_angle_bands=bands,
+    )
+    assert plan_dig is not None
+    assert plan_dig.is_dig_shot is True
+
+
+def test_v2150_failed_flight_anti_repeat_and_reverse_respects_blacklist():
+    """Verify v2.15.0 Fixes 4 & 7:
+    1. A wall-slam failed flight (`err_norm >= 0.14`, `moved_norm <= 0.10`) is recorded in `failed_flights`
+       so subsequent turns skip the same failed takeoff angle ±14° (and cap at 2 fails per spot).
+    2. Pre-turn reverse-facing shortcut (`Scenario A`) skips blacklisted reverse angles and flips to forward!
+    """
+    from tests.test_ballistic_ai_phase3 import _SimulatedBallisticBattleDriver
+
+    # 1. Wall-slam flight recording in evaluate_previous_shot
+    det_after = FrameDetection(
+        self_dot=DotCandidate(x=240.0, y=150.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=70.0, y=150.0, score=9.5, ring_ratio=1.0),
+        minimap_bounds=(10, 2, 308, 194),
+    )
+    start_n = minimap_point_to_norm((248.0, 150.0), det_after.minimap_bounds)
+    assert start_n is not None
+    mem: Dict[str, Any] = {}
+    snap_fly = ShotOutcomeSnapshot(
+        turn_idx=6,
+        angle_deg=57.0,
+        force=32.0,
+        dx=12.0,
+        dy=0.0,
+        wind_eff=0.0,
+        facing_sign=-1,
+        was_dig_shot=False,
+        was_flight=True,
+        was_ultimate=False,
+        enemy_hp_before=1.0,
+        self_xy_norm=start_n,
+        hit_point_norm=None,
+        hit_patch_solid_ratio=None,
+        flight_expected_norm=(0.45, 0.55),  # Expected to fly far left, actually moved only ~0.027!
+    )
+    ev = evaluate_previous_shot(
+        last_shot=snap_fly,
+        cur_frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+        cur_det=det_after,
+        match_team="blue",
+        match_memory=mem,
+    )
+    assert ev is not None and ev.outcome == "flight_landed"
+    assert len(mem.get("failed_flights", [])) == 1
+    assert mem["failed_flights"][0]["angle_deg"] == pytest.approx(57.0)
+
+    # 2. Scenario A reverse-facing shortcut MUST NOT reuse a blacklisted reverse angle (`78°`)!
+    from tnt_calc.ballistic_ai import BTN_FACE_LEFT
+
+    sim = _SimulatedBallisticBattleDriver(stamina=240)
+    sim.facing = "right"  # Facing AWAY from left enemy (`req_facing='left'`)
+    sim.angle_deg = 70.0
+    sim.sector_min_deg = 62.0
+    sim.sector_max_deg = 103.0  # Only reverse world angles 77°..85° reachable without turning!
+
+    orig_hold = sim.touch_hold_norm
+
+    def _turn_to_left(rx: float, ry: float, duration_ms: int = 80):
+        ok, pt = orig_hold(rx, ry, duration_ms=duration_ms)
+        if abs(rx - BTN_FACE_LEFT[0]) < 0.03 and abs(ry - BTN_FACE_LEFT[1]) < 0.03:
+            sim.facing = "left"
+            sim.sector_min_deg, sim.sector_max_deg = 25.0, 68.0
+            sim.angle_deg = 45.0
+        return (ok, pt)
+
+    sim.touch_hold_norm = _turn_to_left  # type: ignore[method-assign]
+    det_rev = FrameDetection(
+        self_dot=DotCandidate(x=260.0, y=140.0, score=9.5, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=90.0, y=140.0, score=9.5, ring_ratio=1.0),
+        box_width=180.0,
+        box_height=105.0,
+        viewport_aspect=16.0 / 9.0,
+        minimap_bounds=(10, 2, 308, 194),
+        terrain_mask=np.zeros((198, 318), dtype=bool),
+        terrain_scale=1.0,
+        dx=11.33,
+        dy=0.0,
+        facing=-1,
+        wind_dir=0,
+        wind_mag=0.0,
+    )
+    sn_r = minimap_point_to_norm((260.0, 140.0), det_rev.minimap_bounds)
+    assert sn_r is not None
+    # Blacklist the entire reverse high band `77..85°` (like m120 t03 -> t04!)
+    mem_rev: Dict[str, Any] = {
+        "blocked_angle_bands": [
+            BlockedAngleBand(angle_deg=80.0, half_width_deg=6.0, facing_sign=-1, self_nx=sn_r[0], self_ny=sn_r[1], misses=1)
+        ]
+    }
+    ex = BallisticTurnExecutor(
+        driver=sim,  # type: ignore[arg-type]
+        params=PhysicsParams(),
+        calibrator=PowerChargeCalibrator(ms_per_force=50.0, offset_ms=0.0),
+        turn_cfg=BallisticTurnConfig(step_delay_s=0.01, use_ultimate=False, allow_slope_walk=False, allow_flight_escape=False),
+    )
+    rep = ex.execute_turn(sim.capture_frame(), det_rev, match_team="blue", match_memory=mem_rev)
+    assert rep.fired is True
+    assert rep.reverse_facing is False  # Refused blacklisted 78° reverse shot and turned cleanly to forward!
+    assert sim.facing == "left"
