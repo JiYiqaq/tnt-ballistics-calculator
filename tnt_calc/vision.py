@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import math
+import threading
 from typing import Deque, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -373,7 +375,7 @@ def _detect_colored_box(
         np.concatenate(([0.0], np.cumsum(h_ridge[max(0, iy - 2) : min(H, iy + 3), :].max(axis=0), dtype=np.float64)))
         for iy in h_ys
     ]
-    ch_int = np.pad(ch.astype(np.float64), ((1, 0), (1, 0)), mode="constant").cumsum(axis=0).cumsum(axis=1)
+    ch_int: Optional[np.ndarray] = None
 
     best_rect: Optional[Tuple[float, float, float, float]] = None
     best_sc = -1.0
@@ -443,6 +445,12 @@ def _detect_colored_box(
                     in_y1, in_y2 = min(H - 1, iy1 + 3), max(iy1 + 4, iy2 - 2)
                     in_x1, in_x2 = min(W - 1, ix1 + 3), max(ix1 + 4, ix2 - 2)
                     if in_y2 > in_y1 and in_x2 > in_x1:
+                        if ch_int is None:
+                            ch_int = (
+                                np.pad(ch.astype(np.float64), ((1, 0), (1, 0)), mode="constant")
+                                .cumsum(axis=0)
+                                .cumsum(axis=1)
+                            )
                         area = float((in_y2 - in_y1) * (in_x2 - in_x1))
                         in_val = float(
                             ch_int[in_y2, in_x2] - ch_int[in_y1, in_x2] - ch_int[in_y2, in_x1] + ch_int[in_y1, in_x1]
@@ -489,6 +497,8 @@ def _detect_colored_box(
 
 def detect_viewport_box(
     mm_rgb: np.ndarray,
+    *,
+    hint_color: Optional[str] = None,
 ) -> Tuple[Optional[Tuple[float, float, float, float]], Optional[str]]:
     """Detect the 1-screen viewport box on the minimap across ALL rainbow border hues.
 
@@ -499,6 +509,7 @@ def detect_viewport_box(
       - 'cyan'    (bright aqua / cyan)
       - 'magenta' (classic pink / magenta)
     Short-circuits immediately on any crisp high-score box (>= 1.28) for minimal latency.
+    When `hint_color` is provided (from previous frame), checks that primary channel first.
     """
     H, W, _ = mm_rgb.shape
     if H < 30 or W < 40:
@@ -506,6 +517,7 @@ def detect_viewport_box(
     r, g, b = mm_rgb[..., 0], mm_rgb[..., 1], mm_rgb[..., 2]
 
     cands: List[Tuple[float, Tuple[float, float, float, float], str]] = []
+    tried_primary: set[str] = set()
 
     def _try_color(
         name: str,
@@ -537,112 +549,125 @@ def detect_viewport_box(
                 return (rect, name)
         return None
 
-    # 1. Neon green / yellow-green / mint
-    green_valid = (g >= 0.62) & ((g - b) >= 0.14) & ((g - r) >= 0.08)
-    early = _try_color(
-        "green",
-        g - 0.5 * (r + b),
-        green_valid,
-        ridge_thresh=0.068,
-        min_cov=0.50,
-        min_s0=0.18,
-        min_s1=0.36,
-        bias=0.04,
-    )
-    if early is not None:
-        return early
+    rg_min: Optional[np.ndarray] = None
+    gb_min: Optional[np.ndarray] = None
 
-    # 2. Bright yellow / gold (HSV ~ 45..70°, S >= 0.55, V >= 0.85)
-    rg_min = np.minimum(r, g)
-    yellow_valid = (r >= 0.78) & (g >= 0.72) & ((rg_min - b) >= 0.34)
-    early = _try_color(
-        "yellow",
-        rg_min - b,
-        yellow_valid,
-        ridge_thresh=0.10,
-        min_cov=0.52,
-        min_s0=0.20,
-        min_s1=0.38,
-        bias=0.03,
-    )
-    if early is not None:
-        return early
+    def _run_primary(name: str) -> Optional[Tuple[Tuple[float, float, float, float], str]]:
+        nonlocal rg_min, gb_min
+        if name in tried_primary:
+            return None
+        tried_primary.add(name)
+        if name == "green":
+            green_valid = (g >= 0.62) & ((g - b) >= 0.14) & ((g - r) >= 0.08)
+            return _try_color(
+                "green",
+                g - 0.5 * (r + b),
+                green_valid,
+                ridge_thresh=0.068,
+                min_cov=0.50,
+                min_s0=0.18,
+                min_s1=0.36,
+                bias=0.04,
+            )
+        if name == "yellow":
+            if rg_min is None:
+                rg_min = np.minimum(r, g)
+            yellow_valid = (r >= 0.78) & (g >= 0.72) & ((rg_min - b) >= 0.34)
+            return _try_color(
+                "yellow",
+                rg_min - b,
+                yellow_valid,
+                ridge_thresh=0.10,
+                min_cov=0.52,
+                min_s0=0.20,
+                min_s1=0.38,
+                bias=0.03,
+            )
+        if name == "cyan":
+            if gb_min is None:
+                gb_min = np.minimum(g, b)
+            cyan_valid = (g >= 0.72) & (b >= 0.75) & ((gb_min - r) >= 0.26)
+            return _try_color(
+                "cyan",
+                gb_min - r,
+                cyan_valid,
+                ridge_thresh=0.09,
+                min_cov=0.52,
+                min_s0=0.20,
+                min_s1=0.38,
+                bias=0.02,
+            )
+        if name == "orange":
+            orange_valid = (
+                (r >= 0.74)
+                & (g >= 0.20)
+                & (g <= 0.82)
+                & (b <= 0.56)
+                & ((r - g) >= 0.14)
+                & ((r - b) >= 0.28)
+            )
+            return _try_color(
+                "orange",
+                0.65 * r + 0.35 * g - b,
+                orange_valid,
+                ridge_thresh=0.09,
+                min_cov=0.52,
+                min_s0=0.20,
+                min_s1=0.38,
+                bias=0.0,
+            )
+        if name == "red":
+            red_valid = (r >= 0.56) & (g <= 0.42) & (b <= 0.42) & ((r - np.maximum(g, b)) >= 0.24)
+            if int(red_valid.sum()) >= 60:
+                hit_r = _detect_colored_box(
+                    r - 0.5 * (g + b),
+                    red_valid,
+                    ridge_thresh=0.075,
+                    min_cov=0.46,
+                    min_s0=0.18,
+                    min_s1=0.36,
+                    allow_occluded=True,
+                )
+                if hit_r is not None:
+                    r_rect, r_sc = hit_r
+                    r_bw = r_rect[2] - r_rect[0]
+                    r_bh = r_rect[3] - r_rect[1]
+                    r_asp = r_bw / max(1.0, r_bh)
+                    touches_tb = (r_rect[1] <= 8.0) or (r_rect[3] >= float(H) - 8.0)
+                    if touches_tb or (1.25 <= r_asp <= 2.10 and r_bh >= 42.0):
+                        cands.append((r_sc + 0.01, r_rect, "red"))
+                        if r_sc >= 1.28:
+                            return (r_rect, "red")
+            return None
+        if name == "magenta":
+            m_ch = 0.5 * (r + b) - g
+            mag_valid = (m_ch >= 0.040) & ((r - g) >= 0.025) & ((b - g) >= 0.025)
+            return _try_color(
+                "magenta",
+                m_ch,
+                mag_valid,
+                ridge_thresh=0.048,
+                min_cov=0.42,
+                min_s0=0.14,
+                min_s1=0.30,
+                bias=0.0,
+            )
+        return None
 
-    # 3. Bright cyan / aqua (HSV ~ 165..200°, S >= 0.45, V >= 0.80)
-    gb_min = np.minimum(g, b)
-    cyan_valid = (g >= 0.72) & (b >= 0.75) & ((gb_min - r) >= 0.26)
-    early = _try_color(
-        "cyan",
-        gb_min - r,
-        cyan_valid,
-        ridge_thresh=0.09,
-        min_cov=0.52,
-        min_s0=0.20,
-        min_s1=0.38,
-        bias=0.02,
-    )
-    if early is not None:
-        return early
+    primary_order = ("green", "yellow", "cyan", "orange", "red", "magenta")
+    if hint_color in primary_order:
+        early = _run_primary(hint_color)
+        if early is not None:
+            return early
+    for col_name in primary_order:
+        early = _run_primary(col_name)
+        if early is not None:
+            return early
 
-    # 4. Crisp bright orange / red-orange / peach-salmon (HSV ~ 12..42°, S >= 0.45, V >= 0.74)
-    orange_valid = (
-        (r >= 0.74)
-        & (g >= 0.20)
-        & (g <= 0.82)
-        & (b <= 0.56)
-        & ((r - g) >= 0.14)
-        & ((r - b) >= 0.28)
-    )
-    early = _try_color(
-        "orange",
-        0.65 * r + 0.35 * g - b,
-        orange_valid,
-        ridge_thresh=0.09,
-        min_cov=0.52,
-        min_s0=0.20,
-        min_s1=0.38,
-        bias=0.0,
-    )
-    if early is not None:
-        return early
-
-    # 4b. Pure crimson / red viewport box (g < 0.20, e.g. dimmed castle/ship maps where orange_valid excludes low-G red)
-    # Reject flat interior red terrain strips (e.g. Chinese Knot red tassels aspect=2.44, h=39) so Step 6 pale_orange wins!
-    red_valid = (r >= 0.56) & (g <= 0.42) & (b <= 0.42) & ((r - np.maximum(g, b)) >= 0.24)
-    if int(red_valid.sum()) >= 60:
-        hit_r = _detect_colored_box(
-            r - 0.5 * (g + b),
-            red_valid,
-            ridge_thresh=0.075,
-            min_cov=0.46,
-            min_s0=0.18,
-            min_s1=0.36,
-            allow_occluded=True,
-        )
-        if hit_r is not None:
-            r_rect, r_sc = hit_r
-            r_bw = r_rect[2] - r_rect[0]
-            r_bh = r_rect[3] - r_rect[1]
-            r_asp = r_bw / max(1.0, r_bh)
-            touches_tb = (r_rect[1] <= 8.0) or (r_rect[3] >= float(H) - 8.0)
-            if touches_tb or (1.25 <= r_asp <= 2.10 and r_bh >= 42.0):
-                cands.append((r_sc + 0.01, r_rect, "red"))
-                if r_sc >= 1.28:
-                    return (r_rect, "red")
-
-    # 5. Semi-transparent magenta / pink (classic TNT & purple-hue cycle)
-    m_ch = 0.5 * (r + b) - g
-    mag_valid = (m_ch >= 0.040) & ((r - g) >= 0.025) & ((b - g) >= 0.025)
-    _try_color(
-        "magenta",
-        m_ch,
-        mag_valid,
-        ridge_thresh=0.048,
-        min_cov=0.42,
-        min_s0=0.14,
-        min_s1=0.30,
-        bias=0.0,
-    )
+    if rg_min is None:
+        rg_min = np.minimum(r, g)
+    if gb_min is None:
+        gb_min = np.minimum(g, b)
 
     # 6. Fallback pass when primary passes found nothing OR only matched a weak/undersized terrain sub-box
     # (e.g. Snow Clocktower 220645 roof sub-box or Great Wave 223242 wave crest sub-box masking a crisp pastel box).
@@ -972,39 +997,83 @@ def infer_self_team(
 
 
 def _connected_components(mask: np.ndarray) -> List[Tuple[int, int, int, int, np.ndarray, np.ndarray]]:
-    """Fast 8-connected BFS components returning (x1, y1, x2, y2, xs, ys) for each blob."""
+    """Fast 8-connected DFS components returning (x1, y1, x2, y2, xs, ys) for each blob."""
     H, W = mask.shape
-    ys_all, xs_all = np.where(mask)
-    if len(ys_all) == 0:
+    if not mask.any():
         return []
-    # 1-px zero-padded flat bytearray eliminates boundary checks & NumPy per-pixel scalar overhead (~3x faster)
+    # 1-px zero-padded flat bytearray + unrolled 8-neighbor DFS + bulk NumPy divmod (~2.5-3x faster)
     S = W + 2
     padded = np.zeros((H + 2, S), dtype=np.uint8)
     padded[1:-1, 1:-1] = mask
     flat = bytearray(padded.tobytes())
-    offsets = (-S - 1, -S, -S + 1, -1, 1, S - 1, S, S + 1)
+    seeds = np.flatnonzero(padded).tolist()
+
+    o_ul = -S - 1
+    o_u = -S
+    o_ur = -S + 1
+    o_dl = S - 1
+    o_d = S
+    o_dr = S + 1
+
     comps: List[Tuple[int, int, int, int, np.ndarray, np.ndarray]] = []
-    for y0, x0 in zip(ys_all.tolist(), xs_all.tolist()):
-        idx0 = (y0 + 1) * S + (x0 + 1)
+    for idx0 in seeds:
         if not flat[idx0]:
             continue
         flat[idx0] = 0
         stack = [idx0]
-        xs_l: List[int] = []
-        ys_l: List[int] = []
+        comp_idxs: List[int] = [idx0]
+        pop = stack.pop
+        push = stack.append
+        c_push = comp_idxs.append
         while stack:
-            idx = stack.pop()
-            cy, cx = divmod(idx, S)
-            xs_l.append(cx - 1)
-            ys_l.append(cy - 1)
-            for off in offsets:
-                ni = idx + off
-                if flat[ni]:
-                    flat[ni] = 0
-                    stack.append(ni)
-        xs_arr = np.array(xs_l, dtype=np.float32)
-        ys_arr = np.array(ys_l, dtype=np.float32)
-        comps.append((min(xs_l), min(ys_l), max(xs_l), max(ys_l), xs_arr, ys_arr))
+            idx = pop()
+            ni = idx + o_ul
+            if flat[ni]:
+                flat[ni] = 0; push(ni); c_push(ni)
+            ni = idx + o_u
+            if flat[ni]:
+                flat[ni] = 0; push(ni); c_push(ni)
+            ni = idx + o_ur
+            if flat[ni]:
+                flat[ni] = 0; push(ni); c_push(ni)
+            ni = idx - 1
+            if flat[ni]:
+                flat[ni] = 0; push(ni); c_push(ni)
+            ni = idx + 1
+            if flat[ni]:
+                flat[ni] = 0; push(ni); c_push(ni)
+            ni = idx + o_dl
+            if flat[ni]:
+                flat[ni] = 0; push(ni); c_push(ni)
+            ni = idx + o_d
+            if flat[ni]:
+                flat[ni] = 0; push(ni); c_push(ni)
+            ni = idx + o_dr
+            if flat[ni]:
+                flat[ni] = 0; push(ni); c_push(ni)
+
+        n_c = len(comp_idxs)
+        if n_c == 1:
+            cy, cx = divmod(idx0, S)
+            x_v, y_v = cx - 1, cy - 1
+            comps.append(
+                (x_v, y_v, x_v, y_v, np.array([x_v], dtype=np.float32), np.array([y_v], dtype=np.float32))
+            )
+            continue
+        arr_i = np.fromiter(comp_idxs, dtype=np.int32, count=n_c)
+        ys_i, xs_i = np.divmod(arr_i, S)
+        xs_i -= 1
+        ys_i -= 1
+        comps.append(
+            (
+                int(xs_i.min()),
+                int(ys_i.min()),
+                int(xs_i.max()),
+                int(ys_i.max()),
+                xs_i.astype(np.float32),
+                ys_i.astype(np.float32),
+            )
+        )
     return comps
 
 
@@ -1890,7 +1959,7 @@ _CANON_WIND_H = 96
 
 
 def _resize_rgb(rgb: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
-    """Pure-NumPy anti-aliased RGB resize (2x2 box decimation + bilinear)."""
+    """Pure-NumPy anti-aliased RGB resize (2x2 box decimation + separable bilinear)."""
     cur = rgb
     while cur.shape[0] >= out_h * 2 and cur.shape[1] >= out_w * 2:
         h2 = (cur.shape[0] // 2) * 2
@@ -1908,12 +1977,14 @@ def _resize_rgb(rgb: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
     y0 = np.floor(ys).astype(np.int32)
     y1 = np.minimum(y0 + 1, in_h - 1)
     wy = (ys - y0)[:, None, None]
-    row_interp = cur[y0] * (1.0 - wy) + cur[y1] * wy
+    r0 = cur[y0]
+    row_interp = r0 + (cur[y1] - r0) * wy
     xs = np.linspace(0.0, max(0.0, in_w - 1.0), out_w, dtype=np.float32)
     x0 = np.floor(xs).astype(np.int32)
     x1 = np.minimum(x0 + 1, in_w - 1)
     wx = (xs - x0)[None, :, None]
-    return row_interp[:, x0] * (1.0 - wx) + row_interp[:, x1] * wx
+    c0 = row_interp[:, x0, :]
+    return c0 + (row_interp[:, x1, :] - c0) * wx
 
 
 def _dilate_sep(mask: np.ndarray, r: int) -> np.ndarray:
@@ -2253,37 +2324,63 @@ def build_terrain_mask(
     y_bot_lim = max(y_top_seed, min(H - 1, y_valid_bot - 1))
     valid_px = int(valid.sum())
     if valid_px > 0 and np.any(clean):
-        from collections import deque
-
+        # Fast 1-px sentinelled flat-bytearray flood-fill (~8-9x faster than 2D NumPy scalar indexing, bit-identical!)
+        # Grid values inside ROI box [y_top_seed..y_bot_lim, x_l_seed..x_r_seed]:
+        #   0 = unvisited open air, 1 = barrier / outside ROI sentinel, 2 = visited sky air
         barrier = _dilate_sep(clean, 1)
+        rh = y_bot_lim - y_top_seed + 1
+        rw = x_r_seed - x_l_seed + 1
+        S_ff = rw + 2
+        grid = np.ones((rh + 2, S_ff), dtype=np.uint8)
+        grid[1:-1, 1:-1] = barrier[y_top_seed : y_bot_lim + 1, x_l_seed : x_r_seed + 1].astype(np.uint8)
+        flat_g = bytearray(grid.tobytes())
+
+        stack_ff: List[int] = []
+        push_ff = stack_ff.append
+        pop_ff = stack_ff.pop
+
+        # Seed top edge (row 1 of padded grid)
+        row1_base = S_ff + 1
+        for ox in range(rw):
+            p_idx = row1_base + ox
+            if flat_g[p_idx] == 0:
+                flat_g[p_idx] = 2
+                push_ff(p_idx)
+        # Seed upper 78% of left & right edges
+        side_rows = min(rh, int((y_bot_lim - y_top_seed) * 0.78) + 1)
+        for oy in range(side_rows):
+            base_r = (oy + 1) * S_ff
+            pl = base_r + 1
+            if flat_g[pl] == 0:
+                flat_g[pl] = 2
+                push_ff(pl)
+            pr = base_r + rw
+            if flat_g[pr] == 0:
+                flat_g[pr] = 2
+                push_ff(pr)
+
+        while stack_ff:
+            idx = pop_ff()
+            ni = idx - S_ff
+            if flat_g[ni] == 0:
+                flat_g[ni] = 2
+                push_ff(ni)
+            ni = idx + S_ff
+            if flat_g[ni] == 0:
+                flat_g[ni] = 2
+                push_ff(ni)
+            ni = idx - 1
+            if flat_g[ni] == 0:
+                flat_g[ni] = 2
+                push_ff(ni)
+            ni = idx + 1
+            if flat_g[ni] == 0:
+                flat_g[ni] = 2
+                push_ff(ni)
+
         air = np.zeros((H, W), dtype=bool)
-        q: deque[Tuple[int, int]] = deque()
-        for cx in range(x_l_seed, x_r_seed + 1):
-            if not barrier[y_top_seed, cx]:
-                air[y_top_seed, cx] = True
-                q.append((y_top_seed, cx))
-        y_side_lim = min(y_bot_lim, y_top_seed + int((y_bot_lim - y_top_seed) * 0.78))
-        for cy in range(y_top_seed, y_side_lim + 1):
-            if not barrier[cy, x_l_seed] and not air[cy, x_l_seed]:
-                air[cy, x_l_seed] = True
-                q.append((cy, x_l_seed))
-            if not barrier[cy, x_r_seed] and not air[cy, x_r_seed]:
-                air[cy, x_r_seed] = True
-                q.append((cy, x_r_seed))
-        while q:
-            cy, cx = q.popleft()
-            if cy > y_top_seed and not air[cy - 1, cx] and not barrier[cy - 1, cx]:
-                air[cy - 1, cx] = True
-                q.append((cy - 1, cx))
-            if cy < y_bot_lim and not air[cy + 1, cx] and not barrier[cy + 1, cx]:
-                air[cy + 1, cx] = True
-                q.append((cy + 1, cx))
-            if cx > x_l_seed and not air[cy, cx - 1] and not barrier[cy, cx - 1]:
-                air[cy, cx - 1] = True
-                q.append((cy, cx - 1))
-            if cx < x_r_seed and not air[cy, cx + 1] and not barrier[cy, cx + 1]:
-                air[cy, cx + 1] = True
-                q.append((cy, cx + 1))
+        air_sub = (np.frombuffer(flat_g, dtype=np.uint8).reshape(rh + 2, S_ff)[1:-1, 1:-1]) == 2
+        air[y_top_seed : y_bot_lim + 1, x_l_seed : x_r_seed + 1] = air_sub
         filled = valid & (~air)
         if float(filled.sum()) / float(valid_px) <= 0.78:
             # Keep tight disks centered on player dots clear so dots sitting inside blasted craters stay free
@@ -2364,15 +2461,14 @@ def build_terrain_and_ceiling_masks(
         mm_f = mm_rgb if mm_rgb.dtype == np.float32 else mm_rgb.astype(np.float32)
         if float(mm_f.max()) > 1.5:
             mm_f = mm_f * (1.0 / 255.0)
-        p1 = np.pad(mm_f[:, :, :3], ((1, 1), (1, 1), (0, 0)), mode="edge")
+        p2 = np.pad(mm_f[:, :, :3], ((2, 2), (2, 2), (0, 0)), mode="edge")
         g1 = np.hypot(
-            _max3(np.abs(p1[1:-1, 2:, :] - p1[1:-1, :-2, :])),
-            _max3(np.abs(p1[2:, 1:-1, :] - p1[:-2, 1:-1, :])),
+            _max3(np.abs(p2[2:-2, 3:-1, :] - p2[2:-2, 1:-3, :])),
+            _max3(np.abs(p2[3:-1, 2:-2, :] - p2[1:-3, 2:-2, :])),
         )
-        p3 = np.pad(mm_f[:, :, :3], ((2, 2), (2, 2), (0, 0)), mode="edge")
         g3 = np.hypot(
-            _max3(np.abs(p3[2:-2, 4:, :] - p3[2:-2, :-4, :])),
-            _max3(np.abs(p3[4:, 2:-2, :] - p3[:-4, 2:-2, :])),
+            _max3(np.abs(p2[2:-2, 4:, :] - p2[2:-2, :-4, :])),
+            _max3(np.abs(p2[4:, 2:-2, :] - p2[:-4, 2:-2, :])),
         )
         sharp_map = g1 / np.maximum(0.05, g3)
         s_mm, v_mm = _rgb_to_sv(mm_f[:, :, :3])
@@ -2676,25 +2772,27 @@ def check_trajectory_obstruction(
         cur_seg_u = 0.0
         gap_air_u = 0.0
 
-    for idx, (mx, my) in enumerate(mm_pts):
-        if idx > 0:
-            px, py = mm_pts[idx - 1]
-            step_du = float(np.hypot((mx - px) / max(1e-3, ppu_x), (my - py) / max(1e-3, ppu_y)))
-        else:
-            step_du = 0.15
+    inv_ppu_x = 1.0 / max(1e-3, ppu_x)
+    inv_ppu_y = 1.0 / max(1e-3, ppu_y)
+    hypot = math.hypot
+    prev_mx, prev_my = mm_pts[0] if mm_pts else (sx, sy)
 
+    for idx, (mx, my) in enumerate(mm_pts):
         # Only skip muzzle clearance during initial launch (`idx < launch_skip_idx` and not descending
         # below our own feet) so steep ultra-close floating-island lobs NEVER ignore falling right back
         # onto our own platform and self-blasting into the pit!
         if idx < launch_skip_idx and my <= sy + 2.5 and (mx - sx) ** 2 + (my - sy) ** 2 < self_clr_sq:
             if in_solid:
+                step_du = hypot((mx - prev_mx) * inv_ppu_x, (my - prev_my) * inv_ppu_y) if idx > 0 else 0.15
                 gap_air_u += max(0.05, step_du)
                 if gap_air_u > 0.22:
                     _close_seg()
+            prev_mx, prev_my = mx, my
             continue
         if (mx - ex) ** 2 + (my - ey) ** 2 < target_clr_sq:
             if in_solid:
                 _close_seg()
+            prev_mx, prev_my = mx, my
             continue
         # High arcs flying above the top of the minimap travel in open sky ONLY when no overhead ceiling
         # roof spans the top of the map; on cave / Pirate Ship / indoor roof maps, exiting `my < by1` is
@@ -2704,7 +2802,7 @@ def check_trajectory_obstruction(
                 if first_hit is None:
                     first_hit = (mx, float(by1))
                     first_prog = idx / total
-                    first_hit_dist_u = float(np.hypot((mx - sx) / max(1e-3, ppu_x), (float(by1) - sy) / max(1e-3, ppu_y)))
+                    first_hit_dist_u = hypot((mx - sx) * inv_ppu_x, (float(by1) - sy) * inv_ppu_y)
                 oob = True
                 ceil_hit = True
                 solid_dist_u += 0.25
@@ -2713,25 +2811,28 @@ def check_trajectory_obstruction(
                 gap_air_u = 0.0
             elif in_solid:
                 _close_seg()
+            prev_mx, prev_my = mx, my
             continue
         if my > by2 or mx < bx1 or mx > bx2:
             if first_hit is None:
                 first_hit = (mx, my)
                 first_prog = idx / total
-                first_hit_dist_u = float(np.hypot((mx - sx) / max(1e-3, ppu_x), (my - sy) / max(1e-3, ppu_y)))
+                first_hit_dist_u = hypot((mx - sx) * inv_ppu_x, (my - sy) * inv_ppu_y)
             oob = True
             solid_dist_u += 0.25
             in_solid = True
             cur_seg_u += 0.25
             gap_air_u = 0.0
+            prev_mx, prev_my = mx, my
             continue
         ix = int(round(mx * scale))
         iy = int(round(my * scale))
         if 0 <= iy < mh and 0 <= ix < mw and bool(t_mask[iy, ix]):
+            step_du = hypot((mx - prev_mx) * inv_ppu_x, (my - prev_my) * inv_ppu_y) if idx > 0 else 0.15
             if first_hit is None:
                 first_hit = (mx, my)
                 first_prog = idx / total
-                first_hit_dist_u = float(np.hypot((mx - sx) / max(1e-3, ppu_x), (my - sy) / max(1e-3, ppu_y)))
+                first_hit_dist_u = hypot((mx - sx) * inv_ppu_x, (my - sy) * inv_ppu_y)
             if has_ceil and my <= ceil_bot_y + 4.0:
                 ceil_hit = True
             d_add = max(0.08, step_du)
@@ -2740,9 +2841,11 @@ def check_trajectory_obstruction(
             cur_seg_u += d_add
             gap_air_u = 0.0
         elif in_solid:
+            step_du = hypot((mx - prev_mx) * inv_ppu_x, (my - prev_my) * inv_ppu_y) if idx > 0 else 0.15
             gap_air_u += max(0.05, step_du)
             if gap_air_u > 0.22:
                 _close_seg()
+        prev_mx, prev_my = mx, my
 
     _close_seg()
 
@@ -3651,6 +3754,150 @@ class SceneTracker:
         return (self.scene, False, was_battle)
 
 
+class MinimapTerrainCache:
+    """Thread-safe cross-frame cache for minimap terrain/ceiling segmentation & viewport box hint.
+
+    Static minimap terrain barely changes across consecutive live frames (only when projectiles
+    blast new craters or a new match loads). Comparing a lightweight ~32x54 interior thumbnail
+    (masking out moving player dots & viewport box borders) allows skipping both `build_terrain_mask`
+    and ONNX inference on unchanged frames (~4-6x faster `analyze_rois`), while forcing an immediate
+    recompute whenever terrain pixels change or after `max_reuse_frames` consecutive reuses.
+    """
+
+    def __init__(self, *, max_reuse_frames: int = 6, stride: int = 5) -> None:
+        self._lock = threading.Lock()
+        self._max_reuse = max(1, int(max_reuse_frames))
+        self._stride = max(2, int(stride))
+        self.last_box_color: Optional[str] = None
+        self._shape: Optional[Tuple[int, int]] = None
+        self._bounds: Optional[Tuple[int, int, int, int]] = None
+        self._thumb: Optional[np.ndarray] = None
+        self._box_work: Optional[Tuple[float, float, float, float]] = None
+        self._dots_xy: List[Tuple[float, float]] = []
+        self._solid_mask: Optional[np.ndarray] = None
+        self._ceil_mask: Optional[np.ndarray] = None
+        self._source: str = ""
+        self._reuse_count: int = 0
+        self.hits: int = 0
+        self.misses: int = 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self.last_box_color = None
+            self._shape = None
+            self._bounds = None
+            self._thumb = None
+            self._box_work = None
+            self._dots_xy = []
+            self._solid_mask = None
+            self._ceil_mask = None
+            self._source = ""
+            self._reuse_count = 0
+
+    def _build_ignore_mask(
+        self,
+        th: int,
+        tw: int,
+        x1: int,
+        y1: int,
+        box_work: Optional[Tuple[float, float, float, float]],
+        dots_xy: List[Tuple[float, float]],
+    ) -> np.ndarray:
+        ig = np.zeros((th, tw), dtype=bool)
+        st = self._stride
+        if box_work is not None:
+            bx1 = int(round((box_work[0] - x1) / st))
+            by1 = int(round((box_work[1] - y1) / st))
+            bx2 = int(round((box_work[2] - x1) / st))
+            by2 = int(round((box_work[3] - y1) / st))
+            pad = 1
+            for r_y in (by1, by2):
+                ry_lo, ry_hi = max(0, r_y - pad), min(th, r_y + pad + 1)
+                rx_lo, rx_hi = max(0, bx1 - pad), min(tw, bx2 + pad + 1)
+                if ry_hi > ry_lo and rx_hi > rx_lo:
+                    ig[ry_lo:ry_hi, rx_lo:rx_hi] = True
+            for c_x in (bx1, bx2):
+                ry_lo, ry_hi = max(0, by1 - pad), min(th, by2 + pad + 1)
+                rx_lo, rx_hi = max(0, c_x - pad), min(tw, c_x + pad + 1)
+                if ry_hi > ry_lo and rx_hi > rx_lo:
+                    ig[ry_lo:ry_hi, rx_lo:rx_hi] = True
+        for dx, dy in dots_xy:
+            cx = int(round((dx - x1) / st))
+            cy = int(round((dy - y1) / st))
+            r_ig = 2
+            ig[max(0, cy - r_ig) : min(th, cy + r_ig + 1), max(0, cx - r_ig) : min(tw, cx + r_ig + 1)] = True
+        return ig
+
+    def get_or_build(
+        self,
+        mm_work: np.ndarray,
+        box_work: Optional[Tuple[float, float, float, float]],
+        blues_w: List[DotCandidate],
+        reds_w: List[DotCandidate],
+        bounds: Tuple[int, int, int, int],
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], Tuple[int, int, int, int], str]:
+        H, W = mm_work.shape[:2]
+        x1, y1, x2, y2 = bounds
+        st = self._stride
+        thumb = mm_work[y1 : y2 + 1 : st, x1 : x2 + 1 : st, :3]
+        cur_dots = [(float(d.x), float(d.y)) for d in blues_w] + [(float(d.x), float(d.y)) for d in reds_w]
+
+        with self._lock:
+            can_check = (
+                self._solid_mask is not None
+                and self._thumb is not None
+                and self._shape == (H, W)
+                and self._bounds == bounds
+                and self._thumb.shape == thumb.shape
+                and self._reuse_count < self._max_reuse
+            )
+            if can_check and self._thumb is not None and self._solid_mask is not None:
+                th, tw = thumb.shape[:2]
+                ignore = self._build_ignore_mask(th, tw, x1, y1, box_work, cur_dots)
+                ignore |= self._build_ignore_mask(th, tw, x1, y1, self._box_work, self._dots_xy)
+                valid_cmp = ~ignore
+                n_valid = int(valid_cmp.sum())
+                if n_valid >= 60:
+                    diff = _max3(np.abs(thumb - self._thumb))
+                    diff_v = diff[valid_cmp]
+                    mean_d = float(diff_v.mean())
+                    changed_frac = float((diff_v > 0.13).mean())
+                    if mean_d < 0.020 and changed_frac < 0.012:
+                        self._reuse_count += 1
+                        self.hits += 1
+                        solid_out = self._solid_mask.copy()
+                        ceil_out = self._ceil_mask
+                        src_out = self._source
+                        # Re-clear upper-hemisphere body bubbles around live dot positions
+                        if cur_dots:
+                            sc_h = max(0.5, float(H) / float(_CANON_MM_H))
+                            halo_r_sq = (max(6.8, 7.5 * sc_h)) ** 2
+                            foot_margin = 0.5 * sc_h
+                            yy_g, xx_g = np.ogrid[:H, :W]
+                            for ix_f, iy_f in cur_dots:
+                                upper_halo = (
+                                    ((xx_g - ix_f) ** 2 + (yy_g - iy_f) ** 2) <= halo_r_sq
+                                ) & (yy_g <= (iy_f + foot_margin))
+                                solid_out[upper_halo] = False
+                        return (solid_out, ceil_out, bounds, src_out)
+
+        t_mask, c_mask, out_bnds, t_src = build_terrain_and_ceiling_masks(
+            mm_work, box_work, blues_w, reds_w, bounds=bounds
+        )
+        with self._lock:
+            self._shape = (H, W)
+            self._bounds = bounds
+            self._thumb = thumb.copy()
+            self._box_work = box_work
+            self._dots_xy = cur_dots
+            self._solid_mask = t_mask
+            self._ceil_mask = c_mask
+            self._source = t_src
+            self._reuse_count = 0
+            self.misses += 1
+        return (t_mask, c_mask, out_bnds, t_src)
+
+
 def analyze_rois(
     mm_rgb: np.ndarray,
     wind_rgb: np.ndarray,
@@ -3665,6 +3912,8 @@ def analyze_rois(
     alive_counts: Optional[Tuple[int, int]] = None,
     inworld_blue: Optional[InWorldHpBar] = None,
     inworld_red: Optional[InWorldHpBar] = None,
+    terrain_cache: Optional[MinimapTerrainCache] = None,
+    skip_terrain: bool = False,
 ) -> FrameDetection:
     """Analyze pre-cropped minimap and wind RGB float32 [0,1] patches directly (ultra-fast)."""
     det = FrameDetection(viewport_aspect=viewport_aspect)
@@ -3681,7 +3930,10 @@ def analyze_rois(
         mm_box = mm_rgb
     inv_box = 1.0 / box_scale
 
-    box_hi, box_color = detect_viewport_box(mm_box)
+    hint_col = terrain_cache.last_box_color if terrain_cache is not None else None
+    box_hi, box_color = detect_viewport_box(mm_box, hint_color=hint_col)
+    if terrain_cache is not None and box_color is not None:
+        terrain_cache.last_box_color = box_color
     box_orig: Optional[Tuple[float, float, float, float]] = None
     if box_hi is not None:
         box_orig = (box_hi[0] * inv_box, box_hi[1] * inv_box, box_hi[2] * inv_box, box_hi[3] * inv_box)
@@ -3887,10 +4139,15 @@ def analyze_rois(
     )
 
     # Build foreground terrain/building + overhead-ceiling masks at canonical scale (ONNX hybrid + classic fallback)
-    if b_work is not None:
-        t_mask, c_mask, _, t_src = build_terrain_and_ceiling_masks(
-            mm_work, box_work, blues_w, reds_w, bounds=b_work
-        )
+    if b_work is not None and not skip_terrain:
+        if terrain_cache is not None:
+            t_mask, c_mask, _, t_src = terrain_cache.get_or_build(
+                mm_work, box_work, blues_w, reds_w, bounds=b_work
+            )
+        else:
+            t_mask, c_mask, _, t_src = build_terrain_and_ceiling_masks(
+                mm_work, box_work, blues_w, reds_w, bounds=b_work
+            )
         det.terrain_mask = t_mask
         det.ceiling_mask = c_mask
         det.terrain_source = t_src

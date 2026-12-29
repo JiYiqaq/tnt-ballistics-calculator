@@ -14,6 +14,7 @@ observed in the 300-point TNT reference table (MAE = 0.105 force across 10°–8
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Tuple
@@ -146,9 +147,97 @@ def apex_time_and_height(
         t_ap = vy0 / g
         return (t_ap, 0.5 * vy0 * vy0 / g)
     t_ap = math.log(1.0 + k * vy0 / g) / k
-    gk = g / k
-    y_ap = ((vy0 + gk) / k) * (1.0 - math.exp(-k * t_ap)) - gk * t_ap
+    # Exact identity: ((vy0 + g/k)/k) * (1 - exp(-k*t_ap)) == vy0 / k
+    y_ap = (vy0 - g * t_ap) / k
     return (t_ap, y_ap)
+
+
+def _solve_impact_time_drag(
+    vy0: float,
+    dy: float,
+    g: float,
+    k: float,
+    want_down: bool,
+    want_up: bool,
+) -> Tuple[Optional[float], Optional[float]]:
+    """Fast inline Newton-Bisection impact time solver for isotropic linear drag (k > 1e-7)."""
+    if vy0 > 0.0:
+        t_ap = math.log(1.0 + k * vy0 / g) / k
+        y_ap = (vy0 - g * t_ap) / k
+    else:
+        t_ap = 0.0
+        y_ap = 0.0
+
+    if dy > y_ap + 1e-9:
+        return (None, None)
+
+    gk = g / k
+    B = vy0 + gk
+    A = B / k
+    exp = math.exp
+
+    t_down: Optional[float] = None
+    if want_down:
+        if abs(dy - y_ap) <= 1e-9 and t_ap > 1e-6:
+            t_down = t_ap
+        else:
+            lo = t_ap
+            # Tight upper bracket via vacuum-scaled step
+            drop = max(0.0, y_ap - dy)
+            step = max(0.5, math.sqrt(2.0 * drop / g) * 1.25 + 0.5)
+            hi = lo + step
+            f_hi = A * (1.0 - exp(-k * hi)) - gk * hi - dy
+            while f_hi > 0.0 and hi < 200.0:
+                lo = hi
+                hi += step
+                step *= 1.6
+                f_hi = A * (1.0 - exp(-k * hi)) - gk * hi - dy
+            if f_hi <= 0.0:
+                # Start Newton near vacuum drop time for 3-5 iteration quadratic convergence
+                t = lo + math.sqrt(2.0 * drop / g) if drop > 0.0 else 0.5 * (lo + hi)
+                if not (lo < t < hi):
+                    t = 0.5 * (lo + hi)
+                for _ in range(32):
+                    e = exp(-k * t)
+                    fv = A * (1.0 - e) - gk * t - dy
+                    if abs(fv) < 1e-11 or (hi - lo) < 1e-11:
+                        break
+                    if fv > 0.0:
+                        lo = t
+                    else:
+                        hi = t
+                    dv = B * e - gk
+                    t_new = t - fv / dv if abs(dv) > 1e-12 else 0.5 * (lo + hi)
+                    if not (lo < t_new < hi):
+                        t_new = 0.5 * (lo + hi)
+                    t = t_new
+                if t > 1e-6:
+                    t_down = t
+
+    t_up: Optional[float] = None
+    if want_up and dy > 1e-7 and t_ap > 1e-6 and y_ap >= dy:
+        lo_u, hi_u = 0.0, t_ap
+        t = t_ap * (1.0 - math.sqrt(max(0.0, 1.0 - dy / max(1e-12, y_ap))))
+        if not (lo_u < t < hi_u):
+            t = 0.5 * (lo_u + hi_u)
+        for _ in range(32):
+            e = exp(-k * t)
+            fv = A * (1.0 - e) - gk * t - dy
+            if abs(fv) < 1e-11 or (hi_u - lo_u) < 1e-11:
+                break
+            if fv < 0.0:
+                lo_u = t
+            else:
+                hi_u = t
+            dv = B * e - gk
+            t_new = t - fv / dv if abs(dv) > 1e-12 else 0.5 * (lo_u + hi_u)
+            if not (lo_u < t_new < hi_u):
+                t_new = 0.5 * (lo_u + hi_u)
+            t = t_new
+        if t > 1e-6:
+            t_up = t
+
+    return (t_down, t_up)
 
 
 def impact_times(
@@ -178,68 +267,7 @@ def impact_times(
         t_up = (vy0 - sq) / g
         return (t_down if t_down > 1e-6 else None, t_up if t_up > 1e-6 else None)
 
-    t_ap, y_ap = apex_time_and_height(angle_deg, force, params)
-    if dy > y_ap + 1e-9:
-        return (None, None)
-
-    gk = g / k
-    A = (vy0 + gk) / k
-
-    def y_val(t: float) -> float:
-        return A * (1.0 - math.exp(-k * t)) - gk * t - dy
-
-    def y_der(t: float) -> float:
-        return (vy0 + gk) * math.exp(-k * t) - gk
-
-    # Descending root: t >= t_ap where y_val(t) decreases monotonically from y_ap - dy >= 0 to -inf
-    t_down: Optional[float] = None
-    if abs(dy - y_ap) <= 1e-9 and t_ap > 1e-6:
-        t_down = t_ap
-    else:
-        lo = t_ap
-        # Find bracket hi > lo such that y_val(hi) <= 0
-        step = max(0.5, (vy0 + math.sqrt(max(0.0, vy0 * vy0 - 2.0 * g * min(0.0, dy)))) / g)
-        hi = lo + step
-        while y_val(hi) > 0.0 and hi < 200.0:
-            lo = hi
-            hi += step
-            step *= 1.6
-        if y_val(hi) <= 0.0:
-            # Hybrid Newton-Bisection for guaranteed fast convergence
-            t = 0.5 * (lo + hi)
-            for _ in range(40):
-                fv = y_val(t)
-                if abs(fv) < 1e-11 or (hi - lo) < 1e-11:
-                    break
-                if fv > 0.0:
-                    lo = t
-                else:
-                    hi = t
-                dv = y_der(t)
-                t_new = t - fv / dv if abs(dv) > 1e-12 else 0.5 * (lo + hi)
-                if not (lo < t_new < hi):
-                    t_new = 0.5 * (lo + hi)
-                t = t_new
-            if t > 1e-6:
-                t_down = t
-
-    # Ascending root: only exists if dy > 0 and t_ap > 0 (y_val(0) = -dy < 0, y_val(t_ap) = y_ap - dy >= 0)
-    t_up: Optional[float] = None
-    if dy > 1e-7 and t_ap > 1e-6 and y_ap >= dy:
-        lo_u, hi_u = 0.0, t_ap
-        for _ in range(40):
-            mid = 0.5 * (lo_u + hi_u)
-            if y_val(mid) < 0.0:
-                lo_u = mid
-            else:
-                hi_u = mid
-            if (hi_u - lo_u) < 1e-11:
-                break
-        t_cand = 0.5 * (lo_u + hi_u)
-        if t_cand > 1e-6:
-            t_up = t_cand
-
-    return (t_down, t_up)
+    return _solve_impact_time_drag(vy0, dy, g, k, want_down=True, want_up=True)
 
 
 def landing_x(
@@ -252,31 +280,319 @@ def landing_x(
     x_offset_override: Optional[float] = None,
 ) -> Optional[Tuple[float, float]]:
     """Return (x_hit, t_hit) for the chosen branch, or None if unreachable."""
-    t_down, t_up = impact_times(angle_deg, force, dy, params)
-    t_hit = t_down if branch == "descending" else t_up
+    v0 = params.v_scale * force + params.v_offset
+    if v0 <= 0.0:
+        return None
+    th = math.radians(angle_deg)
+    cos_th = math.cos(th)
+    sin_th = math.sin(th)
+    vx0 = v0 * cos_th
+    vy0 = v0 * sin_th
+    g = params.gravity
+    k = params.drag
+    aw = params.wind_accel * wind_eff
+    x0 = params.x_offset if x_offset_override is None else x_offset_override
+
+    if k <= 1e-7:
+        disc = vy0 * vy0 - 2.0 * g * dy
+        if disc < 0.0:
+            return None
+        sq = math.sqrt(disc)
+        t_hit = (vy0 + sq) / g if branch == "descending" else (vy0 - sq) / g
+        if t_hit <= 1e-6:
+            return None
+        x_hit = x0 + vx0 * t_hit + 0.5 * aw * t_hit * t_hit
+        return (x_hit, t_hit)
+
+    want_down = branch == "descending"
+    t_down, t_up = _solve_impact_time_drag(vy0, dy, g, k, want_down=want_down, want_up=not want_down)
+    t_hit = t_down if want_down else t_up
     if t_hit is None:
         return None
-    x_hit, _ = position_at(t_hit, angle_deg, force, wind_eff, params, x_offset_override)
+    one_minus_e = 1.0 - math.exp(-k * t_hit)
+    x_hit = x0 + (vx0 / k) * one_minus_e + (aw / k) * (t_hit - one_minus_e / k)
     return (x_hit, t_hit)
+
+
+def _min_force_for_height_scalar(
+    sin_th: float,
+    dy: float,
+    g: float,
+    k: float,
+    v_scale: float,
+    v_offset: float,
+) -> float:
+    """Minimum force F >= 0.1 required to reach vertical elevation dy (exact Newton in ~5 iters)."""
+    if dy <= 0.0:
+        return 0.1
+    if sin_th <= 1e-5 or v_scale <= 1e-12:
+        return 1e9
+    vy_vac = math.sqrt(2.0 * g * dy)
+    if k <= 1e-7:
+        vy_req = vy_vac
+    else:
+        # Solve y_ap(vy) = (vy - (g/k)*ln(1 + k*vy/g)) / k = dy; strictly convex & increasing.
+        # dy_ap / dvy = vy / (g + k*vy). Start from vacuum lower bound vy_vac.
+        vy = vy_vac * (1.0 + 0.35 * k * vy_vac / g)
+        gk = g / k
+        log = math.log
+        for _ in range(18):
+            f_val = (vy - gk * log(1.0 + k * vy / g)) / k - dy
+            if abs(f_val) < 1e-11:
+                break
+            deriv = vy / (g + k * vy)
+            if deriv <= 1e-12:
+                break
+            vy_next = vy - f_val / deriv
+            if vy_next <= vy_vac * 0.5:
+                vy_next = 0.5 * (vy + vy_vac)
+            vy = vy_next
+        vy_req = vy
+    f_req = (vy_req / sin_th - v_offset) / v_scale
+    if f_req > 160.0:
+        return 1e9
+    return max(0.1, f_req)
 
 
 def _min_force_for_height(angle_deg: float, dy: float, params: PhysicsParams) -> float:
     """Minimum force F >= 0.1 required to reach vertical elevation dy."""
-    if dy <= 0.0:
-        return 0.1
-    sin_th = math.sin(math.radians(angle_deg))
-    if sin_th <= 1e-5:
-        return 1e9
-    lo, hi = 0.1, 160.0
-    if apex_time_and_height(angle_deg, hi, params)[1] < dy:
-        return 1e9
+    return _min_force_for_height_scalar(
+        math.sin(math.radians(angle_deg)),
+        dy,
+        params.gravity,
+        params.drag,
+        params.v_scale,
+        params.v_offset,
+    )
+
+
+def _refine_bracket(eval_fn, lo: float, hi: float, elo: float, ehi: float) -> float:
+    """Safeguarded Illinois/secant-bisection root refinement on a sign-changing bracket [lo, hi]."""
     for _ in range(36):
-        mid = 0.5 * (lo + hi)
-        if apex_time_and_height(angle_deg, mid, params)[1] < dy:
-            lo = mid
+        if (hi - lo) < 1e-8:
+            break
+        # Secant proposal inside bracket; fall back to midpoint when poorly conditioned
+        denom = ehi - elo
+        if abs(denom) > 1e-14:
+            cand = lo - elo * (hi - lo) / denom
+            margin = 0.05 * (hi - lo)
+            if not (lo + margin < cand < hi - margin):
+                cand = 0.5 * (lo + hi)
         else:
-            hi = mid
-    return hi
+            cand = 0.5 * (lo + hi)
+        em = eval_fn(cand)
+        if em is None:
+            cand = 0.5 * (lo + hi)
+            em = eval_fn(cand)
+            if em is None:
+                lo = cand
+                continue
+        if abs(em) < 1e-9:
+            return cand
+        if (elo < 0.0 < em) or (elo > 0.0 > em):
+            hi = cand
+            ehi = em
+        else:
+            lo = cand
+            elo = em
+    return 0.5 * (lo + hi)
+
+
+@lru_cache(maxsize=4096)
+def _solve_force_cached(
+    dx: float,
+    dy: float,
+    wind_eff: float,
+    angle_deg: float,
+    max_force: float,
+    allow_ascending: bool,
+    g: float,
+    v_scale: float,
+    v_offset: float,
+    k: float,
+    x_offset: float,
+    wind_accel: float,
+) -> Optional[Tuple[float, float, float, float, float, float, str]]:
+    """Cached pure-scalar ballistic force solver returning immutable solution metrics."""
+    if dx <= 1e-4:
+        return None
+
+    x_off = _effective_x_offset(dx, x_offset)
+    th = math.radians(angle_deg)
+    cos_th = math.cos(th)
+    sin_th = math.sin(th)
+    f_min = _min_force_for_height_scalar(sin_th, dy, g, k, v_scale, v_offset)
+    if f_min > max_force:
+        return None
+
+    aw = wind_accel * wind_eff
+    exp = math.exp
+    sqrt = math.sqrt
+
+    def _landing_fast(f_val: float, want_down: bool, aw_val: float) -> Optional[Tuple[float, float]]:
+        v0 = v_scale * f_val + v_offset
+        if v0 <= 0.0:
+            return None
+        vx0 = v0 * cos_th
+        vy0 = v0 * sin_th
+        if k <= 1e-7:
+            disc = vy0 * vy0 - 2.0 * g * dy
+            if disc < 0.0:
+                return None
+            sq = sqrt(disc)
+            t_hit = (vy0 + sq) / g if want_down else (vy0 - sq) / g
+            if t_hit <= 1e-6:
+                return None
+            return (x_off + vx0 * t_hit + 0.5 * aw_val * t_hit * t_hit, t_hit)
+        t_down, t_up = _solve_impact_time_drag(vy0, dy, g, k, want_down=want_down, want_up=not want_down)
+        t_hit = t_down if want_down else t_up
+        if t_hit is None:
+            return None
+        one_minus_e = 1.0 - exp(-k * t_hit)
+        x_hit = x_off + (vx0 / k) * one_minus_e + (aw_val / k) * (t_hit - one_minus_e / k)
+        return (x_hit, t_hit)
+
+    def _eval_err(f_val: float, want_down: bool) -> Optional[float]:
+        res = _landing_fast(f_val, want_down, aw)
+        return None if res is None else (res[0] - dx)
+
+    def _find_lowest_root(want_down: bool) -> Optional[float]:
+        eval_f = lambda fv: _eval_err(fv, want_down)
+        # Strict monotonicity for descending branch under tailwind/zero-wind with non-negative launch angle
+        # (negative angles shooting downhill with tailwind can be non-monotonic as t_down shrinks with F)
+        if want_down and aw >= 0.0 and sin_th >= 0.0 and cos_th >= -1e-9:
+            e_lo = eval_f(f_min)
+            e_hi = eval_f(max_force)
+            if e_lo is None or e_hi is None:
+                return None
+            if abs(e_lo) < 1e-4:
+                return f_min
+            if e_lo > 0.0 or e_hi < 0.0:
+                return None
+            return _refine_bracket(eval_f, f_min, max_force, e_lo, e_hi)
+
+        # Headwind or ascending branch: coarse 16-step scan stopping at the VERY FIRST root (lowest force),
+        # plus golden-section unimodal peak check if all samples stay below 0 near max range.
+        n_steps = 16
+        f_prev = f_min
+        e_prev = eval_f(f_prev)
+        if e_prev is not None and abs(e_prev) < 1e-4:
+            return f_prev
+
+        fs: List[float] = [f_prev]
+        es: List[Optional[float]] = [e_prev]
+        span = max_force - f_min
+        for i in range(1, n_steps + 1):
+            f_cur = f_min + span * (i / n_steps)
+            e_cur = eval_f(f_cur)
+            fs.append(f_cur)
+            es.append(e_cur)
+            if e_prev is not None and e_cur is not None:
+                if abs(e_cur) < 1e-4:
+                    return f_cur
+                if (e_prev < 0.0 < e_cur) or (e_prev > 0.0 > e_cur):
+                    return _refine_bracket(eval_f, f_prev, f_cur, e_prev, e_cur)
+            f_prev, e_prev = f_cur, e_cur
+
+        # Unimodal peak check: catch narrow max-range windows strictly between adjacent coarse grid nodes
+        best_i = -1
+        best_e = -1e18
+        for i, ev in enumerate(es):
+            if ev is not None and ev > best_e:
+                best_e = ev
+                best_i = i
+        if best_i >= 0 and best_e < 0.0 and best_e > -3.5:
+            a_p = fs[max(0, best_i - 1)]
+            b_p = fs[min(n_steps, best_i + 1)]
+            if b_p > a_p + 1e-4:
+                inv_phi = 0.6180339887498949
+                c_p = b_p - inv_phi * (b_p - a_p)
+                d_p = a_p + inv_phi * (b_p - a_p)
+                ec = eval_f(c_p)
+                ed = eval_f(d_p)
+                for _ in range(14):
+                    if (ec is not None and ec >= 0.0) or (ed is not None and ed >= 0.0):
+                        break
+                    if (ec if ec is not None else -1e18) < (ed if ed is not None else -1e18):
+                        a_p = c_p
+                        c_p = d_p
+                        ec = ed
+                        d_p = a_p + inv_phi * (b_p - a_p)
+                        ed = eval_f(d_p)
+                    else:
+                        b_p = d_p
+                        d_p = c_p
+                        ed = ec
+                        c_p = b_p - inv_phi * (b_p - a_p)
+                        ec = eval_f(c_p)
+                peak_f = c_p if (ec if ec is not None else -1e18) >= (ed if ed is not None else -1e18) else d_p
+                peak_e = ec if peak_f == c_p else ed
+                if peak_e is not None and peak_e >= 0.0:
+                    left_f = fs[max(0, best_i - 1)]
+                    left_e = es[max(0, best_i - 1)]
+                    if left_e is not None and left_e < 0.0:
+                        return _refine_bracket(eval_f, left_f, peak_f, left_e, peak_e)
+                    return peak_f
+        return None
+
+    want_down = True
+    chosen_branch = "descending"
+    best_f = _find_lowest_root(True)
+    if best_f is None and allow_ascending and dy > 0.0:
+        best_f = _find_lowest_root(False)
+        want_down = False
+        chosen_branch = "ascending"
+
+    if best_f is None:
+        return None
+
+    hit = _landing_fast(best_f, want_down, aw)
+    if hit is None:
+        return None
+    x_hit, t_hit = hit
+
+    v0 = v_scale * best_f + v_offset
+    vx0 = v0 * cos_th
+    vy0 = v0 * sin_th
+    if vy0 <= 0.0:
+        y_ap = 0.0
+    elif k <= 1e-7:
+        y_ap = 0.5 * vy0 * vy0 / g
+    else:
+        t_ap = math.log(1.0 + k * vy0 / g) / k
+        y_ap = (vy0 - g * t_ap) / k
+
+    if k <= 1e-7:
+        vx_imp = vx0 + aw * t_hit
+        vy_imp = vy0 - g * t_hit
+    else:
+        e_hit = exp(-k * t_hit)
+        vx_imp = vx0 * e_hit + (aw / k) * (1.0 - e_hit)
+        vy_imp = (vy0 + g / k) * e_hit - g / k
+    imp_ang = math.degrees(math.atan2(vy_imp, max(1e-9, abs(vx_imp))))
+
+    # Sensitivity analysis: wind +0.5 drift & force +1.0 drift
+    aw_p05 = wind_accel * (wind_eff + 0.5)
+    if k <= 1e-7:
+        x_w = x_off + vx0 * t_hit + 0.5 * aw_p05 * t_hit * t_hit
+    else:
+        one_minus_e = 1.0 - exp(-k * t_hit)
+        x_w = x_off + (vx0 / k) * one_minus_e + (aw_p05 / k) * (t_hit - one_minus_e / k)
+    wind_drift = x_w - x_hit
+
+    df = 0.5
+    hit_f = _landing_fast(best_f + df, want_down, aw)
+    force_sens = ((hit_f[0] - x_hit) / df) if hit_f is not None else 0.0
+
+    return (
+        best_f,
+        t_hit,
+        max(y_ap, dy, 0.0),
+        imp_ang,
+        wind_drift,
+        force_sens,
+        chosen_branch,
+    )
 
 
 def solve_force_for_angle(
@@ -291,114 +607,32 @@ def solve_force_for_angle(
 ) -> Optional[ShotSolution]:
     """Solve required force F in (0, max_force] to hit (dx, dy) at fixed angle_deg.
 
-    Uses multi-bracket root search so strong headwind non-monotonicity is handled reliably.
+    Uses safeguarded Newton-Bisection + unimodal peak bracketing with LRU caching
+    so strong headwind non-monotonicity is handled reliably at sub-millisecond speed.
     """
-    if dx <= 1e-4:
+    res = _solve_force_cached(
+        float(dx),
+        float(dy),
+        float(wind_eff),
+        float(angle_deg),
+        float(max_force),
+        bool(allow_ascending),
+        float(params.gravity),
+        float(params.v_scale),
+        float(params.v_offset),
+        float(params.drag),
+        float(params.x_offset),
+        float(params.wind_accel),
+    )
+    if res is None:
         return None
-
-    x_off = _effective_x_offset(dx, params.x_offset)
-    f_min = _min_force_for_height(angle_deg, dy, params)
-    if f_min > max_force:
-        return None
-
-    def eval_err(f_val: float, br: str) -> Optional[float]:
-        res = landing_x(angle_deg, f_val, dy, wind_eff, params, branch=br, x_offset_override=x_off)
-        if res is None:
-            return None
-        return res[0] - dx
-
-    def find_roots(br: str) -> List[float]:
-        # Fast exact monotonic path when tailwind/zero-wind and non-elevated target
-        if br == "descending" and wind_eff >= 0.0 and dy <= 0.0:
-            e_lo = eval_err(f_min, br)
-            e_hi = eval_err(max_force, br)
-            if e_lo is None or e_hi is None:
-                return []
-            if abs(e_lo) < 1e-4:
-                return [f_min]
-            if e_lo > 0.0 or e_hi < 0.0:
-                return []
-            lo, hi = f_min, max_force
-            for _ in range(38):
-                mid = 0.5 * (lo + hi)
-                em = eval_err(mid, br)
-                if em is None:
-                    lo = mid
-                    continue
-                if abs(em) < 1e-8 or (hi - lo) < 1e-7:
-                    return [mid]
-                if em < 0.0:
-                    lo = mid
-                else:
-                    hi = mid
-            return [0.5 * (lo + hi)]
-
-        n_steps = 80
-        roots: List[float] = []
-        f_prev = f_min
-        e_prev = eval_err(f_prev, br)
-        if e_prev is not None and abs(e_prev) < 1e-4:
-            roots.append(f_prev)
-        for i in range(1, n_steps + 1):
-            f_cur = f_min + (max_force - f_min) * (i / n_steps)
-            e_cur = eval_err(f_cur, br)
-            if e_prev is not None and e_cur is not None:
-                if e_prev == 0.0:
-                    roots.append(f_prev)
-                elif (e_prev < 0.0 < e_cur) or (e_prev > 0.0 > e_cur):
-                    lo, hi = f_prev, f_cur
-                    elo = e_prev
-                    for _ in range(44):
-                        mid = 0.5 * (lo + hi)
-                        em = eval_err(mid, br)
-                        if em is None:
-                            lo = mid
-                            continue
-                        if abs(em) < 1e-9 or (hi - lo) < 1e-8:
-                            lo = hi = mid
-                            break
-                        if (elo < 0.0 < em) or (elo > 0.0 > em):
-                            hi = mid
-                        else:
-                            lo = mid
-                            elo = em
-                    roots.append(0.5 * (lo + hi))
-            f_prev, e_prev = f_cur, e_cur
-        return roots
-
-    chosen_branch = "descending"
-    roots = find_roots("descending")
-    if not roots and allow_ascending and dy > 0.0:
-        roots = find_roots("ascending")
-        chosen_branch = "ascending"
-
-    if not roots:
-        return None
-
-    # Prefer the lowest valid force (shorter flight time & less wind drift)
-    best_f = min(roots)
-    hit = landing_x(angle_deg, best_f, dy, wind_eff, params, branch=chosen_branch, x_offset_override=x_off)
-    if hit is None:
-        return None
-    x_hit, t_hit = hit
-    _, y_ap = apex_time_and_height(angle_deg, best_f, params)
-    vx_imp, vy_imp = velocity_at(t_hit, angle_deg, best_f, wind_eff, params)
-    imp_ang = math.degrees(math.atan2(vy_imp, max(1e-9, abs(vx_imp))))
-
-    # Sensitivity analysis: wind +0.5 drift & force +1.0 drift
-    hit_w = landing_x(angle_deg, best_f, dy, wind_eff + 0.5, params, branch=chosen_branch, x_offset_override=x_off)
-    wind_drift = (hit_w[0] - x_hit) if hit_w is not None else 0.0
-
-    df = 0.5
-    hit_f = landing_x(angle_deg, best_f + df, dy, wind_eff, params, branch=chosen_branch, x_offset_override=x_off)
-    force_sens = ((hit_f[0] - x_hit) / df) if hit_f is not None else 0.0
-
+    best_f, t_hit, apex_y, imp_ang, wind_drift, force_sens, chosen_branch = res
     return ShotSolution(
         label=label or f"{angle_deg:.0f}° 定角",
         angle_deg=angle_deg,
         force=best_f,
         flight_time=t_hit,
-        apex_y=max(y_ap, dy, 0.0),
+        apex_y=apex_y,
         impact_angle_deg=imp_ang,
         wind_drift_per_05=wind_drift,
         force_sensitivity=force_sens,
@@ -422,16 +656,42 @@ def sample_trajectory(
     t_end = solution.flight_time
     if t_end <= 1e-6:
         return [(0.0, 0.0), (dx, dy)]
+    v0 = params.v_scale * solution.force + params.v_offset
+    if v0 <= 0.0:
+        return [(0.0, 0.0), (dx, dy)]
+
     x_off = _effective_x_offset(dx, params.x_offset)
+    th = math.radians(solution.angle_deg)
+    vx0 = v0 * math.cos(th)
+    vy0 = v0 * math.sin(th)
+    aw = params.wind_accel * wind_eff
+    g = params.gravity
+    k = params.drag
+
     pts: List[Tuple[float, float]] = [(0.0, 0.0)]
-    for i in range(1, num_points + 1):
-        frac = i / num_points
-        t = t_end * frac
-        x_raw, y_raw = position_at(t, solution.angle_deg, solution.force, wind_eff, params, x_offset_override=0.0)
-        # Linearly blend x_offset over trajectory so start=(0,0) and end=(dx,dy)
-        x_vis = x_raw + x_off * frac
-        pts.append((x_vis, y_raw))
-    pts[-1] = (dx, dy)
+    inv_n = 1.0 / float(num_points)
+    if k <= 1e-7:
+        half_aw = 0.5 * aw
+        half_g = 0.5 * g
+        for i in range(1, num_points):
+            frac = i * inv_n
+            t = t_end * frac
+            pts.append((vx0 * t + half_aw * t * t + x_off * frac, vy0 * t - half_g * t * t))
+    else:
+        inv_k = 1.0 / k
+        vx_k = vx0 * inv_k
+        aw_k = aw * inv_k
+        gk = g * inv_k
+        y_coef = (vy0 + gk) * inv_k
+        exp = math.exp
+        for i in range(1, num_points):
+            frac = i * inv_n
+            t = t_end * frac
+            one_minus_e = 1.0 - exp(-k * t)
+            x_vis = vx_k * one_minus_e + aw_k * (t - one_minus_e * inv_k) + x_off * frac
+            y_raw = y_coef * one_minus_e - gk * t
+            pts.append((x_vis, y_raw))
+    pts.append((dx, dy))
     return pts
 
 

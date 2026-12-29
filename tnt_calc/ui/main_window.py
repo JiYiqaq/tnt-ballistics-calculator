@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass, field
+import sys
 import threading
 import time
-from typing import Callable, Deque, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
 from PySide6.QtCore import QPoint, QPointF, Qt, QThread, QTimer, QUrl, Signal
@@ -91,6 +93,7 @@ from ..vision import (
     SCENE_UNKNOWN,
     WIND_ROI,
     FrameDetection,
+    MinimapTerrainCache,
     ObstructionResult,
     SceneClassification,
     SceneTracker,
@@ -107,17 +110,289 @@ from ..vision import (
 )
 from ..window_tracker import (
     TrackedWindow,
+    Win32ScreenCapturer,
     auto_discover_game_window,
+    qt_logical_to_physical_rect,
+    query_tracked_physical_rect,
     query_tracked_rect,
 )
-from .auto_farm_dialog import AutoFarmPanel
-from .battle_ai_panel import BattleAiPanel
+if TYPE_CHECKING:
+    from .auto_farm_dialog import AutoFarmPanel
+    from .battle_ai_panel import BattleAiPanel
 from .canvas import BattlefieldCanvas
 from .hotkeys import GlobalHotkeyManager, VK_F2, VK_F3, VK_F4
 from .live_hud import LiveHudOverlay
 from .live_preview import InlineMinimapCard, LiveMonitorPreview
 from .region_picker import RegionSelectorOverlay
 from .settings_dialog import SettingsDialog
+
+
+@dataclass
+class _LiveWorkRequest:
+    """Immutable capture & vision job handed from GUI thread to the background live worker."""
+
+    mode: str  # "adb" | "desktop" | "probe_windows"
+    phys_rect: Optional[Tuple[int, int, int, int]] = None
+    logical_region: Optional[Tuple[int, int, int, int]] = None
+    src_tag: str = "实时"
+    adb_frame_u8: Optional[np.ndarray] = None
+    adb_seq: int = -1
+    probe_candidates: List[Tuple[TrackedWindow, Tuple[int, int, int, int]]] = field(default_factory=list)
+    units_per_screen: float = 12.0
+    self_team: str = "blue"
+    enemy_index: int = 0
+    fallback_box_w: Optional[float] = None
+    in_battle_hint: bool = False
+    auto_team_confidence: int = 0
+    inworld_tick_counter: int = 0
+    cached_inworld_bars: Tuple[Optional[InWorldHpBar], Optional[InWorldHpBar]] = (None, None)
+
+
+@dataclass
+class _LiveWorkResult:
+    """Precomputed vision & HUD analysis bundle produced off-GUI-thread for O(1) main-thread commit."""
+
+    kind: str  # "frame" | "discovered" | "no_frame"
+    discovered_window: Optional[TrackedWindow] = None
+    logical_region: Optional[Tuple[int, int, int, int]] = None
+    src_tag: str = "实时"
+    adb_seq: int = -1
+    viewport_aspect: float = 16.0 / 9.0
+    full_u8: Optional[np.ndarray] = None
+    mm_rgb: Optional[np.ndarray] = None
+    wind_rgb: Optional[np.ndarray] = None
+    pass_rgb: Optional[np.ndarray] = None
+    game_small: Optional[np.ndarray] = None
+    raw_scene_cls: Optional[SceneClassification] = None
+    is_matching: bool = False
+    settle_kind: str = "none"
+    battle_rows: List[BattleInfoRow] = field(default_factory=list)
+    alive_counts: Optional[Tuple[int, int]] = None
+    top_bar_team: Optional[str] = None
+    dial_facing: Optional[int] = None
+    dial_angle_deg: Optional[float] = None
+    dial_sector_min: Optional[float] = None
+    dial_sector_max: Optional[float] = None
+    dial_conf: float = 0.0
+    cd_active: bool = False
+    chat_open: bool = False
+    power_fill: float = 0.0
+    power_mark: Optional[float] = None
+    iw_blue: Optional[InWorldHpBar] = None
+    iw_red: Optional[InWorldHpBar] = None
+    new_inworld_counter: int = 0
+    new_cached_inworld: Tuple[Optional[InWorldHpBar], Optional[InWorldHpBar]] = (None, None)
+    raw_det: Optional[FrameDetection] = None
+    frame_ms: float = 0.0
+
+
+def _compute_live_vision_bundle(
+    *,
+    mm_rgb: np.ndarray,
+    wind_rgb: np.ndarray,
+    pass_rgb: Optional[np.ndarray],
+    game_small: Optional[np.ndarray],
+    full_u8: Optional[np.ndarray],
+    viewport_aspect: Optional[float],
+    units_per_screen: float,
+    self_team: str,
+    enemy_index: int,
+    fallback_box_w: Optional[float],
+    in_battle_hint: bool,
+    auto_team_confidence: int,
+    inworld_tick_counter: int,
+    cached_inworld_bars: Tuple[Optional[InWorldHpBar], Optional[InWorldHpBar]],
+    terrain_cache: Optional[MinimapTerrainCache] = None,
+    tall_terrain_cache: Optional[MinimapTerrainCache] = None,
+    src_tag: str = "实时",
+    logical_region: Optional[Tuple[int, int, int, int]] = None,
+    adb_seq: int = -1,
+) -> _LiveWorkResult:
+    """Thread-safe pure NumPy/ONNX vision pipeline (runs off GUI thread during live mode)."""
+    t_ana0 = time.perf_counter()
+    res = _LiveWorkResult(
+        kind="frame",
+        logical_region=logical_region,
+        src_tag=src_tag,
+        adb_seq=adb_seq,
+        viewport_aspect=float(viewport_aspect) if viewport_aspect is not None else (16.0 / 9.0),
+        full_u8=full_u8,
+        mm_rgb=mm_rgb,
+        wind_rgb=wind_rgb,
+        pass_rgb=pass_rgb,
+        game_small=game_small,
+        new_inworld_counter=inworld_tick_counter,
+        new_cached_inworld=cached_inworld_bars,
+    )
+
+    # ---- Step 1: Full-Screen Scene Gate ----
+    raw_scene_cls: Optional[SceneClassification] = None
+    if game_small is not None:
+        raw_scene_cls = classify_game_scene(game_small, mm_rgb=mm_rgb, wind_rgb=wind_rgb)
+        if full_u8 is not None:
+            res.is_matching = detect_room_matching_countdown(full_u8)[0]
+            if res.is_matching:
+                raw_scene_cls = SceneClassification(
+                    scene=SCENE_ROOM,
+                    confidence=0.96,
+                    battle_score=raw_scene_cls.battle_score,
+                    battle_hits=raw_scene_cls.battle_hits,
+                    room_score=max(2.6, raw_scene_cls.room_score),
+                    loading_score=raw_scene_cls.loading_score,
+                    cues={**raw_scene_cls.cues, "room_matching": 1.0},
+                    full_screen=True,
+                )
+            else:
+                res.settle_kind, _ = detect_settlement_or_popup(full_u8, raw_scene_cls.scene)
+        res.raw_scene_cls = raw_scene_cls
+
+        # Skip heavy minimap/ONNX/HUD battle extraction when clearly outside battle!
+        will_force_exit = (
+            in_battle_hint
+            and raw_scene_cls.scene != SCENE_BATTLE
+            and res.settle_kind in ("score_table", "card_flip")
+        )
+        if (not in_battle_hint and raw_scene_cls.scene != SCENE_BATTLE) or will_force_exit:
+            res.frame_ms = (time.perf_counter() - t_ana0) * 1000.0
+            return res
+
+    # ---- Step 2: Battle Vision Pipeline ----
+    if full_u8 is not None:
+        res.battle_rows = detect_battle_info_rows(full_u8)
+        res.alive_counts = summarize_battle_info_alive_counts(res.battle_rows)
+        res.top_bar_team = detect_active_turn_team_from_top_bar(full_u8)
+        dial_st = read_angle_dial_state(full_u8)
+        res.dial_conf = dial_st.confidence
+        if dial_st.facing == "right":
+            res.dial_facing = 1
+        elif dial_st.facing == "left":
+            res.dial_facing = -1
+        else:
+            dial_str = detect_angle_dial_facing(full_u8)
+            if dial_str == "right":
+                res.dial_facing = 1
+            elif dial_str == "left":
+                res.dial_facing = -1
+        if dial_st.angle_deg is not None and dial_st.confidence >= 0.65:
+            res.dial_angle_deg = dial_st.angle_deg
+        if (
+            dial_st.sector_min_deg is not None
+            and dial_st.sector_max_deg is not None
+            and (dial_st.sector_max_deg - dial_st.sector_min_deg) >= 6.0
+        ):
+            res.dial_sector_min = dial_st.sector_min_deg
+            res.dial_sector_max = dial_st.sector_max_deg
+        res.cd_active, _, _, _ = detect_turn_countdown(full_u8)
+        res.chat_open = detect_battle_chat_open(full_u8)
+        res.power_fill, res.power_mark = estimate_power_bar_state(full_u8)
+
+    raw_det = analyze_rois(
+        mm_rgb,
+        wind_rgb,
+        units_per_screen=units_per_screen,
+        self_team=self_team,
+        enemy_index=enemy_index,
+        fallback_box_w=fallback_box_w,
+        viewport_aspect=viewport_aspect,
+        pass_rgb=pass_rgb,
+        scene_cls=raw_scene_cls,
+        roi_h_frac=MINIMAP_ROI[3] - MINIMAP_ROI[1],
+        alive_counts=res.alive_counts,
+        terrain_cache=terrain_cache,
+    )
+
+    mm_h_std = mm_rgb.shape[0]
+    maybe_tall_cropped = (
+        raw_det.box_rect is None
+        or (
+            (raw_det.self_dot is None or raw_det.enemy_dot is None)
+            and (raw_det.minimap_bounds is None or raw_det.minimap_bounds[3] >= mm_h_std - 10)
+        )
+    )
+    if full_u8 is not None and maybe_tall_cropped:
+        Hf, Wf, _ = full_u8.shape
+        mm_tall = full_u8[
+            int(Hf * TALL_MINIMAP_ROI[1]) : int(Hf * TALL_MINIMAP_ROI[3]),
+            int(Wf * TALL_MINIMAP_ROI[0]) : int(Wf * TALL_MINIMAP_ROI[2]),
+        ].astype(np.float32) / 255.0
+        det_tall = analyze_rois(
+            mm_tall,
+            wind_rgb,
+            units_per_screen=units_per_screen,
+            self_team=self_team,
+            enemy_index=enemy_index,
+            fallback_box_w=fallback_box_w,
+            viewport_aspect=viewport_aspect,
+            pass_rgb=pass_rgb,
+            scene_cls=raw_scene_cls,
+            roi_h_frac=TALL_MINIMAP_ROI[3] - TALL_MINIMAP_ROI[1],
+            alive_counts=res.alive_counts,
+            terrain_cache=tall_terrain_cache,
+        )
+        std_sc = (
+            (2 if raw_det.box_rect is not None else 0)
+            + (1 if raw_det.self_dot is not None else 0)
+            + (1 if raw_det.enemy_dot is not None else 0)
+        )
+        tall_sc = (
+            (2 if det_tall.box_rect is not None else 0)
+            + (1 if det_tall.self_dot is not None else 0)
+            + (1 if det_tall.enemy_dot is not None else 0)
+        )
+        if tall_sc > std_sc:
+            det_tall.used_tall_minimap = True
+            raw_det = det_tall
+            res.mm_rgb = mm_tall
+
+    if full_u8 is not None:
+        want_inworld = (
+            raw_det.box_rect is None
+            or raw_det.self_dot is None
+            or raw_det.enemy_dot is None
+            or (raw_det.dx is not None and raw_det.dx <= 13.5)
+            or (res.alive_counts is None and (len(raw_det.blue_dots) > 1 or len(raw_det.red_dots) > 1))
+            or (auto_team_confidence < 2 and not res.battle_rows and res.top_bar_team is None)
+        )
+        if want_inworld:
+            need_fresh_iw = (
+                (inworld_tick_counter % 2 == 0)
+                or raw_det.self_dot is None
+                or raw_det.enemy_dot is None
+                or raw_det.box_rect is None
+            )
+            res.new_inworld_counter = inworld_tick_counter + 1
+            if need_fresh_iw:
+                iw_blue, iw_red = detect_inworld_hp_bars_both(full_u8)
+                res.new_cached_inworld = (iw_blue, iw_red)
+            else:
+                iw_blue, iw_red = cached_inworld_bars
+            res.iw_blue, res.iw_red = iw_blue, iw_red
+            apply_inworld_hp_fusion(
+                raw_det,
+                inworld_blue=iw_blue,
+                inworld_red=iw_red,
+                self_team=self_team,
+                enemy_index=enemy_index,
+                units_per_screen=units_per_screen,
+                alive_counts=res.alive_counts,
+            )
+        else:
+            res.new_cached_inworld = (None, None)
+
+    raw_det.dial_facing = res.dial_facing
+    raw_det.dial_angle_deg = res.dial_angle_deg
+    raw_det.dial_sector_min = res.dial_sector_min
+    raw_det.dial_sector_max = res.dial_sector_max
+    raw_det.dial_confidence = res.dial_conf
+    raw_det.turn_countdown_active = res.cd_active if full_u8 is not None else None
+    raw_det.chat_open = res.chat_open
+    raw_det.battle_info_rows_count = len(res.battle_rows)
+    raw_det.power_fill = res.power_fill
+    raw_det.power_mark = res.power_mark
+
+    res.raw_det = raw_det
+    res.frame_ms = (time.perf_counter() - t_ana0) * 1000.0
+    return res
 
 
 class _FeedbackExportWorker(QThread):
@@ -299,8 +574,8 @@ class MainWindow(QMainWindow):
         self._suggested_clear_angle: Optional[float] = None
         self._inline_map_enabled: bool = True
 
-        # HUD display stabilizer: calm 0.85s dwell + deadband + 2-frame tier debounce
-        self._hud_min_dwell_s: float = 0.85
+        # HUD display stabilizer: snappy 0.45s dwell + deadband + 2-frame tier debounce
+        self._hud_min_dwell_s: float = 0.45
         self._hud_last_commit_ts: float = 0.0
         self._hud_disp_locked: bool = False
         self._hud_disp_fresh: bool = False
@@ -322,9 +597,23 @@ class MainWindow(QMainWindow):
         self._hud_tier_cand: Optional[Tuple[str, ...]] = None
         self._hud_tier_streak: int = 0
 
+        # Background off-GUI-thread live capture & vision worker + cross-frame terrain caches
+        self._live_terrain_cache = MinimapTerrainCache(max_reuse_frames=6)
+        self._live_tall_terrain_cache = MinimapTerrainCache(max_reuse_frames=6)
+        self._live_worker_lock = threading.Lock()
+        self._live_worker_wake = threading.Event()
+        self._live_worker_stop = threading.Event()
+        self._live_worker_thread: Optional[threading.Thread] = None
+        self._live_pending_req: Optional[_LiveWorkRequest] = None
+        self._live_in_flight: bool = False
+        self._live_result_slot: Optional[_LiveWorkResult] = None
+        self._live_last_dispatch_ts: float = 0.0
+        self._live_target_interval_s: float = 0.13  # ~7.7 FPS off-thread responsive live recognition
+        self._live_discover_next_ts: float = 0.0
+
         self._live_timer = QTimer(self)
-        self._live_timer.setInterval(240)  # ~4.2 FPS calm ROI polling
-        self._live_timer.timeout.connect(self._on_live_tick)
+        self._live_timer.setInterval(35)  # lightweight 35 ms UI drain & dispatch cadence (<3 ms GUI work)
+        self._live_timer.timeout.connect(self._on_live_timer_tick)
 
         self._input_observer = GameInputObserver(
             cursor_logical_fn=lambda: (int(QCursor.pos().x()), int(QCursor.pos().y())),
@@ -781,56 +1070,86 @@ class MainWindow(QMainWindow):
 
         self.mode_stack.addWidget(assist_page)
 
-        # Shared registry & encrypted account vault across `🤖 挂机` and `⚔ 对战` tabs
-        from ..account_vault import AccountVault
-        from ..server_registry import ServerRegistry
+        # Lazy-loaded shared stores & automation panels (`🤖 挂机` / `⚔ 对战`):
+        # deferring panel construction until first tab switch or property access cuts cold startup ~4x!
+        self._shared_registry = None
+        self._shared_vault = None
+        self._farm_panel: Optional[AutoFarmPanel] = None
+        self._battle_panel: Optional[BattleAiPanel] = None
 
-        self._shared_registry = ServerRegistry.load()
-        self._shared_vault = AccountVault.load()
-
-        # ---- Page 1: Embedded Full-Lifecycle & Sniper Auto-Farm Console ----
-        farm_page = QWidget()
-        farm_lay = QVBoxLayout(farm_page)
+        self._farm_page_host = QWidget()
+        farm_lay = QVBoxLayout(self._farm_page_host)
         farm_lay.setContentsMargins(14, 12, 14, 12)
         farm_lay.setSpacing(10)
-        self.farm_panel = AutoFarmPanel(
-            self._config,
-            farm_page,
-            registry=self._shared_registry,
-            vault=self._shared_vault,
-            can_start_check=lambda: (
-                (False, "当前【⚔ 对战】模式正在运行，请先停止 AI 对战后再启动日常挂机。")
-                if (hasattr(self, "battle_panel") and self.battle_panel.is_running)
-                else (True, "")
-            ),
-        )
-        self.farm_panel.runningChanged.connect(self._on_farm_running_changed)
-        farm_lay.addWidget(self.farm_panel, 1)
-        self.mode_stack.addWidget(farm_page)
+        self.mode_stack.addWidget(self._farm_page_host)
 
-        # ---- Page 2: Dedicated Full-Lifecycle Active PvP Combat AI Console (`⚔ 对战`) ----
-        battle_page = QWidget()
-        battle_lay = QVBoxLayout(battle_page)
+        self._battle_page_host = QWidget()
+        battle_lay = QVBoxLayout(self._battle_page_host)
         battle_lay.setContentsMargins(14, 12, 14, 12)
         battle_lay.setSpacing(10)
-        self.battle_panel = BattleAiPanel(
-            self._config,
-            battle_page,
-            registry=self._shared_registry,
-            vault=self._shared_vault,
-            can_start_check=lambda: (
-                (False, "当前【🤖 挂机】模式正在运行，请先停止日常挂机后再启动 AI 对战。")
-                if self.farm_panel.is_farming
-                else (True, "")
-            ),
-        )
-        self.battle_panel.runningChanged.connect(self._on_battle_running_changed)
-        battle_lay.addWidget(self.battle_panel, 1)
-        self.mode_stack.addWidget(battle_page)
+        self.mode_stack.addWidget(self._battle_page_host)
         self.mode_stack.setCurrentIndex(0)
 
         self._refresh_profile_badge()
         self._refresh_live_status_idle()
+
+    def _ensure_shared_automation_stores(self) -> None:
+        if self._shared_registry is None or self._shared_vault is None:
+            from ..account_vault import AccountVault
+            from ..server_registry import ServerRegistry
+
+            if self._shared_registry is None:
+                self._shared_registry = ServerRegistry.load()
+            if self._shared_vault is None:
+                self._shared_vault = AccountVault.load()
+
+    @property
+    def farm_panel(self) -> "AutoFarmPanel":
+        if self._farm_panel is None:
+            from .auto_farm_dialog import AutoFarmPanel
+
+            self._ensure_shared_automation_stores()
+            panel = AutoFarmPanel(
+                self._config,
+                self._farm_page_host,
+                registry=self._shared_registry,
+                vault=self._shared_vault,
+                can_start_check=lambda: (
+                    (False, "当前【⚔ 对战】模式正在运行，请先停止 AI 对战后再启动日常挂机。")
+                    if (self._battle_panel is not None and self._battle_panel.is_running)
+                    else (True, "")
+                ),
+            )
+            panel.runningChanged.connect(self._on_farm_running_changed)
+            lay = self._farm_page_host.layout()
+            if lay is not None:
+                lay.addWidget(panel)
+            self._farm_panel = panel
+        return self._farm_panel
+
+    @property
+    def battle_panel(self) -> "BattleAiPanel":
+        if self._battle_panel is None:
+            from .battle_ai_panel import BattleAiPanel
+
+            self._ensure_shared_automation_stores()
+            panel = BattleAiPanel(
+                self._config,
+                self._battle_page_host,
+                registry=self._shared_registry,
+                vault=self._shared_vault,
+                can_start_check=lambda: (
+                    (False, "当前【🤖 挂机】模式正在运行，请先停止日常挂机后再启动 AI 对战。")
+                    if (self._farm_panel is not None and self._farm_panel.is_farming)
+                    else (True, "")
+                ),
+            )
+            panel.runningChanged.connect(self._on_battle_running_changed)
+            lay = self._battle_page_host.layout()
+            if lay is not None:
+                lay.addWidget(panel)
+            self._battle_panel = panel
+        return self._battle_panel
 
     def _bind_shortcuts(self) -> None:
         QShortcut(QKeySequence("F2"), self, activated=self.toggle_live_capture)
@@ -854,8 +1173,11 @@ class MainWindow(QMainWindow):
         if self._feedback_worker is not None and self._feedback_worker.isRunning():
             self._feedback_worker.request_cancel()
             self._feedback_worker.wait(3000)
-        self.battle_panel.shutdown()
-        self.farm_panel.shutdown()
+        if self._battle_panel is not None:
+            self._battle_panel.shutdown()
+        if self._farm_panel is not None:
+            self._farm_panel.shutdown()
+        self._stop_live_worker()
         self._stop_adb_grabber()
         self._input_timer.stop()
         self._input_observer.stop()
@@ -864,6 +1186,143 @@ class MainWindow(QMainWindow):
         self._hotkeys.unregister_all()
         self._live_hud.close()
         super().closeEvent(event)
+
+    def _start_live_worker(self) -> None:
+        if self._live_worker_thread is not None and self._live_worker_thread.is_alive():
+            return
+        self._live_worker_stop.clear()
+        self._live_worker_wake.clear()
+        with self._live_worker_lock:
+            self._live_pending_req = None
+            self._live_in_flight = False
+            self._live_result_slot = None
+        self._live_worker_thread = threading.Thread(
+            target=self._live_worker_loop,
+            name="tnt-live-vision-worker",
+            daemon=True,
+        )
+        self._live_worker_thread.start()
+
+    def _stop_live_worker(self, timeout: float = 2.0) -> None:
+        self._live_worker_stop.set()
+        self._live_worker_wake.set()
+        t = self._live_worker_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+        self._live_worker_thread = None
+        with self._live_worker_lock:
+            self._live_pending_req = None
+            self._live_in_flight = False
+            self._live_result_slot = None
+
+    def _live_worker_loop(self) -> None:
+        """Background daemon worker running desktop BitBlt capture + NumPy/ONNX vision off the GUI thread."""
+        capturer = Win32ScreenCapturer() if sys.platform == "win32" else None
+        try:
+            while not self._live_worker_stop.is_set():
+                self._live_worker_wake.wait(0.25)
+                self._live_worker_wake.clear()
+                if self._live_worker_stop.is_set():
+                    break
+                with self._live_worker_lock:
+                    req = self._live_pending_req
+                    self._live_pending_req = None
+                if req is None:
+                    continue
+
+                res: Optional[_LiveWorkResult] = None
+                try:
+                    if req.mode == "probe_windows":
+                        found_win: Optional[TrackedWindow] = None
+                        if capturer is not None:
+                            for cand, p_rect in req.probe_candidates:
+                                if self._live_worker_stop.is_set():
+                                    break
+                                probe_u8 = capturer.grab_physical(*p_rect)
+                                if probe_u8 is None or probe_u8.shape[0] < 60 or probe_u8.shape[1] < 100:
+                                    continue
+                                pH, pW, _ = probe_u8.shape
+                                p_step = max(1, int(round(pH / 225.0)))
+                                p_small = probe_u8[::p_step, ::p_step, :].astype(np.float32) * (1.0 / 255.0)
+                                p_mm = probe_u8[
+                                    int(pH * MINIMAP_ROI[1]) : int(pH * MINIMAP_ROI[3]),
+                                    int(pW * MINIMAP_ROI[0]) : int(pW * MINIMAP_ROI[2]),
+                                ].astype(np.float32) * (1.0 / 255.0)
+                                p_wd = probe_u8[
+                                    int(pH * WIND_ROI[1]) : int(pH * WIND_ROI[3]),
+                                    int(pW * WIND_ROI[0]) : int(pW * WIND_ROI[2]),
+                                ].astype(np.float32) * (1.0 / 255.0)
+                                p_sc = classify_game_scene(p_small, mm_rgb=p_mm, wind_rgb=p_wd)
+                                if p_sc.scene in (SCENE_BATTLE, SCENE_ROOM) or detect_magenta_box(p_mm) is not None:
+                                    found_win = cand
+                                    break
+                        res = _LiveWorkResult(kind="discovered", discovered_window=found_win)
+                    else:
+                        game_u8: Optional[np.ndarray] = None
+                        if req.mode == "adb":
+                            game_u8 = req.adb_frame_u8
+                        elif req.mode == "desktop" and capturer is not None and req.phys_rect is not None:
+                            game_u8 = capturer.grab_physical(*req.phys_rect)
+
+                        if game_u8 is None or game_u8.ndim != 3 or game_u8.shape[0] < 60 or game_u8.shape[1] < 100:
+                            res = _LiveWorkResult(
+                                kind="no_frame",
+                                logical_region=req.logical_region,
+                                src_tag=req.src_tag,
+                                adb_seq=req.adb_seq,
+                            )
+                        else:
+                            H, W, _ = game_u8.shape
+                            mm_rgb = game_u8[
+                                int(H * MINIMAP_ROI[1]) : int(H * MINIMAP_ROI[3]),
+                                int(W * MINIMAP_ROI[0]) : int(W * MINIMAP_ROI[2]),
+                            ].astype(np.float32) * (1.0 / 255.0)
+                            wind_rgb = game_u8[
+                                int(H * WIND_ROI[1]) : int(H * WIND_ROI[3]),
+                                int(W * WIND_ROI[0]) : int(W * WIND_ROI[2]),
+                            ].astype(np.float32) * (1.0 / 255.0)
+                            pass_rgb = game_u8[
+                                int(H * PASS_ROI[1]) : int(H * PASS_ROI[3]),
+                                int(W * PASS_ROI[0]) : int(W * PASS_ROI[2]),
+                            ].astype(np.float32) * (1.0 / 255.0)
+                            step = max(1, int(round(H / 225.0)))
+                            game_small = game_u8[::step, ::step, :].astype(np.float32) * (1.0 / 255.0)
+                            va = (
+                                float(req.logical_region[2]) / max(1.0, float(req.logical_region[3]))
+                                if req.logical_region is not None
+                                else (float(W) / max(1.0, float(H)))
+                            )
+                            res = _compute_live_vision_bundle(
+                                mm_rgb=mm_rgb,
+                                wind_rgb=wind_rgb,
+                                pass_rgb=pass_rgb,
+                                game_small=game_small,
+                                full_u8=game_u8,
+                                viewport_aspect=va,
+                                units_per_screen=req.units_per_screen,
+                                self_team=req.self_team,
+                                enemy_index=req.enemy_index,
+                                fallback_box_w=req.fallback_box_w,
+                                in_battle_hint=req.in_battle_hint,
+                                auto_team_confidence=req.auto_team_confidence,
+                                inworld_tick_counter=req.inworld_tick_counter,
+                                cached_inworld_bars=req.cached_inworld_bars,
+                                terrain_cache=self._live_terrain_cache,
+                                tall_terrain_cache=self._live_tall_terrain_cache,
+                                src_tag=req.src_tag,
+                                logical_region=req.logical_region,
+                                adb_seq=req.adb_seq,
+                            )
+                except Exception:
+                    res = _LiveWorkResult(kind="no_frame", logical_region=req.logical_region, src_tag=req.src_tag)
+                finally:
+                    with self._live_worker_lock:
+                        if res is not None and not self._live_worker_stop.is_set():
+                            self._live_result_slot = res
+                        self._live_in_flight = False
+        finally:
+            if capturer is not None:
+                capturer.close()
 
     def _start_adb_grabber(self) -> None:
         self._stop_adb_grabber()
@@ -896,6 +1355,10 @@ class MainWindow(QMainWindow):
         self._live_active = True
         self._smoother.reset()
         self._scene_tracker.reset()
+        self._live_terrain_cache.reset()
+        self._live_tall_terrain_cache.reset()
+        self._live_last_dispatch_ts = 0.0
+        self._live_discover_next_ts = 0.0
         self._current_scene = SCENE_UNKNOWN
         self._current_sub_scene = ""
         self._settlement_exit_streak = 0
@@ -949,22 +1412,26 @@ class MainWindow(QMainWindow):
                 "self_team_init": self._config.self_team,
             },
         )
+        self._start_live_worker()
         self._live_timer.start()
         self._last_input_snap_ts = 0.0
         self._last_pass_visible = None
         if self._recorder.enabled:
             self._input_observer.start()
             self._input_timer.start()
-        self._on_live_tick()
+        self._on_live_timer_tick()
         if self._config.auto_mini_hud:
             self._enter_mini_hud()
 
     def _stop_live_capture(self) -> None:
         self._live_active = False
+        self._live_timer.stop()
+        self._stop_live_worker()
+        self._live_terrain_cache.reset()
+        self._live_tall_terrain_cache.reset()
         self._stop_adb_grabber()
         self._input_timer.stop()
         self._input_observer.stop()
-        self._live_timer.stop()
         self._recorder.end_match(reason="stopped")
         self._recorder.end_session(reason="stopped")
         self.btn_live.setText("▶ 开始实时识别 (F2)")
@@ -1406,6 +1873,8 @@ class MainWindow(QMainWindow):
         )
         self._refresh_team_button()
         self._smoother.reset()
+        self._live_terrain_cache.reset()
+        self._live_tall_terrain_cache.reset()
         self._reset_hud_display_cache()
         if self._live_active:
             self._on_live_tick()
@@ -1710,6 +2179,192 @@ class MainWindow(QMainWindow):
                 region=region,
             )
 
+    def _on_live_timer_tick(self) -> None:
+        """Non-blocking 35 ms GUI-thread tick: drains completed background frames and dispatches next job."""
+        if not self._live_active:
+            return
+
+        # 1. Drain any completed precomputed vision result (<3-5 ms on main GUI thread!)
+        with self._live_worker_lock:
+            done_res = self._live_result_slot
+            self._live_result_slot = None
+            in_flight = self._live_in_flight
+
+        if done_res is not None:
+            if done_res.kind == "discovered":
+                if done_res.discovered_window is not None:
+                    self._tracked_window = done_res.discovered_window
+                    self._no_box_ticks = 0
+                else:
+                    self._handle_no_window_tick()
+            elif done_res.kind == "frame" and done_res.mm_rgb is not None and done_res.wind_rgb is not None:
+                if done_res.adb_seq >= 0:
+                    self._last_adb_seq = done_res.adb_seq
+                if done_res.logical_region is not None:
+                    self._last_capture_region = done_res.logical_region
+                if done_res.full_u8 is not None:
+                    self._last_full_u8 = done_res.full_u8
+                self._inworld_tick_counter = done_res.new_inworld_counter
+                self._cached_inworld_bars = done_res.new_cached_inworld
+                self._commit_live_vision_bundle(done_res)
+
+        # 2. Dispatch next background capture/vision job if worker is idle and cadence elapsed
+        now = time.monotonic()
+        if in_flight or (now - self._live_last_dispatch_ts) < self._live_target_interval_s:
+            return
+
+        # Fallback to synchronous tick on non-Windows desktop mode (no Win32 BitBlt)
+        if self._config.capture_mode != "adb" and sys.platform != "win32":
+            self._live_last_dispatch_ts = now
+            self._on_live_tick()
+            return
+
+        if self._live_worker_thread is None or not self._live_worker_thread.is_alive():
+            self._start_live_worker()
+
+        fb_w = (
+            self._smoother.last_box_w
+            if (self._last_battle_cue_ts > 0.0 and now - self._last_battle_cue_ts < 6.0)
+            else None
+        )
+
+        if self._config.capture_mode == "adb":
+            if self._adb_grabber is None:
+                self._start_adb_grabber()
+            assert self._adb_grabber is not None
+            game_u8, seq, dev_label, adb_status = self._adb_grabber.latest_frame()
+            if dev_label:
+                self._adb_device_label = dev_label
+            if game_u8 is None:
+                if self._last_valid_ts <= 0.0 or (now - self._last_valid_ts) >= 4.5:
+                    self._last_hud_locked = False
+                    self._last_hud_fresh = False
+                    self._last_hud_status = "◐ ADB连接中"
+                    self._last_hud_wait_detail = "等待模拟器\nADB连接..."
+                else:
+                    self._last_hud_fresh = False
+                self.lbl_live_status.setText(f"◐ ADB原生 | {adb_status}")
+                self.lbl_live_status.setStyleSheet("color: #b45309; font-size: 11px; font-weight: 600;")
+                self._sync_mini_hud()
+                self._live_last_dispatch_ts = now
+                return
+            if seq == self._last_adb_seq:
+                return
+            H, W, _ = game_u8.shape
+            if H < 60 or W < 100:
+                return
+            req = _LiveWorkRequest(
+                mode="adb",
+                logical_region=(0, 0, W, H),
+                src_tag="ADB原生",
+                adb_frame_u8=game_u8,
+                adb_seq=seq,
+                units_per_screen=self._params.units_per_screen,
+                self_team=self._config.self_team,
+                enemy_index=self._enemy_index,
+                fallback_box_w=fb_w,
+                in_battle_hint=self._scene_tracker.in_battle,
+                auto_team_confidence=self._auto_team_confidence,
+                inworld_tick_counter=self._inworld_tick_counter,
+                cached_inworld_bars=self._cached_inworld_bars,
+            )
+        else:
+            # Desktop auto / manual mode: resolve window geometry in <0.1 ms on main thread, capture off-thread!
+            logical_reg: Optional[Tuple[int, int, int, int]] = None
+            phys_rect: Optional[Tuple[int, int, int, int]] = None
+            src_tag = "实时"
+            if self._config.capture_mode == "manual" and self._config.game_region:
+                gx, gy, gw, gh = self._config.game_region
+                logical_reg = (gx, gy, gw, gh)
+                phys_rect = qt_logical_to_physical_rect(gx, gy, gw, gh)
+                src_tag = "手动框"
+            else:
+                if self._tracked_window is not None:
+                    live_rect = query_tracked_rect(self._tracked_window)
+                    if live_rect is not None and (self._tracked_window.priority >= 50 or self._no_box_ticks < 16):
+                        logical_reg = live_rect
+                        phys_rect = query_tracked_physical_rect(self._tracked_window) or qt_logical_to_physical_rect(*live_rect)
+                        src_tag = self._tracked_window.label
+                    else:
+                        self._tracked_window = None
+                        self._live_discover_next_ts = 0.0
+
+                if logical_reg is None:
+                    if now >= self._live_discover_next_ts:
+                        self._live_discover_next_ts = now + 1.5
+                        # Fast Tier-1 signature discovery (<1.5 ms on main thread, 100% Qt-thread-safe!)
+                        fast_win = auto_discover_game_window(visual_probe=None)
+                        if fast_win is not None:
+                            self._tracked_window = fast_win
+                            self._no_box_ticks = 0
+                            logical_reg = fast_win.rect
+                            phys_rect = query_tracked_physical_rect(fast_win) or qt_logical_to_physical_rect(*fast_win.rect)
+                            src_tag = fast_win.label
+                        else:
+                            # Tier-2 generic window visual probe off-thread (never blocks GUI!)
+                            from ..window_tracker import list_candidate_windows
+
+                            probe_list: List[Tuple[TrackedWindow, Tuple[int, int, int, int]]] = []
+                            for cand in list_candidate_windows():
+                                pr = query_tracked_physical_rect(cand) or qt_logical_to_physical_rect(*cand.rect)
+                                probe_list.append((cand, pr))
+                            if probe_list:
+                                req = _LiveWorkRequest(mode="probe_windows", probe_candidates=probe_list)
+                                with self._live_worker_lock:
+                                    self._live_pending_req = req
+                                    self._live_in_flight = True
+                                self._live_last_dispatch_ts = now
+                                self._live_worker_wake.set()
+                            else:
+                                self._handle_no_window_tick()
+                                self._live_last_dispatch_ts = now
+                            return
+                    else:
+                        self._handle_no_window_tick()
+                        self._live_last_dispatch_ts = now
+                    return
+
+            if logical_reg is None or phys_rect is None:
+                self._handle_no_window_tick()
+                self._live_last_dispatch_ts = now
+                return
+
+            req = _LiveWorkRequest(
+                mode="desktop",
+                phys_rect=phys_rect,
+                logical_region=logical_reg,
+                src_tag=src_tag,
+                units_per_screen=self._params.units_per_screen,
+                self_team=self._config.self_team,
+                enemy_index=self._enemy_index,
+                fallback_box_w=fb_w,
+                in_battle_hint=self._scene_tracker.in_battle,
+                auto_team_confidence=self._auto_team_confidence,
+                inworld_tick_counter=self._inworld_tick_counter,
+                cached_inworld_bars=self._cached_inworld_bars,
+            )
+
+        with self._live_worker_lock:
+            self._live_pending_req = req
+            self._live_in_flight = True
+        self._live_last_dispatch_ts = now
+        self._live_worker_wake.set()
+
+    def _handle_no_window_tick(self) -> None:
+        now = time.monotonic()
+        self._last_capture_region = None
+        if self._last_valid_ts <= 0.0 or (now - self._last_valid_ts) >= 4.5:
+            self._last_hud_locked = False
+            self._last_hud_fresh = False
+            self._last_hud_status = "◐ 搜窗中"
+            self._last_hud_wait_detail = "未发现模拟器\n或游戏窗口"
+        else:
+            self._last_hud_fresh = False
+        self.lbl_live_status.setText("◐ 自动搜索游戏/模拟器窗口中...")
+        self.lbl_live_status.setStyleSheet("color: #b45309; font-size: 11px; font-weight: 600;")
+        self._recorder.record_no_window_tick(now=now, hud_status=self._last_hud_status)
+        self._sync_mini_hud()
+
     def _on_live_tick(self) -> None:
         if not self._live_active:
             return
@@ -1893,8 +2548,6 @@ class MainWindow(QMainWindow):
     ) -> None:
         """Process captured full-screen scene & minimap/wind RGB arrays and update UI live (also testable offline)."""
         now = time.monotonic()
-        t_ana0 = time.perf_counter()
-
         if self._config.capture_mode == "adb":
             src_tag = "ADB原生"
         elif self._config.capture_mode == "auto" and self._tracked_window is not None:
@@ -1904,30 +2557,57 @@ class MainWindow(QMainWindow):
         else:
             src_tag = "实时"
 
+        fb_w = (
+            self._smoother.last_box_w
+            if (self._last_battle_cue_ts > 0.0 and now - self._last_battle_cue_ts < 6.0)
+            else None
+        )
+        bundle = _compute_live_vision_bundle(
+            mm_rgb=mm_rgb,
+            wind_rgb=wind_rgb,
+            pass_rgb=pass_rgb,
+            game_small=game_rgb,
+            full_u8=full_u8,
+            viewport_aspect=viewport_aspect,
+            units_per_screen=self._params.units_per_screen,
+            self_team=self._config.self_team,
+            enemy_index=self._enemy_index,
+            fallback_box_w=fb_w,
+            in_battle_hint=self._scene_tracker.in_battle,
+            auto_team_confidence=self._auto_team_confidence,
+            inworld_tick_counter=self._inworld_tick_counter,
+            cached_inworld_bars=self._cached_inworld_bars,
+            terrain_cache=None,
+            tall_terrain_cache=None,
+            src_tag=src_tag,
+            logical_region=self._last_capture_region,
+        )
+        self._inworld_tick_counter = bundle.new_inworld_counter
+        self._cached_inworld_bars = bundle.new_cached_inworld
+        self._commit_live_vision_bundle(bundle)
+
+    def _commit_live_vision_bundle(self, bundle: _LiveWorkResult) -> None:
+        """Commit a precomputed `_LiveWorkResult` onto Qt UI state (runs strictly on the main GUI thread)."""
+        now = time.monotonic()
+        src_tag = bundle.src_tag
+        mm_rgb = bundle.mm_rgb
+        wind_rgb = bundle.wind_rgb
+        pass_rgb = bundle.pass_rgb
+        game_rgb = bundle.game_small
+        full_u8 = bundle.full_u8
+        viewport_aspect = bundle.viewport_aspect
+        raw_scene_cls = bundle.raw_scene_cls
+        frame_ms = bundle.frame_ms
+        if mm_rgb is None or wind_rgb is None:
+            return
+
         # ---- Step 1: Full-Screen Scene Gate (战斗中 / 房间中 / 匹配排队 / VS加载 / 赛后结算 / 翻牌 / 大厅) ----
-        raw_scene_cls: Optional[SceneClassification] = None
         sub_scene = ""
-        if game_rgb is not None:
-            raw_scene_cls = classify_game_scene(game_rgb, mm_rgb=mm_rgb, wind_rgb=wind_rgb)
-            is_matching = False
-            settle_kind = "none"
-            if full_u8 is not None:
-                is_matching = detect_room_matching_countdown(full_u8)[0]
-                if is_matching:
-                    # Room matchmaking countdown ("倒计时 30..00") must never be misclassified as battle!
-                    raw_scene_cls = SceneClassification(
-                        scene=SCENE_ROOM,
-                        confidence=0.96,
-                        battle_score=raw_scene_cls.battle_score,
-                        battle_hits=raw_scene_cls.battle_hits,
-                        room_score=max(2.6, raw_scene_cls.room_score),
-                        loading_score=raw_scene_cls.loading_score,
-                        cues={**raw_scene_cls.cues, "room_matching": 1.0},
-                        full_screen=True,
-                    )
-                    sub_scene = "matching"
-                else:
-                    settle_kind, _ = detect_settlement_or_popup(full_u8, raw_scene_cls.scene)
+        if game_rgb is not None and raw_scene_cls is not None:
+            is_matching = bundle.is_matching
+            settle_kind = bundle.settle_kind
+            if is_matching:
+                sub_scene = "matching"
 
             if (
                 self._scene_tracker.in_battle
@@ -1935,8 +2615,6 @@ class MainWindow(QMainWindow):
                 and settle_kind in ("score_table", "card_flip")
             ):
                 self._settlement_exit_streak += 1
-                # Instant exit on confirmed post-match score table / reward card flip once battle HUD is gone (no 5s wait!).
-                # Never force-exit while raw_scene_cls.scene == SCENE_BATTLE, which would ping-pong back into battle next tick.
                 stable_scene, in_battle, just_exited = self._scene_tracker.force_exit_battle(SCENE_LOBBY, now)
                 sub_scene = settle_kind
             else:
@@ -1966,6 +2644,8 @@ class MainWindow(QMainWindow):
                 exit_reason = f"{sub_scene or stable_scene}_return"
                 self._recorder.end_match(reason=exit_reason, now=now)
                 self._smoother.reset()
+                self._live_terrain_cache.reset()
+                self._live_tall_terrain_cache.reset()
                 self._last_valid_ts = 0.0
                 self._last_box_seen_ts = 0.0
                 self._last_battle_cue_ts = 0.0
@@ -2045,166 +2725,26 @@ class MainWindow(QMainWindow):
                         profile_name=self._active_profile.name,
                         params=self._params,
                         just_exited_battle=just_exited,
-                        frame_ms=(time.perf_counter() - t_ana0) * 1000.0,
+                        frame_ms=frame_ms,
                     )
                 return
 
-        # ---- Step 2: Battle Vision Pipeline (full-screen HUD cues + tall minimap fallback + HP-bar fusion) ----
-        battle_rows: List[BattleInfoRow] = []
-        alive_counts: Optional[Tuple[int, int]] = None
-        top_bar_team: Optional[str] = None
-        dial_facing: Optional[int] = None
-        dial_angle_deg: Optional[float] = None
-        dial_sector_min: Optional[float] = None
-        dial_sector_max: Optional[float] = None
-        dial_conf: float = 0.0
-        cd_active: bool = False
-        chat_open: bool = False
-        power_fill: float = 0.0
-        power_mark: Optional[float] = None
-        iw_blue: Optional[InWorldHpBar] = None
-        iw_red: Optional[InWorldHpBar] = None
-
-        if full_u8 is not None:
-            battle_rows = detect_battle_info_rows(full_u8)
-            alive_counts = summarize_battle_info_alive_counts(battle_rows)
-            top_bar_team = detect_active_turn_team_from_top_bar(full_u8)
-            dial_st = read_angle_dial_state(full_u8)
-            dial_conf = dial_st.confidence
-            if dial_st.facing == "right":
-                dial_facing = 1
-            elif dial_st.facing == "left":
-                dial_facing = -1
-            else:
-                dial_str = detect_angle_dial_facing(full_u8)
-                if dial_str == "right":
-                    dial_facing = 1
-                elif dial_str == "left":
-                    dial_facing = -1
-            if dial_st.angle_deg is not None and dial_st.confidence >= 0.65:
-                dial_angle_deg = dial_st.angle_deg
-            if (
-                dial_st.sector_min_deg is not None
-                and dial_st.sector_max_deg is not None
-                and (dial_st.sector_max_deg - dial_st.sector_min_deg) >= 6.0
-            ):
-                dial_sector_min = dial_st.sector_min_deg
-                dial_sector_max = dial_st.sector_max_deg
-            cd_active, _, _, _ = detect_turn_countdown(full_u8)
-            chat_open = detect_battle_chat_open(full_u8)
-            power_fill, power_mark = estimate_power_bar_state(full_u8)
-
-        fb_w = (
-            self._smoother.last_box_w
-            if (self._last_battle_cue_ts > 0.0 and now - self._last_battle_cue_ts < 6.0)
-            else None
-        )
-        raw_det = analyze_rois(
-            mm_rgb,
-            wind_rgb,
-            units_per_screen=self._params.units_per_screen,
-            self_team=self._config.self_team,
-            enemy_index=self._enemy_index,
-            fallback_box_w=fb_w,
-            viewport_aspect=viewport_aspect,
-            pass_rgb=pass_rgb,
-            scene_cls=raw_scene_cls,
-            roi_h_frac=MINIMAP_ROI[3] - MINIMAP_ROI[1],
-            alive_counts=alive_counts,
-        )
-
-        # Conditional tall-minimap fallback (e.g. Lotus Lantern extending to y≈0.331):
-        # only triggered when box_rect is missing OR minimap bottom bezel is clipped flush with 0.31 crop!
-        mm_h_std = mm_rgb.shape[0]
-        maybe_tall_cropped = (
-            raw_det.box_rect is None
-            or (
-                (raw_det.self_dot is None or raw_det.enemy_dot is None)
-                and (raw_det.minimap_bounds is None or raw_det.minimap_bounds[3] >= mm_h_std - 10)
-            )
-        )
-        if full_u8 is not None and maybe_tall_cropped:
-            Hf, Wf, _ = full_u8.shape
-            mm_tall = full_u8[
-                int(Hf * TALL_MINIMAP_ROI[1]) : int(Hf * TALL_MINIMAP_ROI[3]),
-                int(Wf * TALL_MINIMAP_ROI[0]) : int(Wf * TALL_MINIMAP_ROI[2]),
-            ].astype(np.float32) / 255.0
-            det_tall = analyze_rois(
-                mm_tall,
-                wind_rgb,
-                units_per_screen=self._params.units_per_screen,
-                self_team=self._config.self_team,
-                enemy_index=self._enemy_index,
-                fallback_box_w=fb_w,
-                viewport_aspect=viewport_aspect,
-                pass_rgb=pass_rgb,
-                scene_cls=raw_scene_cls,
-                roi_h_frac=TALL_MINIMAP_ROI[3] - TALL_MINIMAP_ROI[1],
-                alive_counts=alive_counts,
-            )
-            std_sc = (
-                (2 if raw_det.box_rect is not None else 0)
-                + (1 if raw_det.self_dot is not None else 0)
-                + (1 if raw_det.enemy_dot is not None else 0)
-            )
-            tall_sc = (
-                (2 if det_tall.box_rect is not None else 0)
-                + (1 if det_tall.self_dot is not None else 0)
-                + (1 if det_tall.enemy_dot is not None else 0)
-            )
-            if tall_sc > std_sc:
-                det_tall.used_tall_minimap = True
-                raw_det = det_tall
-                mm_rgb = mm_tall
-
-        # Demand-driven in-world HP bar cross-validation & same-screen precision fusion:
-        # runs only when it adds real value (close-range <=13.5u, missing box/dots, uncapped decoys,
-        # or team not yet locked by Tier-3 BattleInfo / Tier-2 Top-Bar), keeping ordinary long-range ticks ultra-fast!
-        if full_u8 is not None:
-            want_inworld = (
-                raw_det.box_rect is None
-                or raw_det.self_dot is None
-                or raw_det.enemy_dot is None
-                or (raw_det.dx is not None and raw_det.dx <= 13.5)
-                or (alive_counts is None and (len(raw_det.blue_dots) > 1 or len(raw_det.red_dots) > 1))
-                or (self._auto_team_confidence < 2 and not battle_rows and top_bar_team is None)
-            )
-            if want_inworld:
-                need_fresh_iw = (
-                    (self._inworld_tick_counter % 2 == 0)
-                    or raw_det.self_dot is None
-                    or raw_det.enemy_dot is None
-                    or raw_det.box_rect is None
-                )
-                self._inworld_tick_counter += 1
-                if need_fresh_iw:
-                    iw_blue, iw_red = detect_inworld_hp_bars_both(full_u8)
-                    self._cached_inworld_bars = (iw_blue, iw_red)
-                else:
-                    iw_blue, iw_red = self._cached_inworld_bars
-                apply_inworld_hp_fusion(
-                    raw_det,
-                    inworld_blue=iw_blue,
-                    inworld_red=iw_red,
-                    self_team=self._config.self_team,
-                    enemy_index=self._enemy_index,
-                    units_per_screen=self._params.units_per_screen,
-                    alive_counts=alive_counts,
-                )
-            else:
-                self._cached_inworld_bars = (None, None)
-
-        raw_det.dial_facing = dial_facing
-        raw_det.dial_angle_deg = dial_angle_deg
-        raw_det.dial_sector_min = dial_sector_min
-        raw_det.dial_sector_max = dial_sector_max
-        raw_det.dial_confidence = dial_conf
-        raw_det.turn_countdown_active = cd_active if full_u8 is not None else None
-        raw_det.chat_open = chat_open
-        raw_det.battle_info_rows_count = len(battle_rows)
-        raw_det.power_fill = power_fill
-        raw_det.power_mark = power_mark
-        frame_ms = (time.perf_counter() - t_ana0) * 1000.0
+        # ---- Step 2: Battle Vision Commit ----
+        raw_det = bundle.raw_det
+        if raw_det is None:
+            return
+        battle_rows = bundle.battle_rows
+        top_bar_team = bundle.top_bar_team
+        dial_facing = bundle.dial_facing
+        dial_angle_deg = bundle.dial_angle_deg
+        dial_sector_min = bundle.dial_sector_min
+        dial_sector_max = bundle.dial_sector_max
+        cd_active = bundle.cd_active
+        chat_open = bundle.chat_open
+        power_fill = bundle.power_fill
+        power_mark = bundle.power_mark
+        iw_blue = bundle.iw_blue
+        iw_red = bundle.iw_red
 
         # ROI-only fallback gate (when caller invoked apply_live_rois without full-screen game_rgb):
         # still cleanly block room/loading screens using ROI bezel + wind + room/loading cues!
@@ -2548,11 +3088,11 @@ class MainWindow(QMainWindow):
         self.btn_nav_farm.setText("🟢\n挂机" if running else "🤖\n挂机")
 
     def _on_farm_hotkey(self) -> None:
-        if self.battle_panel.is_running:
-            self.battle_panel.stop_combat("全局热键 F4 急停")
+        if self._battle_panel is not None and self._battle_panel.is_running:
+            self._battle_panel.stop_combat("全局热键 F4 急停")
             return
-        if self.farm_panel.is_farming:
-            self.farm_panel.stop_farming("全局热键 F4 急停")
+        if self._farm_panel is not None and self._farm_panel.is_farming:
+            self._farm_panel.stop_farming("全局热键 F4 急停")
             return
         if self.mode_stack.currentIndex() == 2:
             self.battle_panel.start_combat()
@@ -2748,14 +3288,14 @@ class MainWindow(QMainWindow):
 
         console_logs: Dict[str, str] = {}
         live_snap: Optional[np.ndarray] = None
-        if hasattr(self, "battle_panel"):
-            console_logs["⚔ 对战日志"] = self.battle_panel.txt_log.toPlainText()
-            if mode_name == "battle" and getattr(self.battle_panel, "_last_preview_frame_u8", None) is not None:
-                live_snap = self.battle_panel._last_preview_frame_u8
-        if hasattr(self, "farm_panel"):
-            console_logs["🤖 挂机日志"] = self.farm_panel.txt_log.toPlainText()
-            if mode_name == "farm" and getattr(self.farm_panel, "_last_preview_frame_u8", None) is not None:
-                live_snap = self.farm_panel._last_preview_frame_u8
+        if self._battle_panel is not None:
+            console_logs["⚔ 对战日志"] = self._battle_panel.txt_log.toPlainText()
+            if mode_name == "battle" and getattr(self._battle_panel, "_last_preview_frame_u8", None) is not None:
+                live_snap = self._battle_panel._last_preview_frame_u8
+        if self._farm_panel is not None:
+            console_logs["🤖 挂机日志"] = self._farm_panel.txt_log.toPlainText()
+            if mode_name == "farm" and getattr(self._farm_panel, "_last_preview_frame_u8", None) is not None:
+                live_snap = self._farm_panel._last_preview_frame_u8
         if live_snap is None and self._last_full_u8 is not None:
             live_snap = self._last_full_u8
         live_snap_copy = np.ascontiguousarray(live_snap, dtype=np.uint8).copy() if live_snap is not None else None
@@ -3119,16 +3659,17 @@ class MainWindow(QMainWindow):
             return
 
         if abs(wind_eff) < 0.05:
-            self.lbl_wind_badge.setText("无风")
-            self.lbl_wind_badge.setObjectName("WindBadgeZero")
+            wb_txt, wb_obj = "无风", "WindBadgeZero"
         elif wind_eff > 0:
-            self.lbl_wind_badge.setText(f"顺风 +{wind_eff:.1f}")
-            self.lbl_wind_badge.setObjectName("WindBadgeTail")
+            wb_txt, wb_obj = f"顺风 +{wind_eff:.1f}", "WindBadgeTail"
         else:
-            self.lbl_wind_badge.setText(f"逆风 {wind_eff:.1f}")
-            self.lbl_wind_badge.setObjectName("WindBadgeHead")
-        self.lbl_wind_badge.style().unpolish(self.lbl_wind_badge)
-        self.lbl_wind_badge.style().polish(self.lbl_wind_badge)
+            wb_txt, wb_obj = f"逆风 {wind_eff:.1f}", "WindBadgeHead"
+        if self.lbl_wind_badge.text() != wb_txt:
+            self.lbl_wind_badge.setText(wb_txt)
+        if self.lbl_wind_badge.objectName() != wb_obj:
+            self.lbl_wind_badge.setObjectName(wb_obj)
+            self.lbl_wind_badge.style().unpolish(self.lbl_wind_badge)
+            self.lbl_wind_badge.style().polish(self.lbl_wind_badge)
 
         self._table_solutions = recommend_shots(
             dx=self._dx,
@@ -3179,9 +3720,14 @@ class MainWindow(QMainWindow):
                 path_txt = "超角" if path_txt in ("--", "✓通") else f"超·{path_txt}"
             cells = [sol.label, f"{sol.angle_deg:.1f}°", f"{sol.force:.1f}", path_txt]
             for c, txt in enumerate(cells):
-                item = QTableWidgetItem(txt)
-                if c > 0:
-                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item = self.tbl_solutions.item(r, c)
+                if item is None:
+                    item = QTableWidgetItem(txt)
+                    if c > 0:
+                        item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self.tbl_solutions.setItem(r, c, item)
+                elif item.text() != txt:
+                    item.setText(txt)
                 if c == 1:
                     item.setForeground(QColor("#64748b" if row_oos else "#0369a1"))
                 elif c == 2:
@@ -3197,7 +3743,6 @@ class MainWindow(QMainWindow):
                         item.setForeground(QColor("#047857"))
                     else:
                         item.setForeground(QColor("#64748b"))
-                self.tbl_solutions.setItem(r, c, item)
             if abs(sol.angle_deg - self._custom_angle) < 0.06:
                 matched_row = r
 

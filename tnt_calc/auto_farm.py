@@ -92,6 +92,7 @@ from .vision import (
     SCENE_ROOM,
     WIND_ROI,
     FrameDetection,
+    MinimapTerrainCache,
     SceneClassification,
     SceneTracker,
     analyze_rois,
@@ -822,6 +823,8 @@ class SniperAutoFarmer:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._scene_tracker = SceneTracker()
+        self._terrain_cache = MinimapTerrainCache(max_reuse_frames=5)
+        self._tall_terrain_cache = MinimapTerrainCache(max_reuse_frames=5)
         self._power_calibrator = PowerChargeCalibrator(
             ms_per_force=config.power_ms_per_force,
             offset_ms=config.power_offset_ms,
@@ -903,6 +906,8 @@ class SniperAutoFarmer:
         self._match_self_shots = 0
         self._last_self_move_dir = None
         self._ballistic_match_memory.clear()
+        self._terrain_cache.reset()
+        self._tall_terrain_cache.reset()
         self._post_shot_until_ts = 0.0
         self._post_shot_min_ts = 0.0
         self._frozen_countdown_sig = None
@@ -985,6 +990,20 @@ class SniperAutoFarmer:
         ].astype(np.float32) / 255.0
 
         scene_cls = classify_game_scene(small, mm_rgb=mm_rgb, wind_rgb=wind_rgb)
+        # Fast-path outside active battle: skip heavy minimap/ONNX/wind ROI analysis completely
+        # during lobby, room, matchmaking, loading, and post-match settlement (~240-340 ms saved/frame!).
+        if scene_cls.scene != SCENE_BATTLE and not self._in_match:
+            return (
+                scene_cls,
+                FrameDetection(
+                    viewport_aspect=W / max(1.0, float(H)),
+                    scene=scene_cls.scene,
+                    scene_confidence=scene_cls.confidence,
+                    scene_cues=dict(scene_cls.cues),
+                ),
+            )
+
+        skip_terrain = self.config.combat_mode != "ballistic_ai"
         det = analyze_rois(
             mm_rgb,
             wind_rgb,
@@ -993,6 +1012,8 @@ class SniperAutoFarmer:
             viewport_aspect=W / max(1.0, float(H)),
             pass_rgb=pass_rgb,
             scene_cls=scene_cls,
+            terrain_cache=(None if skip_terrain else self._terrain_cache),
+            skip_terrain=skip_terrain,
         )
         # Fallback for tall minimaps (e.g. Lotus Lantern / Stone Pillars 200338 extending to y≈0.325..0.335)
         # whenever box/enemy_dot was cropped OR MINIMAP_ROI clipped the real bottom viewport border and picked
@@ -1022,6 +1043,8 @@ class SniperAutoFarmer:
                 pass_rgb=pass_rgb,
                 scene_cls=scene_cls,
                 roi_h_frac=_TALL_MINIMAP_ROI[3] - _TALL_MINIMAP_ROI[1],
+                terrain_cache=(None if skip_terrain else self._tall_terrain_cache),
+                skip_terrain=skip_terrain,
             )
             def _dot_q(d_obj: Any) -> float:
                 if d_obj is None:
@@ -2154,7 +2177,7 @@ class SniperAutoFarmer:
                     if self._post_shot_until_ts > 0.0:
                         if not self._check_post_shot_released(now, det.pass_visible, cd_active, cd_sig):
                             self._set_state("POST_SHOT_WAIT", "等待回合动画结算", "炮弹飞行/切换回合中")
-                            if not self._sleep(0.35):
+                            if not self._sleep(0.24):
                                 break
                             continue
                         self._post_shot_until_ts = 0.0
@@ -2165,7 +2188,7 @@ class SniperAutoFarmer:
                         if self._turn_banner_seen_ts <= 0.0:
                             self._turn_banner_seen_ts = now
                             self._set_state("MY_TURN_SETTLE", "我方回合开始", "等待镜头与技能栏就绪...")
-                            if not self._sleep(0.55):
+                            if not self._sleep(0.38):
                                 break
                             continue
 
@@ -2176,7 +2199,7 @@ class SniperAutoFarmer:
                                     "等待炮弹飞行 / 结算动画",
                                     "技能栏暂灰（大招演出、炮弹飞行或结算横幅中）",
                                 )
-                                if not self._sleep(0.45):
+                                if not self._sleep(0.28):
                                     break
                                 continue
                             self._execute_ballistic_ai_turn(frame, det)
@@ -2223,7 +2246,7 @@ class SniperAutoFarmer:
                             "战斗中 · 等待我方回合",
                             f"阵营={'红队' if self._match_team == 'red' else '蓝队'} · 已完成 {self.stats.matches_completed} 局",
                         )
-                        if not self._sleep(0.45):
+                        if not self._sleep(0.28):
                             break
                         continue
 
@@ -2237,7 +2260,7 @@ class SniperAutoFarmer:
                         self._consecutive_popup_taps = 0
                         self._last_start_tap_ts = now
                         self._set_state("MATCHING", "匹配排队中...", "正在匹配对手，等待进场")
-                        if not self._sleep(0.85):
+                        if not self._sleep(0.50):
                             break
                         continue
 
@@ -2252,7 +2275,7 @@ class SniperAutoFarmer:
                             break
                         if not self.config.auto_start_in_room:
                             self._set_state("ROOM_WAIT", "已在房间待命（手动开局）", f"已完成 {self.stats.matches_completed} 局")
-                            if not self._sleep(0.85):
+                            if not self._sleep(0.55):
                                 break
                             continue
                         if (now - self._last_start_tap_ts) >= 6.0:
@@ -2266,7 +2289,7 @@ class SniperAutoFarmer:
                                 self._last_start_tap_ts = now
                         else:
                             self._set_state("MATCHING", "等待进入匹配...", "已点击开始游戏，等待匹配倒计时")
-                        if not self._sleep(0.85):
+                        if not self._sleep(0.50):
                             break
                         continue
 
@@ -2276,7 +2299,7 @@ class SniperAutoFarmer:
                     self._unknown_since_ts = 0.0
                     self._consecutive_popup_taps = 0
                     self._set_state("SETTLEMENT", "赛后经验结算中", "等待自动跳转翻牌...")
-                    if not self._sleep(0.75):
+                    if not self._sleep(0.45):
                         break
                     continue
 
@@ -2298,7 +2321,7 @@ class SniperAutoFarmer:
                         self._card_flipped_for_match = True
                     else:
                         self._set_state("CARD_FLIP", "等待翻牌返回房间", "自动返房中...")
-                    if not self._sleep(0.80):
+                    if not self._sleep(0.50):
                         break
                     continue
 
@@ -2306,13 +2329,13 @@ class SniperAutoFarmer:
                     self._unknown_since_ts = 0.0
                     self._consecutive_popup_taps = 0
                     self._set_state("LOADING", "匹配成功 · 对手加载中", "等待进入战斗...")
-                    if not self._sleep(0.75):
+                    if not self._sleep(0.45):
                         break
                     continue
 
                 if stable_scene == SCENE_LOADING and kind == "none":
                     self._set_state("LOADING", "匹配 / 加载对局中...", "等待进入战斗")
-                    if not self._sleep(0.70):
+                    if not self._sleep(0.45):
                         break
                     continue
 
@@ -2386,7 +2409,7 @@ class SniperAutoFarmer:
                     f"等待房间 / 对局 ({stable_scene})",
                     f"已停留 {stuck_s:.0f}s · 如遇特殊弹窗请先确认",
                 )
-                if not self._sleep(0.70):
+                if not self._sleep(0.45):
                     break
 
         except Exception as exc:

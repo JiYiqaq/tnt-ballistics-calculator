@@ -16,6 +16,8 @@ import sys
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
+import numpy as np
+from PySide6.QtCore import QPoint
 from PySide6.QtGui import QGuiApplication
 
 # Known top-level emulator / game window signatures: (priority, friendly_label, title_keywords, class_keywords)
@@ -316,6 +318,185 @@ if sys.platform == "win32":
         known.sort(key=lambda w: -w.priority)
         return known + generic[:6]
 
+    def qt_logical_to_physical_rect(lx: int, ly: int, lw: int, lh: int) -> Tuple[int, int, int, int]:
+        """Convert Qt global logical screen coordinates back to Win32 physical pixel rect (<0.1 ms)."""
+        screens = QGuiApplication.screens()
+        if not screens:
+            return (lx, ly, lw, lh)
+
+        cx = lx + lw // 2
+        cy = ly + lh // 2
+        target_screen = QGuiApplication.screenAt(QPoint(cx, cy)) or QGuiApplication.primaryScreen() or screens[0]
+        geo = target_screen.geometry()
+        dpr = float(target_screen.devicePixelRatio() or 1.0)
+        dev_name = target_screen.name()
+
+        # Find Win32 physical origin of `target_screen` by matching its device name (handles mixed-DPI multi-monitor)
+        mon_left, mon_top = int(round(geo.x() * dpr)), int(round(geo.y() * dpr))
+        if dev_name:
+            found_origin: List[Tuple[int, int]] = []
+            _EnumMonitorsProc = ctypes.WINFUNCTYPE(
+                ctypes.c_bool, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM
+            )
+
+            def _mon_cb(hmon: int, _hdc: int, _lprc, _lp: int) -> bool:
+                mi = _MONITORINFOEXW()
+                mi.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+                if _user32.GetMonitorInfoW(hmon, ctypes.byref(mi)) and mi.szDevice == dev_name:
+                    found_origin.append((int(mi.rcMonitor.left), int(mi.rcMonitor.top)))
+                    return False
+                return True
+
+            _user32.EnumDisplayMonitors(0, 0, _EnumMonitorsProc(_mon_cb), 0)
+            if found_origin:
+                mon_left, mon_top = found_origin[0]
+
+        px = int(mon_left + round((lx - geo.x()) * dpr))
+        py = int(mon_top + round((ly - geo.y()) * dpr))
+        pw = max(1, int(round(lw * dpr)))
+        ph = max(1, int(round(lh * dpr)))
+        return (px, py, pw, ph)
+
+    def query_tracked_physical_rect(tracked: TrackedWindow) -> Optional[Tuple[int, int, int, int]]:
+        """Re-read Win32 physical client rect of a tracked window without touching Qt (thread-safe!)."""
+        if not _user32.IsWindow(tracked.hwnd) or not _user32.IsWindowVisible(tracked.hwnd) or _user32.IsIconic(tracked.hwnd):
+            return None
+        phys = _get_client_physical_rect(tracked.render_hwnd)
+        if phys is None:
+            p_phys = _get_client_physical_rect(tracked.hwnd)
+            if p_phys is None:
+                return None
+            new_child, phys = _find_best_render_child(tracked.hwnd, p_phys)
+            tracked.render_hwnd = new_child
+        return phys
+
+    _gdi32 = ctypes.windll.gdi32
+    _SRCCOPY = 0x00CC0020
+    _DIB_RGB_COLORS = 0
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wt.DWORD),
+            ("biWidth", wt.LONG),
+            ("biHeight", wt.LONG),
+            ("biPlanes", wt.WORD),
+            ("biBitCount", wt.WORD),
+            ("biCompression", wt.DWORD),
+            ("biSizeImage", wt.DWORD),
+            ("biXPelsPerMeter", wt.LONG),
+            ("biYPelsPerMeter", wt.LONG),
+            ("biClrUsed", wt.DWORD),
+            ("biClrImportant", wt.DWORD),
+        ]
+
+    _gdi32.GetDIBits.argtypes = [
+        wt.HDC,
+        wt.HBITMAP,
+        wt.UINT,
+        wt.UINT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wt.UINT,
+    ]
+    _gdi32.GetDIBits.restype = ctypes.c_int
+
+    class Win32ScreenCapturer:
+        """Thread-safe reusable Win32 GDI BitBlt screen-region capturer (zero Qt GUI thread calls!).
+
+        Reuses its compatible DC, bitmap, and BGRA staging buffer across consecutive frames of the
+        same dimensions so background capture threads avoid repeated GDI object churn.
+        """
+
+        def __init__(self) -> None:
+            self._hdc_mem: int = 0
+            self._hbmp: int = 0
+            self._old_obj: int = 0
+            self._w: int = 0
+            self._h: int = 0
+            self._buf: Optional[np.ndarray] = None
+            self._bmi = _BITMAPINFOHEADER()
+            self._bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            self._bmi.biPlanes = 1
+            self._bmi.biBitCount = 32
+            self._bmi.biCompression = 0
+
+        def _release_target(self) -> None:
+            if self._hdc_mem and self._old_obj:
+                try:
+                    _gdi32.SelectObject(self._hdc_mem, self._old_obj)
+                except Exception:
+                    pass
+                self._old_obj = 0
+            if self._hbmp:
+                try:
+                    _gdi32.DeleteObject(self._hbmp)
+                except Exception:
+                    pass
+                self._hbmp = 0
+            if self._hdc_mem:
+                try:
+                    _gdi32.DeleteDC(self._hdc_mem)
+                except Exception:
+                    pass
+                self._hdc_mem = 0
+            self._w = 0
+            self._h = 0
+            self._buf = None
+
+        def close(self) -> None:
+            self._release_target()
+
+        def __del__(self) -> None:
+            self._release_target()
+
+        def grab_physical(self, px: int, py: int, pw: int, ph: int) -> Optional[np.ndarray]:
+            """Capture physical screen rectangle `(px, py, pw, ph)` as contiguous RGB888 uint8 (H, W, 3)."""
+            if pw < 32 or ph < 32:
+                return None
+            hdc_scr = _user32.GetDC(0)
+            if not hdc_scr:
+                return None
+            try:
+                if self._w != pw or self._h != ph or not self._hdc_mem or not self._hbmp or self._buf is None:
+                    self._release_target()
+                    hdc_mem = _gdi32.CreateCompatibleDC(hdc_scr)
+                    if not hdc_mem:
+                        return None
+                    hbmp = _gdi32.CreateCompatibleBitmap(hdc_scr, pw, ph)
+                    if not hbmp:
+                        _gdi32.DeleteDC(hdc_mem)
+                        return None
+                    old_obj = _gdi32.SelectObject(hdc_mem, hbmp)
+                    self._hdc_mem = hdc_mem
+                    self._hbmp = hbmp
+                    self._old_obj = old_obj
+                    self._w = pw
+                    self._h = ph
+                    self._buf = np.empty((ph, pw, 4), dtype=np.uint8)
+                    self._bmi.biWidth = pw
+                    self._bmi.biHeight = -ph  # top-down DIB
+
+                if not _gdi32.BitBlt(self._hdc_mem, 0, 0, pw, ph, hdc_scr, int(px), int(py), _SRCCOPY):
+                    return None
+                rows = _gdi32.GetDIBits(
+                    self._hdc_mem,
+                    self._hbmp,
+                    0,
+                    ph,
+                    self._buf.ctypes.data,
+                    ctypes.byref(self._bmi),
+                    _DIB_RGB_COLORS,
+                )
+                if rows != ph:
+                    return None
+                # BGRA -> contiguous RGB888 copy
+                return np.ascontiguousarray(self._buf[:, :, 2::-1])
+            except Exception:
+                self._release_target()
+                return None
+            finally:
+                _user32.ReleaseDC(0, hdc_scr)
+
     def auto_discover_game_window(
         visual_probe: Optional[Callable[[Tuple[int, int, int, int]], bool]] = None,
         exclude_pid: Optional[int] = None,
@@ -345,11 +526,203 @@ if sys.platform == "win32":
         return None
 
 else:
+    def qt_logical_to_physical_rect(lx: int, ly: int, lw: int, lh: int) -> Tuple[int, int, int, int]:
+        return (lx, ly, lw, lh)
+
+    def query_tracked_physical_rect(tracked: TrackedWindow) -> Optional[Tuple[int, int, int, int]]:
+        return tracked.rect
+
+    class Win32ScreenCapturer:
+        def grab_physical(self, px: int, py: int, pw: int, ph: int) -> Optional[np.ndarray]:
+            return None
+
+        def close(self) -> None:
+            pass
+
     def query_tracked_rect(tracked: TrackedWindow) -> Optional[Tuple[int, int, int, int]]:
         return tracked.rect
 
     def list_candidate_windows(exclude_pid: Optional[int] = None) -> List[TrackedWindow]:
         return []
+
+    def qt_logical_to_physical_rect(lx: int, ly: int, lw: int, lh: int) -> Tuple[int, int, int, int]:
+        """Convert Qt global logical screen coordinates back to Win32 physical pixel rect (<0.1 ms)."""
+        screens = QGuiApplication.screens()
+        if not screens:
+            return (lx, ly, lw, lh)
+
+        cx = lx + lw // 2
+        cy = ly + lh // 2
+        target_screen = QGuiApplication.screenAt(QPoint(cx, cy)) or QGuiApplication.primaryScreen() or screens[0]
+        geo = target_screen.geometry()
+        dpr = float(target_screen.devicePixelRatio() or 1.0)
+        dev_name = target_screen.name()
+
+        # Find Win32 physical origin of `target_screen` by matching its device name (handles mixed-DPI multi-monitor)
+        mon_left, mon_top = int(round(geo.x() * dpr)), int(round(geo.y() * dpr))
+        if dev_name:
+            found_origin: List[Tuple[int, int]] = []
+            _EnumMonitorsProc = ctypes.WINFUNCTYPE(
+                ctypes.c_bool, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM
+            )
+
+            def _mon_cb(hmon: int, _hdc: int, _lprc, _lp: int) -> bool:
+                mi = _MONITORINFOEXW()
+                mi.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+                if _user32.GetMonitorInfoW(hmon, ctypes.byref(mi)) and mi.szDevice == dev_name:
+                    found_origin.append((int(mi.rcMonitor.left), int(mi.rcMonitor.top)))
+                    return False
+                return True
+
+            _user32.EnumDisplayMonitors(0, 0, _EnumMonitorsProc(_mon_cb), 0)
+            if found_origin:
+                mon_left, mon_top = found_origin[0]
+
+        px = int(mon_left + round((lx - geo.x()) * dpr))
+        py = int(mon_top + round((ly - geo.y()) * dpr))
+        pw = max(1, int(round(lw * dpr)))
+        ph = max(1, int(round(lh * dpr)))
+        return (px, py, pw, ph)
+
+    def query_tracked_physical_rect(tracked: TrackedWindow) -> Optional[Tuple[int, int, int, int]]:
+        """Re-read Win32 physical client rect of a tracked window without touching Qt (thread-safe!)."""
+        if not _user32.IsWindow(tracked.hwnd) or not _user32.IsWindowVisible(tracked.hwnd) or _user32.IsIconic(tracked.hwnd):
+            return None
+        phys = _get_client_physical_rect(tracked.render_hwnd)
+        if phys is None:
+            p_phys = _get_client_physical_rect(tracked.hwnd)
+            if p_phys is None:
+                return None
+            new_child, phys = _find_best_render_child(tracked.hwnd, p_phys)
+            tracked.render_hwnd = new_child
+        return phys
+
+    _gdi32 = ctypes.windll.gdi32
+    _SRCCOPY = 0x00CC0020
+    _DIB_RGB_COLORS = 0
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [
+            ("biSize", wt.DWORD),
+            ("biWidth", wt.LONG),
+            ("biHeight", wt.LONG),
+            ("biPlanes", wt.WORD),
+            ("biBitCount", wt.WORD),
+            ("biCompression", wt.DWORD),
+            ("biSizeImage", wt.DWORD),
+            ("biXPelsPerMeter", wt.LONG),
+            ("biYPelsPerMeter", wt.LONG),
+            ("biClrUsed", wt.DWORD),
+            ("biClrImportant", wt.DWORD),
+        ]
+
+    _gdi32.GetDIBits.argtypes = [
+        wt.HDC,
+        wt.HBITMAP,
+        wt.UINT,
+        wt.UINT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wt.UINT,
+    ]
+    _gdi32.GetDIBits.restype = ctypes.c_int
+
+    class Win32ScreenCapturer:
+        """Thread-safe reusable Win32 GDI BitBlt screen-region capturer (zero Qt GUI thread calls!).
+
+        Reuses its compatible DC, bitmap, and BGRA staging buffer across consecutive frames of the
+        same dimensions so background capture threads avoid repeated GDI object churn.
+        """
+
+        def __init__(self) -> None:
+            self._hdc_mem: int = 0
+            self._hbmp: int = 0
+            self._old_obj: int = 0
+            self._w: int = 0
+            self._h: int = 0
+            self._buf: Optional[np.ndarray] = None
+            self._bmi = _BITMAPINFOHEADER()
+            self._bmi.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+            self._bmi.biPlanes = 1
+            self._bmi.biBitCount = 32
+            self._bmi.biCompression = 0
+
+        def _release_target(self) -> None:
+            if self._hdc_mem and self._old_obj:
+                try:
+                    _gdi32.SelectObject(self._hdc_mem, self._old_obj)
+                except Exception:
+                    pass
+                self._old_obj = 0
+            if self._hbmp:
+                try:
+                    _gdi32.DeleteObject(self._hbmp)
+                except Exception:
+                    pass
+                self._hbmp = 0
+            if self._hdc_mem:
+                try:
+                    _gdi32.DeleteDC(self._hdc_mem)
+                except Exception:
+                    pass
+                self._hdc_mem = 0
+            self._w = 0
+            self._h = 0
+            self._buf = None
+
+        def close(self) -> None:
+            self._release_target()
+
+        def __del__(self) -> None:
+            self._release_target()
+
+        def grab_physical(self, px: int, py: int, pw: int, ph: int) -> Optional[np.ndarray]:
+            """Capture physical screen rectangle `(px, py, pw, ph)` as contiguous RGB888 uint8 (H, W, 3)."""
+            if pw < 32 or ph < 32:
+                return None
+            hdc_scr = _user32.GetDC(0)
+            if not hdc_scr:
+                return None
+            try:
+                if self._w != pw or self._h != ph or not self._hdc_mem or not self._hbmp or self._buf is None:
+                    self._release_target()
+                    hdc_mem = _gdi32.CreateCompatibleDC(hdc_scr)
+                    if not hdc_mem:
+                        return None
+                    hbmp = _gdi32.CreateCompatibleBitmap(hdc_scr, pw, ph)
+                    if not hbmp:
+                        _gdi32.DeleteDC(hdc_mem)
+                        return None
+                    old_obj = _gdi32.SelectObject(hdc_mem, hbmp)
+                    self._hdc_mem = hdc_mem
+                    self._hbmp = hbmp
+                    self._old_obj = old_obj
+                    self._w = pw
+                    self._h = ph
+                    self._buf = np.empty((ph, pw, 4), dtype=np.uint8)
+                    self._bmi.biWidth = pw
+                    self._bmi.biHeight = -ph  # top-down DIB
+
+                if not _gdi32.BitBlt(self._hdc_mem, 0, 0, pw, ph, hdc_scr, int(px), int(py), _SRCCOPY):
+                    return None
+                rows = _gdi32.GetDIBits(
+                    self._hdc_mem,
+                    self._hbmp,
+                    0,
+                    ph,
+                    self._buf.ctypes.data,
+                    ctypes.byref(self._bmi),
+                    _DIB_RGB_COLORS,
+                )
+                if rows != ph:
+                    return None
+                # BGRA -> contiguous RGB888 copy
+                return np.ascontiguousarray(self._buf[:, :, 2::-1])
+            except Exception:
+                self._release_target()
+                return None
+            finally:
+                _user32.ReleaseDC(0, hdc_scr)
 
     def auto_discover_game_window(
         visual_probe: Optional[Callable[[Tuple[int, int, int, int]], bool]] = None,

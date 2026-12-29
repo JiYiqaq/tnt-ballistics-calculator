@@ -543,11 +543,10 @@ class AutoFarmPanel(QWidget):
 
     def _load_from_config(self) -> None:
         self._adb_path_str = self._config.farm_adb_path or (discover_adb_executable() or "")
-
-        mgr = EmulatorManager(adb_path=self._adb_path_str)
-        insts = mgr.list_instances()
-        self._cached_instances = insts
-        self._populate_emulator_combo(insts, preferred_index=self._config.auto_emulator_index)
+        # Populate saved emulator index immediately without blocking GUI on `ldconsole.exe list2`;
+        # real live instance status is populated asynchronously by `refresh_emulators_async()`.
+        self._cached_instances = []
+        self._populate_emulator_combo([], preferred_index=self._config.auto_emulator_index)
 
         self._refresh_server_combo(preferred_server_id=self._config.auto_server_id)
         self._refresh_account_combo(preferred_account_id=self._config.auto_account_id)

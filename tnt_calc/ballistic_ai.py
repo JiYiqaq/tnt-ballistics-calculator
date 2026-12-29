@@ -139,7 +139,7 @@ class BallisticTurnConfig:
     trident_max_dx: float = 9.0        # Use ×3 Trident (+2 + ×3 = 6 shells) within <= 9.0 距 when unobstructed
     turn_nudge_ms: int = 95            # Short tap-hold to flip facing without walking off narrow ledges
     angle_hold_ms_per_deg: float = 55.0
-    step_delay_s: float = 0.22
+    step_delay_s: float = 0.16
 
 
 @dataclass

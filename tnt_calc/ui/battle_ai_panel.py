@@ -506,10 +506,9 @@ class BattleAiPanel(QWidget):
 
     def _load_from_config(self) -> None:
         self._adb_path_str = self._config.farm_adb_path or (discover_adb_executable() or "")
-        mgr = EmulatorManager(adb_path=self._adb_path_str)
-        insts = mgr.list_instances()
-        self._cached_instances = insts
-        self._populate_emulator_combo(insts, preferred_index=self._config.pvp_emulator_index)
+        # Avoid synchronous `ldconsole.exe` subprocess on GUI construction; async scan fills live list.
+        self._cached_instances = []
+        self._populate_emulator_combo([], preferred_index=self._config.pvp_emulator_index)
         self._refresh_server_combo(preferred_server_id=self._config.pvp_server_id)
         self._refresh_account_combo(preferred_account_id=self._config.pvp_account_id or self._config.auto_account_id)
 

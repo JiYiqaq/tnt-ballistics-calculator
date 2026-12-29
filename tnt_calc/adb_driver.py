@@ -314,14 +314,32 @@ def decode_png_screencap(png_bytes: bytes) -> Optional[np.ndarray]:
 
 
 class AdbDriver:
-    """Thread-safe pure-touch ADB background controller for a single Android emulator/device."""
+    """Thread-safe pure-touch ADB background controller for a single Android emulator/device.
 
-    def __init__(self, adb_path: str = "", serial: str = "") -> None:
+    Talks directly to the local ADB server smart-socket (`127.0.0.1:5037`) to eliminate the
+    ~50 ms Windows `adb.exe` child-process spawn overhead on every screencap/tap/swipe,
+    with automatic transparent fallback to `subprocess.run([adb.exe, ...])` whenever the
+    daemon has not started yet or an older emulator rejects a direct protocol command.
+    """
+
+    def __init__(
+        self,
+        adb_path: str = "",
+        serial: str = "",
+        *,
+        use_direct_socket: bool = True,
+        adb_host: str = "127.0.0.1",
+        adb_port: int = 5037,
+    ) -> None:
         self.adb_path: str = discover_adb_executable(adb_path) or adb_path
         self.serial: str = serial.strip()
         self.screen_width: int = 0
         self.screen_height: int = 0
         self.last_error: str = ""
+        self._use_direct_socket: bool = bool(use_direct_socket)
+        self._adb_host: str = adb_host
+        self._adb_port: int = int(adb_port)
+        self._shell_v2_supported: bool = True
 
     def ensure_adb_path(self) -> Optional[str]:
         if self.adb_path and Path(self.adb_path).is_file():
@@ -331,11 +349,201 @@ class AdbDriver:
             self.adb_path = found
         return self.adb_path or None
 
+    @staticmethod
+    def _sock_recv_exact(sock: socket.socket, n: int) -> bytes:
+        if n <= 0:
+            return b""
+        buf = bytearray(n)
+        mv = memoryview(buf)
+        got = 0
+        while got < n:
+            chunk = sock.recv_into(mv[got:], n - got)
+            if chunk <= 0:
+                raise EOFError(f"ADB socket closed after {got}/{n} bytes")
+            got += chunk
+        return bytes(buf)
+
+    @staticmethod
+    def _sock_recv_all(sock: socket.socket, chunk_size: int = 262144) -> bytes:
+        chunks: List[bytes] = []
+        while True:
+            data = sock.recv(chunk_size)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+    @classmethod
+    def _adb_send_req(cls, sock: socket.socket, req: str) -> Tuple[bool, str]:
+        payload = req.encode("utf-8")
+        sock.sendall(f"{len(payload):04x}".encode("ascii") + payload)
+        status = cls._sock_recv_exact(sock, 4)
+        if status == b"OKAY":
+            return (True, "")
+        if status == b"FAIL":
+            n_hex = cls._sock_recv_exact(sock, 4).decode("ascii", errors="replace")
+            n = int(n_hex, 16)
+            msg = cls._sock_recv_exact(sock, n).decode("utf-8", errors="replace")
+            return (False, msg)
+        raise OSError(f"Unexpected ADB status: {status!r}")
+
+    @classmethod
+    def _adb_read_len_str(cls, sock: socket.socket) -> str:
+        n_hex = cls._sock_recv_exact(sock, 4).decode("ascii", errors="replace")
+        n = int(n_hex, 16)
+        return cls._sock_recv_exact(sock, n).decode("utf-8", errors="replace")
+
+    def _open_adb_socket(self, timeout: float) -> socket.socket:
+        conn_t = min(0.35, max(0.08, float(timeout)))
+        sock = socket.create_connection((self._adb_host, self._adb_port), timeout=conn_t)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        sock.settimeout(max(0.25, float(timeout)))
+        return sock
+
+    def _run_via_socket(
+        self,
+        args: List[str],
+        *,
+        timeout: float,
+        text: bool,
+    ) -> Optional[Tuple[int, Any, str]]:
+        """Fast direct-socket execution against local ADB server (returns None to fall back to adb.exe)."""
+        if not self._use_direct_socket or not args:
+            return None
+
+        # 1. `adb devices -l`
+        if args == ["devices", "-l"]:
+            try:
+                with self._open_adb_socket(timeout) as sock:
+                    ok, err = self._adb_send_req(sock, "host:devices-l")
+                    if not ok:
+                        return None
+                    body = self._adb_read_len_str(sock)
+                    out_s = "List of devices attached\n" + body
+                    return (0, out_s if text else out_s.encode("utf-8"), "")
+            except (OSError, EOFError, ValueError):
+                return None
+
+        # 2. `adb connect <addr>`
+        if len(args) == 2 and args[0] == "connect":
+            try:
+                with self._open_adb_socket(timeout) as sock:
+                    ok, err = self._adb_send_req(sock, f"host:connect:{args[1]}")
+                    if not ok:
+                        return None
+                    reply = self._adb_read_len_str(sock)
+                    return (0, reply if text else reply.encode("utf-8"), "")
+            except (OSError, EOFError, ValueError):
+                return None
+
+        # Device-targeted commands: `["-s", serial, "exec-out" | "shell", ...]`
+        if len(args) >= 4 and args[0] == "-s":
+            serial = args[1]
+            sub = args[2]
+            cmd_str = " ".join(args[3:])
+
+            # 3. `adb -s <serial> exec-out <cmd...>` (raw binary framebuffer streaming, zero CRLF mangling!)
+            if sub == "exec-out":
+                try:
+                    with self._open_adb_socket(timeout) as sock:
+                        ok_t, _ = self._adb_send_req(sock, f"host:transport:{serial}")
+                        if not ok_t:
+                            return None
+                        ok_e, _ = self._adb_send_req(sock, f"exec:{cmd_str}")
+                        if not ok_e:
+                            return None
+                        raw = self._sock_recv_all(sock, chunk_size=262144)
+                        if text:
+                            return (0, raw.decode("utf-8", errors="replace"), "")
+                        return (0, raw, "")
+                except socket.timeout:
+                    self.last_error = f"ADB 命令超时 ({timeout:.1f}s)"
+                    return (-2, "" if text else b"", self.last_error)
+                except (OSError, EOFError, ValueError):
+                    return None
+
+            # 4. `adb -s <serial> shell <cmd...>`
+            if sub == "shell":
+                if self._shell_v2_supported:
+                    try:
+                        with self._open_adb_socket(timeout) as sock:
+                            ok_t, _ = self._adb_send_req(sock, f"host:transport:{serial}")
+                            if not ok_t:
+                                return None
+                            ok_s, _ = self._adb_send_req(sock, f"shell,v2,raw:{cmd_str}")
+                            if ok_s:
+                                out_chunks: List[bytes] = []
+                                err_chunks: List[bytes] = []
+                                exit_code = 0
+                                while True:
+                                    try:
+                                        hdr = self._sock_recv_exact(sock, 5)
+                                    except EOFError:
+                                        break
+                                    pkt_id = hdr[0]
+                                    pkt_len = struct.unpack_from("<I", hdr, 1)[0]
+                                    payload = self._sock_recv_exact(sock, pkt_len) if pkt_len > 0 else b""
+                                    if pkt_id == 1:
+                                        out_chunks.append(payload)
+                                    elif pkt_id == 2:
+                                        err_chunks.append(payload)
+                                    elif pkt_id == 3:
+                                        if payload:
+                                            exit_code = int(payload[0])
+                                        break
+                                raw_out = b"".join(out_chunks)
+                                err_str = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+                                if exit_code != 0 and err_str:
+                                    self.last_error = err_str
+                                if text:
+                                    return (exit_code, raw_out.decode("utf-8", errors="replace"), err_str)
+                                return (exit_code, raw_out, err_str)
+                            # Older adbd doesn't support shell,v2 -> remember and try legacy v1 shell
+                            self._shell_v2_supported = False
+                    except socket.timeout:
+                        self.last_error = f"ADB 命令超时 ({timeout:.1f}s)"
+                        return (-2, "" if text else b"", self.last_error)
+                    except (OSError, EOFError, ValueError):
+                        return None
+
+                # Legacy universal v1 `shell:` fallback (still avoids spawning adb.exe!)
+                if text:
+                    marker = "__TNT_RC__"
+                    try:
+                        with self._open_adb_socket(timeout) as sock:
+                            ok_t, _ = self._adb_send_req(sock, f"host:transport:{serial}")
+                            if not ok_t:
+                                return None
+                            ok_s, _ = self._adb_send_req(sock, f"shell:{cmd_str}; echo {marker}$?")
+                            if not ok_s:
+                                return None
+                            raw_txt = self._sock_recv_all(sock, chunk_size=65536).decode("utf-8", errors="replace")
+                            idx_m = raw_txt.rfind(marker)
+                            if idx_m < 0:
+                                return None
+                            rc_tail = raw_txt[idx_m + len(marker) :].strip().splitlines()
+                            rc_val = int(rc_tail[0].strip()) if rc_tail else 0
+                            body_txt = raw_txt[:idx_m].replace("\r\n", "\n")
+                            return (rc_val, body_txt, "")
+                    except socket.timeout:
+                        self.last_error = f"ADB 命令超时 ({timeout:.1f}s)"
+                        return (-2, "", self.last_error)
+                    except (OSError, EOFError, ValueError):
+                        return None
+
+        return None
+
     def _run(self, args: List[str], *, timeout: float = 5.0, text: bool = True) -> Tuple[int, Any, str]:
         adb = self.ensure_adb_path()
         if not adb:
             self.last_error = "未找到 adb.exe（请确认雷电/MuMu等模拟器已安装）"
             return (-1, "" if text else b"", self.last_error)
+        fast = self._run_via_socket(args, timeout=timeout, text=text)
+        if fast is not None:
+            return fast
         cmd = [adb] + args
         try:
             proc = subprocess.run(
@@ -696,12 +904,12 @@ class AdbFrameGrabber:
         adb_path: str = "",
         serial: str = "",
         *,
-        poll_interval_s: float = 0.18,
+        poll_interval_s: float = 0.10,
         driver: Optional[AdbDriver] = None,
     ) -> None:
         self._preferred_adb_path = adb_path.strip()
         self._preferred_serial = serial.strip()
-        self._poll_interval_s = max(0.08, float(poll_interval_s))
+        self._poll_interval_s = max(0.05, float(poll_interval_s))
         self.driver = driver or AdbDriver(adb_path=self._preferred_adb_path, serial=self._preferred_serial)
 
         self._lock = threading.Lock()
@@ -795,5 +1003,5 @@ class AdbFrameGrabber:
                     continue
 
             elapsed = time.monotonic() - t0
-            rem = max(0.02, self._poll_interval_s - elapsed)
+            rem = max(0.015, self._poll_interval_s - elapsed)
             self._stop_event.wait(rem)
