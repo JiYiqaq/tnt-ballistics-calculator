@@ -510,3 +510,330 @@ def test_fast_inworld_hp_bars_both_accuracy_dark_cave_and_speed():
         detect_inworld_hp_bars_both(f1080)
     avg_ms = (time.perf_counter() - t0) * 1000.0 / 3.0
     assert avg_ms < 25.0, f"1080p detect_inworld_hp_bars_both unexpectedly slow: {avg_ms:.1f}ms"
+
+
+# =============================================================================
+# 7. v2.17.0 CPU Reduction Optimizations (Categories 1 & 2)
+# =============================================================================
+
+
+def test_adb_zero_copy_screencap_and_dynamic_poll_interval(tmp_path: Path):
+    from tnt_calc.adb_driver import decode_raw_screencap
+    from tnt_calc.match_recorder import save_full_screen_jpg
+
+    # 1. Zero-copy RGBA (fmt=1) and BGRA (fmt=5) decoding with exact pixels and <2ms 1080p latency
+    H, W = 1080, 1920
+    rgba = np.zeros((H, W, 4), dtype=np.uint8)
+    rgba[:, :, 0] = 33
+    rgba[:, :, 1] = 144
+    rgba[:, :, 2] = 211
+    rgba[:, :, 3] = 255
+    raw_rgba = struct.pack("<IIII", W, H, 1, 0) + rgba.tobytes()
+    raw_bgra = struct.pack("<IIII", W, H, 5, 0) + rgba[:, :, [2, 1, 0, 3]].tobytes()
+
+    rgb1 = decode_raw_screencap(raw_rgba)
+    rgb5 = decode_raw_screencap(raw_bgra)
+    assert rgb1 is not None and rgb1.shape == (H, W, 3) and rgb1.base is not None
+    assert rgb5 is not None and rgb5.shape == (H, W, 3) and rgb5.base is not None
+    assert tuple(rgb1[500, 900]) == (33, 144, 211)
+    assert tuple(rgb5[500, 900]) == (33, 144, 211)
+
+    t0 = time.perf_counter()
+    for _ in range(20):
+        decode_raw_screencap(raw_rgba)
+    avg_ms = (time.perf_counter() - t0) * 1000.0 / 20.0
+    assert avg_ms < 2.0, f"Zero-copy 1080p decode_raw_screencap unexpectedly slow: {avg_ms:.2f}ms"
+
+    # Non-contiguous view remains 100% compatible with QImage JPEG encoder
+    out_jpg = tmp_path / "zero_copy_test.jpg"
+    assert save_full_screen_jpg(out_jpg, rgb1) is True
+    assert out_jpg.exists() and out_jpg.stat().st_size > 500
+
+    # 2. Dynamic poll interval alignment with instant wake on interval shrink
+    frame_u8 = np.full((180, 320, 3), 64, dtype=np.uint8)
+
+    class _MockAdb(AdbDriver):
+        def connect_first_available(self, preferred_serial: str = "") -> Optional[AdbDevice]:
+            self.serial = "emulator-5554"
+            return AdbDevice(serial=self.serial, state="device", model="Mock", width=320, height=180)
+
+        def capture_frame(self) -> Optional[np.ndarray]:
+            return frame_u8
+
+    grabber = AdbFrameGrabber(driver=_MockAdb(adb_path="mock", serial="emulator-5554"), poll_interval_s=1.5)
+    grabber.start()
+    try:
+        # Wait for first frame
+        dl = time.monotonic() + 2.0
+        while time.monotonic() < dl:
+            _, seq0, _, _ = grabber.latest_frame()
+            if seq0 >= 1:
+                break
+            time.sleep(0.01)
+        assert seq0 >= 1
+        assert abs(grabber.poll_interval_s - 1.5) < 1e-3
+
+        # Shrink interval sharply from 1.5s -> 0.05s: wake event must deliver next frame well under 0.4s!
+        t_wake = time.monotonic()
+        grabber.set_poll_interval(0.05)
+        assert abs(grabber.poll_interval_s - 0.05) < 1e-3
+        seq1 = seq0
+        dl2 = time.monotonic() + 0.6
+        while time.monotonic() < dl2:
+            _, seq1, _, _ = grabber.latest_frame()
+            if seq1 > seq0:
+                break
+            time.sleep(0.01)
+        assert seq1 > seq0
+        assert (time.monotonic() - t_wake) < 0.45
+    finally:
+        grabber.stop(timeout=2.0)
+
+
+def test_vision_shared_hsv_cached_resize_and_sparse_cc_exactness(monkeypatch):
+    from tnt_calc.vision import (
+        _bilinear_axis_params,
+        _detect_angle_dial_cue,
+        _detect_loading_cue,
+        _detect_power_bar_cue,
+        _detect_room_cue,
+        _resize_bilinear,
+        _resize_rgb,
+        classify_game_scene,
+        rgb_to_hsv,
+    )
+
+    # 1. Verify sparse _connected_components bbox crop matches coordinates cleanly across corners
+    sparse = np.zeros((220, 340), dtype=bool)
+    sparse[12, 19] = True
+    sparse[195:201, 310:318] = True
+    sparse[100, 150] = True
+    sparse[101, 151] = True
+    comps = sorted(_connected_components(sparse), key=lambda c: len(c[4]))
+    assert len(comps) == 3
+    assert comps[0][:4] == (19, 12, 19, 12)
+    assert comps[1][:4] == (150, 100, 151, 101)
+    assert comps[2][:4] == (310, 195, 317, 200) and len(comps[2][4]) == 48
+
+    # 2. Verify cached separable resize consistency
+    rng = np.random.default_rng(19)
+    patch2d = rng.uniform(0.0, 1.0, size=(120, 200)).astype(np.float32)
+    patch3d = rng.uniform(0.0, 1.0, size=(260, 420, 3)).astype(np.float32)
+    _bilinear_axis_params.cache_clear()
+    r2a = _resize_bilinear(patch2d, 64, 96)
+    r2b = _resize_bilinear(patch2d, 64, 96)
+    r3a = _resize_rgb(patch3d, 198, 320)
+    r3b = _resize_rgb(patch3d, 198, 320)
+    assert np.array_equal(r2a, r2b)
+    assert np.array_equal(r3a, r3b)
+    assert _bilinear_axis_params.cache_info().hits >= 4
+
+    # 3. Verify shared HSV in classify_game_scene produces identical cue scores while slashing rgb_to_hsv calls
+    stage = rng.uniform(0.05, 0.95, size=(216, 384, 3)).astype(np.float32)
+    mm = stage[0:66, 0:108]
+    wind = stage[0:30, 165:219]
+    stage_hsv = rgb_to_hsv(stage)
+    assert _detect_power_bar_cue(stage) == _detect_power_bar_cue(stage, stage_hsv=stage_hsv)
+    assert _detect_angle_dial_cue(stage) == _detect_angle_dial_cue(stage, stage_hsv=stage_hsv)
+    assert _detect_room_cue(mm, wind, stage_rgb=stage) == _detect_room_cue(
+        mm, wind, stage_rgb=stage, stage_hsv=stage_hsv
+    )
+    assert _detect_loading_cue(mm, wind, stage_rgb=stage) == _detect_loading_cue(
+        mm, wind, stage_rgb=stage, stage_sv=(stage_hsv[1], stage_hsv[2])
+    )
+
+    hsv_calls = [0]
+    orig_hsv = vision.rgb_to_hsv
+
+    def _spy_hsv(arr):
+        hsv_calls[0] += 1
+        return orig_hsv(arr)
+
+    monkeypatch.setattr(vision, "rgb_to_hsv", _spy_hsv)
+    classify_game_scene(stage, mm_rgb=mm, wind_rgb=wind)
+    # 1 shared stage HSV + 1 compact minimap act HSV + 1 downsampled wind cue (down from 8 calls!)
+    assert hsv_calls[0] <= 3, f"Expected <=3 rgb_to_hsv calls in classify_game_scene, got {hsv_calls[0]}"
+
+
+def test_onnx_multi_instance_concurrency_scope_caps_and_restores():
+    from tnt_calc.minimap_seg import (
+        get_onnx_concurrency_config,
+        onnx_concurrency_scope,
+        reset_session_for_tests,
+    )
+
+    reset_session_for_tests()
+    inst0, thr0, sem0 = get_onnx_concurrency_config()
+    assert inst0 == 1 and 1 <= thr0 <= 4 and sem0 is None
+
+    with onnx_concurrency_scope(4) as (thr_m, sem_m):
+        inst1, thr1, sem1 = get_onnx_concurrency_config()
+        assert inst1 == 4
+        assert thr1 == thr_m and 1 <= thr1 <= 2
+        assert sem1 == sem_m and sem1 in (1, 2)
+
+    inst2, thr2, sem2 = get_onnx_concurrency_config()
+    assert inst2 == 1 and thr2 == thr0 and sem2 is None
+
+
+def test_two_stage_tall_minimap_and_hud_throttling_in_live_bundle(monkeypatch):
+    import tnt_calc.ui.main_window as mw_mod
+    from tnt_calc.ballistic_ai import AngleDialState
+    from tnt_calc.ui.main_window import _compute_live_vision_bundle
+
+    # Track analyze_rois calls & skip_terrain flags, plus BattleInfo/dial call counts
+    roi_calls: List[bool] = []
+    pop_calls: List[int] = []
+    binfo_calls = [0]
+    dial_calls = [0]
+
+    orig_analyze = mw_mod.analyze_rois
+    orig_pop = mw_mod.populate_detection_terrain
+
+    def _spy_analyze(*args, **kwargs):
+        roi_calls.append(bool(kwargs.get("skip_terrain", False)))
+        return orig_analyze(*args, **kwargs)
+
+    def _spy_pop(*args, **kwargs):
+        pop_calls.append(1)
+        return orig_pop(*args, **kwargs)
+
+    def _spy_binfo(frame):
+        binfo_calls[0] += 1
+        return [mw_mod.BattleInfoRow(team="blue", ry=0.14, hp_green_frac=0.85, badge_strength=0.9)]
+
+    def _spy_dial(frame):
+        dial_calls[0] += 1
+        return AngleDialState(facing="right", angle_deg=65.0, confidence=0.95)
+
+    monkeypatch.setattr(mw_mod, "analyze_rois", _spy_analyze)
+    monkeypatch.setattr(mw_mod, "populate_detection_terrain", _spy_pop)
+    monkeypatch.setattr(mw_mod, "detect_battle_info_rows", _spy_binfo)
+    monkeypatch.setattr(mw_mod, "read_angle_dial_state", _spy_dial)
+
+    full_u8 = np.full((720, 1280, 3), 90, dtype=np.uint8)
+    mm_rgb = full_u8[0:223, 0:358].astype(np.float32) * (1.0 / 255.0)
+    wind_rgb = full_u8[0:100, 550:730].astype(np.float32) * (1.0 / 255.0)
+    pass_rgb = full_u8[136:230, 563:716].astype(np.float32) * (1.0 / 255.0)
+
+    # 1. Idle enemy turn across 4 ticks:
+    #    - tall-minimap probe runs with skip_terrain=True and does NOT trigger populate_detection_terrain!
+    #    - battle_info_rows runs once every 4 frames (tick 0 only!)
+    #    - read_angle_dial_state runs every 2 frames (ticks 0 and 2!)
+    b_cnt, b_rows = 0, []
+    d_cnt, d_state = 0, None
+    for _ in range(4):
+        res = _compute_live_vision_bundle(
+            mm_rgb=mm_rgb,
+            wind_rgb=wind_rgb,
+            pass_rgb=pass_rgb,
+            game_small=None,
+            full_u8=full_u8,
+            viewport_aspect=16.0 / 9.0,
+            units_per_screen=12.0,
+            self_team="blue",
+            enemy_index=0,
+            fallback_box_w=None,
+            in_battle_hint=True,
+            auto_team_confidence=3,
+            inworld_tick_counter=0,
+            cached_inworld_bars=(None, None),
+            battle_info_tick_counter=b_cnt,
+            cached_battle_rows=b_rows,
+            dial_tick_counter=d_cnt,
+            cached_dial_state=d_state,
+            active_turn_hint=False,
+        )
+        b_cnt, b_rows = res.new_battle_info_counter, res.new_cached_battle_rows
+        d_cnt, d_state = res.new_dial_counter, res.new_cached_dial_state
+        assert res.dial_angle_deg == 65.0
+        assert len(res.battle_rows) == 1
+
+    # Each tick ran std (skip_terrain=False) + tall probe (skip_terrain=True), zero wasted tall terrain builds!
+    assert roi_calls == [False, True, False, True, False, True, False, True]
+    assert len(pop_calls) == 0
+    assert binfo_calls[0] == 1
+    assert dial_calls[0] == 2
+
+    # 2. Active own turn: angle dial runs 100% every single frame!
+    dial_calls[0] = 0
+    for _ in range(3):
+        res = _compute_live_vision_bundle(
+            mm_rgb=mm_rgb,
+            wind_rgb=wind_rgb,
+            pass_rgb=pass_rgb,
+            game_small=None,
+            full_u8=full_u8,
+            viewport_aspect=16.0 / 9.0,
+            units_per_screen=12.0,
+            self_team="blue",
+            enemy_index=0,
+            fallback_box_w=None,
+            in_battle_hint=True,
+            auto_team_confidence=3,
+            inworld_tick_counter=0,
+            cached_inworld_bars=(None, None),
+            battle_info_tick_counter=b_cnt,
+            cached_battle_rows=b_rows,
+            dial_tick_counter=d_cnt,
+            cached_dial_state=d_state,
+            active_turn_hint=True,
+        )
+        d_cnt, d_state = res.new_dial_counter, res.new_cached_dial_state
+    assert dial_calls[0] == 3
+
+
+def test_mainwindow_adaptive_live_cadence_and_instant_wake(monkeypatch):
+    monkeypatch.setattr(AppConfig, "save", lambda self, *a, **kw: None)
+    app = _get_app()
+    win = MainWindow()
+    try:
+        now = 100.0
+        # 1. Idle lobby/room -> 0.40s (2.5 FPS) & 100 ms input timer
+        win._scene_tracker.in_battle = False
+        win._current_scene = "lobby"
+        win._current_sub_scene = ""
+        iv, active = win._sync_adaptive_cadence(now)
+        assert abs(iv - win._LIVE_INTERVAL_IDLE_S) < 1e-6 and active is False
+        assert win._input_timer.interval() == win._INPUT_POLL_IDLE_MS
+
+        # 2. Pre-battle matching / VS loading -> 0.26s (~3.8 FPS)
+        win._current_scene = "room"
+        win._current_sub_scene = "matching"
+        iv, active = win._sync_adaptive_cadence(now)
+        assert abs(iv - win._LIVE_INTERVAL_PREBATTLE_S) < 1e-6 and active is True
+
+        # 3. Battle just entered (<3s) -> full 0.13s (~7.7 FPS) & 25 ms input timer
+        win._scene_tracker.in_battle = True
+        win._current_scene = "battle"
+        win._battle_entered_ts = now - 1.0
+        win._last_hud_fresh = True
+        win._last_pass_visible = False
+        win._last_top_bar_team = "red"
+        win._config.self_team = "blue"
+        iv, active = win._sync_adaptive_cadence(now)
+        assert abs(iv - win._LIVE_INTERVAL_BATTLE_ACTIVE_S) < 1e-6 and active is True
+        assert win._input_timer.interval() == win._INPUT_POLL_BATTLE_MS
+
+        # 4. Battle confirmed idle enemy turn (>3s after entry, stable lock, no charging/input) -> 0.26s
+        win._battle_entered_ts = now - 10.0
+        win._live_charging = False
+        win._turn_countdown_active = False
+        win._last_user_activity_ts = 0.0
+        iv, active = win._sync_adaptive_cadence(now)
+        assert abs(iv - win._LIVE_INTERVAL_BATTLE_WAIT_S) < 1e-6 and active is False
+
+        # 5. User input instant wake -> immediately back to full 0.13s!
+        win._live_active = True
+        win._notify_user_live_activity(now)
+        iv, active = win._compute_effective_live_cadence(now + 0.5)
+        assert abs(iv - win._LIVE_INTERVAL_BATTLE_ACTIVE_S) < 1e-6 and active is True
+
+        # 6. Own turn (PASS visible) -> stays full 0.13s even after wake window expires
+        win._last_pass_visible = True
+        iv, active = win._compute_effective_live_cadence(now + 10.0)
+        assert abs(iv - win._LIVE_INTERVAL_BATTLE_ACTIVE_S) < 1e-6 and active is True
+    finally:
+        win._live_active = False
+        win.close()
+        app.processEvents()

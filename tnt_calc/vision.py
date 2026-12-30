@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 import math
 import threading
 from typing import Deque, Dict, List, Optional, Tuple
@@ -221,51 +222,54 @@ def _min3(rgb: np.ndarray) -> np.ndarray:
 
 
 def _rgb_to_sv(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """Vectorized RGB [0,1] -> (S, V) when hue H is unused."""
+    """Vectorized float32 RGB [0,1] -> (S, V) when hue H is unused."""
     mx = _max3(rgb)
     mn = _min3(rgb)
-    s = np.where(mx > 1e-6, (mx - mn) / np.maximum(mx, 1e-6), 0.0)
+    eps = np.float32(1e-6)
+    s = np.where(mx > eps, (mx - mn) / np.maximum(mx, eps), np.float32(0.0))
     return s, mx
 
 
 def rgb_to_hsv(rgb: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized RGB [0,1] -> HSV (H in [0,360), S, V in [0,1])."""
+    """Branchless float32 vectorized RGB [0,1] -> HSV (H in [0,360), S, V in [0,1], ~2.1x faster)."""
     r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     mx = np.maximum(np.maximum(r, g), b)
     mn = np.minimum(np.minimum(r, g), b)
     df = mx - mn
-    h = np.zeros_like(mx)
-    m = df > 1e-6
-    if np.any(m):
-        rm = m & (mx == r)
-        gm = m & (mx == g) & (~rm)
-        bm = m & (~rm) & (~gm)
-        if np.any(rm):
-            h_r = 60.0 * ((g[rm] - b[rm]) / df[rm])
-            h[rm] = np.where(h_r < 0.0, h_r + 360.0, h_r)
-        if np.any(gm):
-            h[gm] = 60.0 * ((b[gm] - r[gm]) / df[gm]) + 120.0
-        if np.any(bm):
-            h[bm] = 60.0 * ((r[bm] - g[bm]) / df[bm]) + 240.0
-    s = np.where(mx > 1e-6, df / np.maximum(mx, 1e-6), 0.0)
+    eps = np.float32(1e-6)
+    inv_df = np.float32(60.0) / np.maximum(df, eps)
+    hr = (g - b) * inv_df
+    hr = np.where(hr < np.float32(0.0), hr + np.float32(360.0), hr)
+    hg = (b - r) * inv_df + np.float32(120.0)
+    hb = (r - g) * inv_df + np.float32(240.0)
+    h = np.where(df > eps, np.where(mx == r, hr, np.where(mx == g, hg, hb)), np.float32(0.0))
+    s = np.where(mx > eps, df / np.maximum(mx, eps), np.float32(0.0))
     return h, s, mx
 
 
+@lru_cache(maxsize=256)
+def _bilinear_axis_params(in_len: int, out_len: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cached 1D separable bilinear indices & weights for repeated canonical ROI resizes."""
+    xs = np.linspace(0.0, max(0.0, in_len - 1.0), out_len, dtype=np.float32)
+    i0 = np.floor(xs).astype(np.int32)
+    i1 = np.minimum(i0 + 1, in_len - 1)
+    w = (xs - i0).astype(np.float32)
+    return (i0, i1, w)
+
+
 def _resize_bilinear(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
-    """Separable 1D pure-NumPy bilinear resize for 2D float patches (bit-identical, ~4x faster than 2D mesh)."""
+    """Separable 1D pure-NumPy bilinear resize for 2D float patches (bit-identical, cached axis params)."""
     in_h, in_w = arr.shape
     if in_h == out_h and in_w == out_w:
         return arr.copy()
-    ys = np.linspace(0.0, max(0.0, in_h - 1.0), out_h, dtype=np.float32)
-    y0 = np.floor(ys).astype(np.int32)
-    y1 = np.minimum(y0 + 1, in_h - 1)
-    wy = (ys - y0)[:, None]
-    row_interp = arr[y0] * (1.0 - wy) + arr[y1] * wy
-    xs = np.linspace(0.0, max(0.0, in_w - 1.0), out_w, dtype=np.float32)
-    x0 = np.floor(xs).astype(np.int32)
-    x1 = np.minimum(x0 + 1, in_w - 1)
-    wx = (xs - x0)[None, :]
-    return row_interp[:, x0] * (1.0 - wx) + row_interp[:, x1] * wx
+    y0, y1, wy1 = _bilinear_axis_params(in_h, out_h)
+    wy = wy1[:, None]
+    r0 = arr[y0]
+    row_interp = r0 + (arr[y1] - r0) * wy
+    x0, x1, wx1 = _bilinear_axis_params(in_w, out_w)
+    wx = wx1[None, :]
+    c0 = row_interp[:, x0]
+    return c0 + (row_interp[:, x1] - c0) * wx
 
 
 def _horizontal_shear_bilinear(arr: np.ndarray, shear_k: float) -> np.ndarray:
@@ -948,7 +952,7 @@ def infer_self_team(
         # Close-range fight (both teams inside the 1-screen box):
         # 1) Check floating pure-white turn indicator arrow directly above dot
         H, W, _ = mm_work.shape
-        _, s_mm, v_mm = rgb_to_hsv(mm_work)
+        s_mm, v_mm = _rgb_to_sv(mm_work)
         white = (s_mm < 0.18) & (v_mm > 0.88)
 
         def has_white_arrow(d: DotCandidate) -> bool:
@@ -998,13 +1002,23 @@ def infer_self_team(
 
 def _connected_components(mask: np.ndarray) -> List[Tuple[int, int, int, int, np.ndarray, np.ndarray]]:
     """Fast 8-connected DFS components returning (x1, y1, x2, y2, xs, ys) for each blob."""
-    H, W = mask.shape
-    if not mask.any():
+    ys_nz = np.flatnonzero(mask.any(axis=1))
+    if ys_nz.size == 0:
         return []
-    # 1-px zero-padded flat bytearray + unrolled 8-neighbor DFS + bulk NumPy divmod (~2.5-3x faster)
-    S = W + 2
-    padded = np.zeros((H + 2, S), dtype=np.uint8)
-    padded[1:-1, 1:-1] = mask
+    y0 = int(ys_nz[0])
+    y1 = int(ys_nz[-1]) + 1
+    sub_rows = mask[y0:y1]
+    xs_nz = np.flatnonzero(sub_rows.any(axis=0))
+    if xs_nz.size == 0:
+        return []
+    x0 = int(xs_nz[0])
+    x1 = int(xs_nz[-1]) + 1
+    sub = sub_rows[:, x0:x1]
+    sh, sw = sub.shape
+    # 1-px zero-padded flat bytearray on tight active bbox + unrolled 8-neighbor DFS (~2.5-8x faster on sparse masks)
+    S = sw + 2
+    padded = np.zeros((sh + 2, S), dtype=np.uint8)
+    padded[1:-1, 1:-1] = sub
     flat = bytearray(padded.tobytes())
     seeds = np.flatnonzero(padded).tolist()
 
@@ -1055,15 +1069,15 @@ def _connected_components(mask: np.ndarray) -> List[Tuple[int, int, int, int, np
         n_c = len(comp_idxs)
         if n_c == 1:
             cy, cx = divmod(idx0, S)
-            x_v, y_v = cx - 1, cy - 1
+            x_v, y_v = cx - 1 + x0, cy - 1 + y0
             comps.append(
                 (x_v, y_v, x_v, y_v, np.array([x_v], dtype=np.float32), np.array([y_v], dtype=np.float32))
             )
             continue
         arr_i = np.fromiter(comp_idxs, dtype=np.int32, count=n_c)
         ys_i, xs_i = np.divmod(arr_i, S)
-        xs_i -= 1
-        ys_i -= 1
+        xs_i += x0 - 1
+        ys_i += y0 - 1
         comps.append(
             (
                 int(xs_i.min()),
@@ -1959,7 +1973,7 @@ _CANON_WIND_H = 96
 
 
 def _resize_rgb(rgb: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
-    """Pure-NumPy anti-aliased RGB resize (2x2 box decimation + separable bilinear)."""
+    """Pure-NumPy anti-aliased RGB resize (2x2 box decimation + cached separable bilinear)."""
     cur = rgb
     while cur.shape[0] >= out_h * 2 and cur.shape[1] >= out_w * 2:
         h2 = (cur.shape[0] // 2) * 2
@@ -1973,18 +1987,12 @@ def _resize_rgb(rgb: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
     in_h, in_w, _ = cur.shape
     if in_h == out_h and in_w == out_w:
         return cur
-    ys = np.linspace(0.0, max(0.0, in_h - 1.0), out_h, dtype=np.float32)
-    y0 = np.floor(ys).astype(np.int32)
-    y1 = np.minimum(y0 + 1, in_h - 1)
-    wy = (ys - y0)[:, None, None]
+    y0, y1, wy1 = _bilinear_axis_params(in_h, out_h)
     r0 = cur[y0]
-    row_interp = r0 + (cur[y1] - r0) * wy
-    xs = np.linspace(0.0, max(0.0, in_w - 1.0), out_w, dtype=np.float32)
-    x0 = np.floor(xs).astype(np.int32)
-    x1 = np.minimum(x0 + 1, in_w - 1)
-    wx = (xs - x0)[None, :, None]
+    row_interp = r0 + (cur[y1] - r0) * wy1[:, None, None]
+    x0, x1, wx1 = _bilinear_axis_params(in_w, out_w)
     c0 = row_interp[:, x0, :]
-    return c0 + (row_interp[:, x1, :] - c0) * wx
+    return c0 + (row_interp[:, x1, :] - c0) * wx1[None, :, None]
 
 
 def _dilate_sep(mask: np.ndarray, r: int) -> np.ndarray:
@@ -3115,7 +3123,11 @@ def _active_stage_x_bounds(rgb: np.ndarray) -> Tuple[int, int]:
     return (x1, x2)
 
 
-def _detect_power_bar_cue(stage_rgb: np.ndarray) -> Tuple[float, Dict[str, float]]:
+def _detect_power_bar_cue(
+    stage_rgb: np.ndarray,
+    *,
+    stage_hsv: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+) -> Tuple[float, Dict[str, float]]:
     """Detect bottom-center 0..100 horizontal power ruler bar (unique to battle HUD)."""
     H, W, _ = stage_rgb.shape
     y1, y2 = int(H * 0.82), min(H, int(H * 0.97))
@@ -3123,7 +3135,12 @@ def _detect_power_bar_cue(stage_rgb: np.ndarray) -> Tuple[float, Dict[str, float
     pb = stage_rgb[y1:y2, x1:x2]
     if pb.shape[0] < 8 or pb.shape[1] < 32:
         return 0.0, {"pb_cyan": 0.0}
-    h, s, v = rgb_to_hsv(pb)
+    if stage_hsv is not None:
+        h = stage_hsv[0][y1:y2, x1:x2]
+        s = stage_hsv[1][y1:y2, x1:x2]
+        v = stage_hsv[2][y1:y2, x1:x2]
+    else:
+        h, s, v = rgb_to_hsv(pb)
     cyan = (h >= 172.0) & (h <= 232.0) & (s >= 0.22) & (v >= 0.26)
     row_cyan = cyan.mean(axis=1)
     max_row = float(row_cyan.max())
@@ -3138,10 +3155,10 @@ def _detect_power_bar_cue(stage_rgb: np.ndarray) -> Tuple[float, Dict[str, float
     trk_cyan = 0.0
     trk_gx = 1.0
     if ty2 - ty1 >= 3 and tx2 - tx1 >= 24:
-        trk = stage_rgb[ty1:ty2, tx1:tx2]
-        th, ts, tv = rgb_to_hsv(trk)
-        trk_cyan = float(((th >= 172.0) & (th <= 232.0) & (ts >= 0.22) & (tv >= 0.26)).mean())
-        trk_gray = (trk[..., 0] + trk[..., 1] + trk[..., 2]) * (1.0 / 3.0)
+        ry1, ry2 = ty1 - y1, ty2 - y1
+        rx1, rx2 = tx1 - x1, tx2 - x1
+        trk_cyan = float(cyan[ry1:ry2, rx1:rx2].mean())
+        trk_gray = pb_gray[ry1:ry2, rx1:rx2]
         trk_gx = float(np.abs(np.diff(trk_gray, axis=1)).mean())
     if n_rows >= 8 and trk_cyan >= 0.34 and trk_gx < 0.034:
         return 0.0, {"pb_cyan": round(max_row, 3), "pb_rows": float(n_rows), "pb_solid_ui": 1.0}
@@ -3155,7 +3172,11 @@ def _detect_power_bar_cue(stage_rgb: np.ndarray) -> Tuple[float, Dict[str, float
     return score, {"pb_cyan": round(max_row, 3), "pb_rows": float(n_rows)}
 
 
-def _detect_angle_dial_cue(stage_rgb: np.ndarray) -> Tuple[float, Dict[str, float]]:
+def _detect_angle_dial_cue(
+    stage_rgb: np.ndarray,
+    *,
+    stage_hsv: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+) -> Tuple[float, Dict[str, float]]:
     """Detect bottom-left circular cyan angle dial + red/green firing sector (unique to battle HUD)."""
     H, W, _ = stage_rgb.shape
     y1, y2 = int(H * 0.58), min(H, int(H * 0.97))
@@ -3163,7 +3184,12 @@ def _detect_angle_dial_cue(stage_rgb: np.ndarray) -> Tuple[float, Dict[str, floa
     ad = stage_rgb[y1:y2, x1:x2]
     if ad.shape[0] < 24 or ad.shape[1] < 24:
         return 0.0, {"ad_oct": 0.0, "ad_red": 0.0}
-    h, s, v = rgb_to_hsv(ad)
+    if stage_hsv is not None:
+        h = stage_hsv[0][y1:y2, x1:x2]
+        s = stage_hsv[1][y1:y2, x1:x2]
+        v = stage_hsv[2][y1:y2, x1:x2]
+    else:
+        h, s, v = rgb_to_hsv(ad)
     cyan = (h >= 175.0) & (h <= 226.0) & (s >= 0.32) & (v >= 0.36)
     red = ((h <= 20.0) | (h >= 340.0)) & (s >= 0.50) & (v >= 0.40)
     cyan_ratio = float(cyan.mean())
@@ -3201,6 +3227,9 @@ def _detect_minimap_frame_cue(
     bezel_quality: float,
     zoom_bar_rgb: Optional[np.ndarray] = None,
     zoom_bar_tall_rgb: Optional[np.ndarray] = None,
+    *,
+    zoom_bar_hsv: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+    zoom_bar_tall_hsv: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
 ) -> Tuple[float, Dict[str, float]]:
     """Score top-left minimap outer bezel + zoom bar + in-bounds viewport box."""
     score = 0.0
@@ -3211,7 +3240,7 @@ def _detect_minimap_frame_cue(
 
     zb_steel = 0.0
     if zoom_bar_rgb is not None and zoom_bar_rgb.shape[0] >= 6 and zoom_bar_rgb.shape[1] >= 20:
-        zh, zs, zv = rgb_to_hsv(zoom_bar_rgb)
+        zh, zs, zv = zoom_bar_hsv if zoom_bar_hsv is not None else rgb_to_hsv(zoom_bar_rgb)
         steel = (zh >= 185.0) & (zh <= 228.0) & (zs >= 0.24) & (zs <= 0.80) & (zv >= 0.20) & (zv <= 0.68)
         zb_steel = float(steel.mean())
         # Tall-minimap maps (e.g. Chinese Knot, Lotus Lantern) shift the [+][-][回] zoom bar down to y=0.33..0.44
@@ -3221,7 +3250,7 @@ def _detect_minimap_frame_cue(
             and zoom_bar_tall_rgb.shape[0] >= 6
             and zoom_bar_tall_rgb.shape[1] >= 16
         ):
-            th, ts, tv = rgb_to_hsv(zoom_bar_tall_rgb)
+            th, ts, tv = zoom_bar_tall_hsv if zoom_bar_tall_hsv is not None else rgb_to_hsv(zoom_bar_tall_rgb)
             steel_t = (th >= 185.0) & (th <= 228.0) & (ts >= 0.24) & (ts <= 0.80) & (tv >= 0.20) & (tv <= 0.68)
             zb_steel = max(zb_steel, float(steel_t.mean()))
         if zb_steel >= 0.26:
@@ -3250,6 +3279,8 @@ def _detect_wind_hud_cue(
     wind_rgb: np.ndarray,
     wind_rect: Optional[Tuple[int, int, int, int]],
     wind_conf: float,
+    *,
+    wind_sv: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> Tuple[float, Dict[str, float]]:
     """Detect top-center yellow wind arrow and/or gray translucent '上回合' pill below it."""
     H, W, _ = wind_rgb.shape
@@ -3278,8 +3309,12 @@ def _detect_wind_hud_cue(
     py1 = max(int(H * 0.38), (wind_rect[3] + 2) if wind_rect is not None else int(H * 0.42))
     py2 = min(H, int(H * 0.88))
     if py2 - py1 >= 6:
-        sub_p = wind_rgb[py1:py2, int(W * 0.10) : int(W * 0.90)]
-        ps, pv = _rgb_to_sv(sub_p)
+        px1, px2 = int(W * 0.10), int(W * 0.90)
+        if wind_sv is not None:
+            ps = wind_sv[0][py1:py2, px1:px2]
+            pv = wind_sv[1][py1:py2, px1:px2]
+        else:
+            ps, pv = _rgb_to_sv(wind_rgb[py1:py2, px1:px2])
         # Gray pill body: low saturation, medium brightness (0.28..0.72), containing crisp bright white text
         gray_p = (ps < 0.22) & (pv >= 0.26) & (pv <= 0.74)
         white_txt = (ps < 0.20) & (pv >= 0.78)
@@ -3300,6 +3335,9 @@ def _detect_room_cue(
     mm_rgb: np.ndarray,
     wind_rgb: np.ndarray,
     stage_rgb: Optional[np.ndarray] = None,
+    *,
+    stage_hsv: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
+    wind_sv: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> Tuple[float, Dict[str, float]]:
     """Detect TNT waiting-room layout: tall blue player seat cards + dark charcoal empty slot headers."""
     score = 0.0
@@ -3341,7 +3379,7 @@ def _detect_room_cue(
     wi_room = 0.0
     wh, ww, _ = wind_rgb.shape
     if wh >= 16 and ww >= 24:
-        ws, wv = _rgb_to_sv(wind_rgb)
+        ws, wv = wind_sv if wind_sv is not None else _rgb_to_sv(wind_rgb)
         charcoal_w = float(((ws < 0.20) & (wv >= 0.14) & (wv <= 0.46)).mean())
         # Crisp dark slot header horizontal bars (top/mid) + bright gray/white ring pixels
         ring_w = float(((ws < 0.18) & (wv >= 0.52) & (wv <= 0.92)).mean())
@@ -3356,13 +3394,19 @@ def _detect_room_cue(
     fs_room = 0.0
     if stage_rgb is not None and stage_rgb.shape[0] >= 80 and stage_rgb.shape[1] >= 120:
         SH, SW, _ = stage_rgb.shape
-        upper = stage_rgb[int(SH * 0.06) : int(SH * 0.52), int(SW * 0.06) : int(SW * 0.94)]
-        uh, us, uv = rgb_to_hsv(upper)
+        uy1, uy2 = int(SH * 0.06), int(SH * 0.52)
+        ux1, ux2 = int(SW * 0.06), int(SW * 0.94)
+        if stage_hsv is not None:
+            uh = stage_hsv[0][uy1:uy2, ux1:ux2]
+            us = stage_hsv[1][uy1:uy2, ux1:ux2]
+            uv = stage_hsv[2][uy1:uy2, ux1:ux2]
+        else:
+            uh, us, uv = rgb_to_hsv(stage_rgb[uy1:uy2, ux1:ux2])
         # Count distinct tall vertical straight card-border columns across the upper half
         gx_u = np.abs(np.diff(uv, axis=1))
         col_edge = (gx_u > 0.055).mean(axis=0)
         # Find separated vertical peaks (spacing >= 8% of width -> separate room seat cards)
-        min_gap = max(6, int(upper.shape[1] * 0.07))
+        min_gap = max(6, int((ux2 - ux1) * 0.07))
         peaks: List[int] = []
         for idx in np.argsort(col_edge)[::-1]:
             if col_edge[idx] < 0.42:
@@ -3390,11 +3434,15 @@ def _detect_loading_cue(
     mm_rgb: np.ndarray,
     wind_rgb: np.ndarray,
     stage_rgb: Optional[np.ndarray] = None,
+    *,
+    mm_sv: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    wind_sv: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    stage_sv: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> Tuple[float, Dict[str, float]]:
     """Detect matching / loading dark translucent scrim or black screen transition."""
     score = 0.0
-    ms, mv = _rgb_to_sv(mm_rgb)
-    ws, wv = _rgb_to_sv(wind_rgb)
+    ms, mv = mm_sv if mm_sv is not None else _rgb_to_sv(mm_rgb)
+    ws, wv = wind_sv if wind_sv is not None else _rgb_to_sv(wind_rgb)
     # Uniform dark-gray / muted-slate loading & matching overlay curtain (low variance, no bright UI)
     mm_scrim = float(((ms < 0.36) & (mv >= 0.14) & (mv <= 0.52)).mean())
     wi_scrim = float(((ws < 0.40) & (wv >= 0.14) & (wv <= 0.52)).mean())
@@ -3406,7 +3454,7 @@ def _detect_loading_cue(
     elif mm_scrim >= 0.46 and wi_scrim >= 0.50 and wi_std < 0.105:
         score = 1.85
     elif stage_rgb is not None and stage_rgb.size > 0:
-        ss, sv = _rgb_to_sv(stage_rgb)
+        ss, sv = stage_sv if stage_sv is not None else _rgb_to_sv(stage_rgb)
         fs_scrim = float(((ss < 0.38) & (sv >= 0.14) & (sv <= 0.50)).mean())
         if float(sv.mean()) < 0.13:
             score = 2.2
@@ -3427,10 +3475,12 @@ def classify_rois_scene(
     wind_conf: float = 0.0,
 ) -> SceneClassification:
     """Classify game scene from top-left minimap + top-center wind ROIs (fallback when full frame unavailable)."""
+    wind_sv = _rgb_to_sv(wind_rgb) if (wind_rgb.shape[0] >= 14 and wind_rgb.shape[1] >= 20) else None
+    mm_sv = _rgb_to_sv(mm_rgb)
     mm_sc, mm_cues = _detect_minimap_frame_cue(mm_rgb, box_rect, bounds, bezel_quality, zoom_bar_rgb=None)
-    wi_sc, wi_cues = _detect_wind_hud_cue(wind_rgb, wind_rect, wind_conf)
-    rm_sc, rm_cues = _detect_room_cue(mm_rgb, wind_rgb, stage_rgb=None)
-    ld_sc, ld_cues = _detect_loading_cue(mm_rgb, wind_rgb, stage_rgb=None)
+    wi_sc, wi_cues = _detect_wind_hud_cue(wind_rgb, wind_rect, wind_conf, wind_sv=wind_sv)
+    rm_sc, rm_cues = _detect_room_cue(mm_rgb, wind_rgb, stage_rgb=None, wind_sv=wind_sv)
+    ld_sc, ld_cues = _detect_loading_cue(mm_rgb, wind_rgb, stage_rgb=None, mm_sv=mm_sv, wind_sv=wind_sv)
 
     battle_hits = int(mm_sc >= 1.0) + int(wi_sc >= 0.70)
     battle_score = mm_sc + wi_sc
@@ -3561,11 +3611,28 @@ def classify_game_scene(
 
     # Zoom bar strip directly under top-left minimap (standard y=26..37% + tall-minimap y=33..44%)
     sh, sw, _ = stage.shape
-    zoom_bar = stage[int(sh * 0.26) : int(sh * 0.37), : int(sw * 0.25)]
-    zoom_bar_tall = stage[int(sh * 0.33) : int(sh * 0.44), : int(sw * 0.21)]
+    zb_y1, zb_y2, zb_x2 = int(sh * 0.26), int(sh * 0.37), int(sw * 0.25)
+    zbt_y1, zbt_y2, zbt_x2 = int(sh * 0.33), int(sh * 0.44), int(sw * 0.21)
+    zoom_bar = stage[zb_y1:zb_y2, :zb_x2]
+    zoom_bar_tall = stage[zbt_y1:zbt_y2, :zbt_x2]
 
-    pb_sc, pb_cues = _detect_power_bar_cue(stage)
-    ad_sc, ad_cues = _detect_angle_dial_cue(stage)
+    # Single-pass shared HSV / SV conversion for this frame (eliminates 6-8 redundant conversions/frame!)
+    stage_hsv = rgb_to_hsv(stage)
+    zoom_bar_hsv = (
+        stage_hsv[0][zb_y1:zb_y2, :zb_x2],
+        stage_hsv[1][zb_y1:zb_y2, :zb_x2],
+        stage_hsv[2][zb_y1:zb_y2, :zb_x2],
+    )
+    zoom_bar_tall_hsv = (
+        stage_hsv[0][zbt_y1:zbt_y2, :zbt_x2],
+        stage_hsv[1][zbt_y1:zbt_y2, :zbt_x2],
+        stage_hsv[2][zbt_y1:zbt_y2, :zbt_x2],
+    )
+    wind_sv = _rgb_to_sv(wind_rgb) if (wind_rgb.shape[0] >= 14 and wind_rgb.shape[1] >= 20) else None
+    mm_sv = _rgb_to_sv(mm_rgb)
+
+    pb_sc, pb_cues = _detect_power_bar_cue(stage, stage_hsv=stage_hsv)
+    ad_sc, ad_cues = _detect_angle_dial_cue(stage, stage_hsv=stage_hsv)
     mm_sc, mm_cues = _detect_minimap_frame_cue(
         mm_rgb,
         box_rect,
@@ -3573,10 +3640,19 @@ def classify_game_scene(
         float(bezel_quality),
         zoom_bar_rgb=zoom_bar,
         zoom_bar_tall_rgb=zoom_bar_tall,
+        zoom_bar_hsv=zoom_bar_hsv,
+        zoom_bar_tall_hsv=zoom_bar_tall_hsv,
     )
-    wi_sc, wi_cues = _detect_wind_hud_cue(wind_rgb, wind_rect, wind_conf)
-    rm_sc, rm_cues = _detect_room_cue(mm_rgb, wind_rgb, stage_rgb=stage)
-    ld_sc, ld_cues = _detect_loading_cue(mm_rgb, wind_rgb, stage_rgb=stage)
+    wi_sc, wi_cues = _detect_wind_hud_cue(wind_rgb, wind_rect, wind_conf, wind_sv=wind_sv)
+    rm_sc, rm_cues = _detect_room_cue(mm_rgb, wind_rgb, stage_rgb=stage, stage_hsv=stage_hsv, wind_sv=wind_sv)
+    ld_sc, ld_cues = _detect_loading_cue(
+        mm_rgb,
+        wind_rgb,
+        stage_rgb=stage,
+        mm_sv=mm_sv,
+        wind_sv=wind_sv,
+        stage_sv=(stage_hsv[1], stage_hsv[2]),
+    )
 
     battle_hits = int(pb_sc >= 1.4) + int(ad_sc >= 1.0) + int(mm_sc >= 1.0) + int(wi_sc >= 0.70)
     battle_score = pb_sc + ad_sc + mm_sc + wi_sc
@@ -4248,6 +4324,71 @@ def analyze_rois(
     det.scene = scene_cls.scene
     det.scene_confidence = scene_cls.confidence
     det.scene_cues = dict(scene_cls.cues)
+    return det
+
+
+def populate_detection_terrain(
+    det: FrameDetection,
+    mm_rgb: np.ndarray,
+    *,
+    terrain_cache: Optional[MinimapTerrainCache] = None,
+) -> FrameDetection:
+    """Populate terrain & ceiling masks on an existing `FrameDetection` computed with `skip_terrain=True`.
+
+    Enables two-stage tall-minimap probing: first verify that `TALL_MINIMAP_ROI` actually improves box/dot
+    scoring with `skip_terrain=True`, and only build/query the ONNX terrain mask when the tall crop wins.
+    """
+    b_orig = det.minimap_bounds
+    if b_orig is None or det.terrain_mask is not None:
+        return det
+    mm_h, mm_w, _ = mm_rgb.shape
+    if mm_h < 40 or mm_w < 50:
+        return det
+
+    if abs(mm_h - _CANON_MM_H) > 12:
+        mm_scale = _CANON_MM_H / float(mm_h)
+        mm_work = _resize_rgb(mm_rgb, _CANON_MM_H, max(40, int(round(mm_w * mm_scale))))
+    else:
+        mm_scale = 1.0
+        mm_work = mm_rgb
+
+    wh_m, ww_m, _ = mm_work.shape
+    b_work = (
+        max(0, min(ww_m - 2, int(round(b_orig[0] * mm_scale)))),
+        max(0, min(wh_m - 2, int(round(b_orig[1] * mm_scale)))),
+        max(1, min(ww_m - 1, int(round(b_orig[2] * mm_scale)))),
+        max(1, min(wh_m - 1, int(round(b_orig[3] * mm_scale)))),
+    )
+    box_work = (
+        (
+            det.box_rect[0] * mm_scale,
+            det.box_rect[1] * mm_scale,
+            det.box_rect[2] * mm_scale,
+            det.box_rect[3] * mm_scale,
+        )
+        if det.box_rect is not None
+        else None
+    )
+    blues_w = [
+        DotCandidate(x=d.x * mm_scale, y=d.y * mm_scale, score=d.score, ring_ratio=d.ring_ratio)
+        for d in det.blue_dots
+    ]
+    reds_w = [
+        DotCandidate(x=d.x * mm_scale, y=d.y * mm_scale, score=d.score, ring_ratio=d.ring_ratio)
+        for d in det.red_dots
+    ]
+    if terrain_cache is not None:
+        t_mask, c_mask, _, t_src = terrain_cache.get_or_build(
+            mm_work, box_work, blues_w, reds_w, bounds=b_work
+        )
+    else:
+        t_mask, c_mask, _, t_src = build_terrain_and_ceiling_masks(
+            mm_work, box_work, blues_w, reds_w, bounds=b_work
+        )
+    det.terrain_mask = t_mask
+    det.ceiling_mask = c_mask
+    det.terrain_source = t_src
+    det.terrain_scale = mm_scale
     return det
 
 

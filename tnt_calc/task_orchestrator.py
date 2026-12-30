@@ -47,6 +47,7 @@ from .loadout_inspector import (
     load_template_rgb,
     match_template_ncc,
 )
+from .minimap_seg import onnx_concurrency_scope
 from .physics import PhysicsParams
 from .server_registry import ServerManifest, ServerRegistry
 from .vision import MINIMAP_ROI, SCENE_BATTLE, SCENE_ROOM, WIND_ROI, classify_game_scene
@@ -312,16 +313,19 @@ class TaskOrchestrator:
         if self.cfg.concurrent_multi_instance and len(by_emu) > 1:
             results: Dict[int, bool] = {}
             threads: List[threading.Thread] = []
-            for emu_idx, emu_jobs in by_emu.items():
-                t = threading.Thread(
-                    target=lambda idx=emu_idx, jb=emu_jobs: results.__setitem__(idx, self._run_instance_queue(idx, jb)),
-                    name=f"tnt-inst-{emu_idx}",
-                    daemon=True,
-                )
-                threads.append(t)
-                t.start()
-            for t in threads:
-                t.join()
+            with onnx_concurrency_scope(len(by_emu)):
+                for emu_idx, emu_jobs in by_emu.items():
+                    t = threading.Thread(
+                        target=lambda idx=emu_idx, jb=emu_jobs: results.__setitem__(
+                            idx, self._run_instance_queue(idx, jb)
+                        ),
+                        name=f"tnt-inst-{emu_idx}",
+                        daemon=True,
+                    )
+                    threads.append(t)
+                    t.start()
+                for t in threads:
+                    t.join()
             return all(results.values())
 
         all_ok = True

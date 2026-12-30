@@ -11,12 +11,13 @@ cleanly so `vision.py` seamlessly falls back to the classic gradient-based terra
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import lru_cache
 import os
 import sys
 import threading
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Iterator, Optional, Tuple
 
 import numpy as np
 
@@ -36,6 +37,75 @@ _SESSION: Optional[object] = None
 _SESSION_INIT_TRIED: bool = False
 _SESSION_MODEL_PATH: Optional[str] = None
 _SESSION_ERROR: str = ""
+_SESSION_INTRA_THREADS: int = 0
+_CONCURRENT_INSTANCES: int = 1
+_CONCURRENCY_SCOPE_STACK: list[int] = []
+_INFER_SEM: Optional[threading.Semaphore] = None
+
+
+def _compute_intra_threads(concurrent_instances: int) -> int:
+    """Choose intra-op ONNX threads to prevent thread oversubscription during multi-instance farming."""
+    cores = max(1, int(os.cpu_count() or 2))
+    inst = max(1, int(concurrent_instances))
+    if inst <= 1:
+        return max(1, min(4, cores))
+    # Cap per-session intra-op threads to 1-2 under multi-instance concurrency so N emulators + N workers
+    # never thrash CPU cores via N x 4 simultaneous ONNX worker threads.
+    return max(1, min(2, max(1, cores // max(2, inst))))
+
+
+def _compute_infer_concurrency_limit(concurrent_instances: int) -> Optional[int]:
+    """Return max simultaneous `sess.run()` calls when running multi-instance concurrency (`None` = unthrottled)."""
+    inst = max(1, int(concurrent_instances))
+    if inst <= 1:
+        return None
+    cores = max(1, int(os.cpu_count() or 2))
+    return 1 if cores <= 6 else 2
+
+
+def configure_onnx_concurrency(concurrent_instances: int = 1) -> Tuple[int, Optional[int]]:
+    """Adjust ONNX Runtime threading and concurrent inference cap for single vs multi-instance workloads.
+
+    Returns `(intra_op_threads, max_simultaneous_inferences)` for diagnostics/testing.
+    """
+    global _CONCURRENT_INSTANCES, _INFER_SEM, _SESSION, _SESSION_INIT_TRIED, _SESSION_INTRA_THREADS
+    inst = max(1, int(concurrent_instances))
+    desired_threads = _compute_intra_threads(inst)
+    sem_limit = _compute_infer_concurrency_limit(inst)
+    with _SESSION_LOCK:
+        _CONCURRENT_INSTANCES = inst
+        _INFER_SEM = threading.Semaphore(sem_limit) if sem_limit is not None else None
+        # If an existing session was built with a different thread cap, invalidate lazily so the next
+        # inference rebuilds with the right intra-op thread count without blocking running calls.
+        if _SESSION is not None and _SESSION_INTRA_THREADS != desired_threads:
+            _SESSION = None
+            _SESSION_INIT_TRIED = False
+            _SESSION_INTRA_THREADS = 0
+    return (desired_threads, sem_limit)
+
+
+def get_onnx_concurrency_config() -> Tuple[int, int, Optional[int]]:
+    """Return `(concurrent_instances, effective_intra_threads, max_simultaneous_inferences)`."""
+    with _SESSION_LOCK:
+        inst = _CONCURRENT_INSTANCES
+        threads = _SESSION_INTRA_THREADS or _compute_intra_threads(inst)
+        sem_limit = _compute_infer_concurrency_limit(inst)
+        return (inst, threads, sem_limit)
+
+
+@contextmanager
+def onnx_concurrency_scope(concurrent_instances: int) -> Iterator[Tuple[int, Optional[int]]]:
+    """Scoped multi-instance ONNX concurrency limiter that automatically restores prior setting on exit."""
+    with _SESSION_LOCK:
+        prev = _CONCURRENT_INSTANCES
+        _CONCURRENCY_SCOPE_STACK.append(prev)
+    cfg = configure_onnx_concurrency(concurrent_instances)
+    try:
+        yield cfg
+    finally:
+        with _SESSION_LOCK:
+            restore = _CONCURRENCY_SCOPE_STACK.pop() if _CONCURRENCY_SCOPE_STACK else 1
+        configure_onnx_concurrency(restore)
 
 
 def _max3(arr: np.ndarray) -> np.ndarray:
@@ -129,7 +199,7 @@ def build_6ch_input_f32(rgb_f32_01: np.ndarray) -> np.ndarray:
 
 def _get_session() -> Optional[object]:
     """Thread-safe lazy initialization of ONNX Runtime CPU session."""
-    global _SESSION, _SESSION_INIT_TRIED, _SESSION_MODEL_PATH, _SESSION_ERROR
+    global _SESSION, _SESSION_INIT_TRIED, _SESSION_MODEL_PATH, _SESSION_ERROR, _SESSION_INTRA_THREADS
     if _SESSION_INIT_TRIED:
         return _SESSION
     with _SESSION_LOCK:
@@ -146,9 +216,10 @@ def _get_session() -> Optional[object]:
         try:
             import onnxruntime as ort  # type: ignore[import-not-found]
 
+            intra_threads = _compute_intra_threads(_CONCURRENT_INSTANCES)
             opts = ort.SessionOptions()
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            opts.intra_op_num_threads = max(1, min(4, int(os.cpu_count() or 2)))
+            opts.intra_op_num_threads = intra_threads
             opts.inter_op_num_threads = 1
             opts.log_severity_level = 3  # suppress info/warning chatter on stdout
             _SESSION = ort.InferenceSession(
@@ -158,20 +229,27 @@ def _get_session() -> Optional[object]:
             )
             _SESSION_MODEL_PATH = str(model_path)
             _SESSION_ERROR = ""
+            _SESSION_INTRA_THREADS = intra_threads
         except Exception as exc:
             _SESSION = None
             _SESSION_ERROR = f"{type(exc).__name__}: {exc}"
+            _SESSION_INTRA_THREADS = 0
         return _SESSION
 
 
 def reset_session_for_tests() -> None:
     """Reset cached ONNX session (for unit tests checking fallback / custom model paths)."""
     global _SESSION, _SESSION_INIT_TRIED, _SESSION_MODEL_PATH, _SESSION_ERROR
+    global _SESSION_INTRA_THREADS, _CONCURRENT_INSTANCES, _INFER_SEM
     with _SESSION_LOCK:
         _SESSION = None
         _SESSION_INIT_TRIED = False
         _SESSION_MODEL_PATH = None
         _SESSION_ERROR = ""
+        _SESSION_INTRA_THREADS = 0
+        _CONCURRENT_INSTANCES = 1
+        _CONCURRENCY_SCOPE_STACK.clear()
+        _INFER_SEM = None
 
 
 def is_onnx_seg_available() -> bool:
@@ -221,7 +299,12 @@ def predict_minimap_probs(
 
     try:
         x_in = build_6ch_input_f32(crop)
-        probs = sess.run(None, {"minimap_6ch": x_in})[0][0]  # (2, 192, 320)
+        sem = _INFER_SEM
+        if sem is not None:
+            with sem:
+                probs = sess.run(None, {"minimap_6ch": x_in})[0][0]  # (2, 192, 320)
+        else:
+            probs = sess.run(None, {"minimap_6ch": x_in})[0][0]  # (2, 192, 320)
     except Exception:
         return None
 

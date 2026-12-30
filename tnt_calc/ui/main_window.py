@@ -105,6 +105,7 @@ from ..vision import (
     classify_game_scene,
     classify_rois_scene,
     detect_magenta_box,
+    populate_detection_terrain,
     reassign_team_on_detection,
     recommend_tiered_shots,
 )
@@ -146,6 +147,13 @@ class _LiveWorkRequest:
     auto_team_confidence: int = 0
     inworld_tick_counter: int = 0
     cached_inworld_bars: Tuple[Optional[InWorldHpBar], Optional[InWorldHpBar]] = (None, None)
+    battle_info_tick_counter: int = 0
+    cached_battle_rows: List[BattleInfoRow] = field(default_factory=list)
+    dial_tick_counter: int = 0
+    cached_dial_state: Optional[
+        Tuple[Optional[int], Optional[float], Optional[float], Optional[float], float]
+    ] = None
+    active_turn_hint: bool = True
 
 
 @dataclass
@@ -182,6 +190,12 @@ class _LiveWorkResult:
     iw_red: Optional[InWorldHpBar] = None
     new_inworld_counter: int = 0
     new_cached_inworld: Tuple[Optional[InWorldHpBar], Optional[InWorldHpBar]] = (None, None)
+    new_battle_info_counter: int = 0
+    new_cached_battle_rows: List[BattleInfoRow] = field(default_factory=list)
+    new_dial_counter: int = 0
+    new_cached_dial_state: Optional[
+        Tuple[Optional[int], Optional[float], Optional[float], Optional[float], float]
+    ] = None
     raw_det: Optional[FrameDetection] = None
     frame_ms: float = 0.0
 
@@ -202,6 +216,13 @@ def _compute_live_vision_bundle(
     auto_team_confidence: int,
     inworld_tick_counter: int,
     cached_inworld_bars: Tuple[Optional[InWorldHpBar], Optional[InWorldHpBar]],
+    battle_info_tick_counter: int = 0,
+    cached_battle_rows: Optional[List[BattleInfoRow]] = None,
+    dial_tick_counter: int = 0,
+    cached_dial_state: Optional[
+        Tuple[Optional[int], Optional[float], Optional[float], Optional[float], float]
+    ] = None,
+    active_turn_hint: bool = True,
     terrain_cache: Optional[MinimapTerrainCache] = None,
     tall_terrain_cache: Optional[MinimapTerrainCache] = None,
     src_tag: str = "实时",
@@ -210,6 +231,7 @@ def _compute_live_vision_bundle(
 ) -> _LiveWorkResult:
     """Thread-safe pure NumPy/ONNX vision pipeline (runs off GUI thread during live mode)."""
     t_ana0 = time.perf_counter()
+    cached_rows_list = list(cached_battle_rows) if cached_battle_rows else []
     res = _LiveWorkResult(
         kind="frame",
         logical_region=logical_region,
@@ -223,6 +245,10 @@ def _compute_live_vision_bundle(
         game_small=game_small,
         new_inworld_counter=inworld_tick_counter,
         new_cached_inworld=cached_inworld_bars,
+        new_battle_info_counter=battle_info_tick_counter,
+        new_cached_battle_rows=cached_rows_list,
+        new_dial_counter=dial_tick_counter,
+        new_cached_dial_state=cached_dial_state,
     )
 
     # ---- Step 1: Full-Screen Scene Gate ----
@@ -258,33 +284,65 @@ def _compute_live_vision_bundle(
 
     # ---- Step 2: Battle Vision Pipeline ----
     if full_u8 is not None:
-        res.battle_rows = detect_battle_info_rows(full_u8)
+        # Top team alive-count rows change slowly (death animations take seconds): refresh every 4th frame.
+        need_fresh_rows = (not cached_rows_list) or (battle_info_tick_counter % 4 == 0)
+        res.new_battle_info_counter = battle_info_tick_counter + 1
+        if need_fresh_rows:
+            res.battle_rows = detect_battle_info_rows(full_u8)
+            res.new_cached_battle_rows = res.battle_rows
+        else:
+            res.battle_rows = cached_rows_list
+            res.new_cached_battle_rows = cached_rows_list
         res.alive_counts = summarize_battle_info_alive_counts(res.battle_rows)
         res.top_bar_team = detect_active_turn_team_from_top_bar(full_u8)
-        dial_st = read_angle_dial_state(full_u8)
-        res.dial_conf = dial_st.confidence
-        if dial_st.facing == "right":
-            res.dial_facing = 1
-        elif dial_st.facing == "left":
-            res.dial_facing = -1
-        else:
-            dial_str = detect_angle_dial_facing(full_u8)
-            if dial_str == "right":
+        res.power_fill, res.power_mark = estimate_power_bar_state(full_u8)
+
+        # Angle dial OCR (~8 ms/frame): full-rate whenever active/charging/uncertain, half-rate during
+        # confirmed idle enemy turns (reusing previous dial state; any change wakes full-rate immediately).
+        need_fresh_dial = (
+            active_turn_hint
+            or res.power_fill >= 2.0
+            or (res.top_bar_team is not None and res.top_bar_team == self_team)
+            or cached_dial_state is None
+            or (dial_tick_counter % 2 == 0)
+        )
+        res.new_dial_counter = dial_tick_counter + 1
+        if need_fresh_dial:
+            dial_st = read_angle_dial_state(full_u8)
+            res.dial_conf = dial_st.confidence
+            if dial_st.facing == "right":
                 res.dial_facing = 1
-            elif dial_str == "left":
+            elif dial_st.facing == "left":
                 res.dial_facing = -1
-        if dial_st.angle_deg is not None and dial_st.confidence >= 0.65:
-            res.dial_angle_deg = dial_st.angle_deg
-        if (
-            dial_st.sector_min_deg is not None
-            and dial_st.sector_max_deg is not None
-            and (dial_st.sector_max_deg - dial_st.sector_min_deg) >= 6.0
-        ):
-            res.dial_sector_min = dial_st.sector_min_deg
-            res.dial_sector_max = dial_st.sector_max_deg
+            else:
+                dial_str = detect_angle_dial_facing(full_u8)
+                if dial_str == "right":
+                    res.dial_facing = 1
+                elif dial_str == "left":
+                    res.dial_facing = -1
+            if dial_st.angle_deg is not None and dial_st.confidence >= 0.65:
+                res.dial_angle_deg = dial_st.angle_deg
+            if (
+                dial_st.sector_min_deg is not None
+                and dial_st.sector_max_deg is not None
+                and (dial_st.sector_max_deg - dial_st.sector_min_deg) >= 6.0
+            ):
+                res.dial_sector_min = dial_st.sector_min_deg
+                res.dial_sector_max = dial_st.sector_max_deg
+            res.new_cached_dial_state = (
+                res.dial_facing,
+                res.dial_angle_deg,
+                res.dial_sector_min,
+                res.dial_sector_max,
+                res.dial_conf,
+            )
+        else:
+            res.dial_facing, res.dial_angle_deg, res.dial_sector_min, res.dial_sector_max, res.dial_conf = (
+                cached_dial_state
+            )
+            res.new_cached_dial_state = cached_dial_state
         res.cd_active, _, _, _ = detect_turn_countdown(full_u8)
         res.chat_open = detect_battle_chat_open(full_u8)
-        res.power_fill, res.power_mark = estimate_power_bar_state(full_u8)
 
     raw_det = analyze_rois(
         mm_rgb,
@@ -310,11 +368,13 @@ def _compute_live_vision_bundle(
         )
     )
     if full_u8 is not None and maybe_tall_cropped:
+        # Two-stage tall-minimap probe: run lightweight box+dot scan first (`skip_terrain=True`),
+        # and only pay for tall-crop ONNX/terrain reconstruction when tall actually outscores std!
         Hf, Wf, _ = full_u8.shape
         mm_tall = full_u8[
             int(Hf * TALL_MINIMAP_ROI[1]) : int(Hf * TALL_MINIMAP_ROI[3]),
             int(Wf * TALL_MINIMAP_ROI[0]) : int(Wf * TALL_MINIMAP_ROI[2]),
-        ].astype(np.float32) / 255.0
+        ].astype(np.float32) * (1.0 / 255.0)
         det_tall = analyze_rois(
             mm_tall,
             wind_rgb,
@@ -328,6 +388,7 @@ def _compute_live_vision_bundle(
             roi_h_frac=TALL_MINIMAP_ROI[3] - TALL_MINIMAP_ROI[1],
             alive_counts=res.alive_counts,
             terrain_cache=tall_terrain_cache,
+            skip_terrain=True,
         )
         std_sc = (
             (2 if raw_det.box_rect is not None else 0)
@@ -340,6 +401,7 @@ def _compute_live_vision_bundle(
             + (1 if det_tall.enemy_dot is not None else 0)
         )
         if tall_sc > std_sc:
+            populate_detection_terrain(det_tall, mm_tall, terrain_cache=tall_terrain_cache)
             det_tall.used_tall_minimap = True
             raw_det = det_tall
             res.mm_rgb = mm_tall
@@ -476,6 +538,16 @@ class MainWindow(QMainWindow):
     HOTKEY_SELECT_REGION = 1002
     HOTKEY_TOGGLE_FARM = 1003
 
+    # Adaptive live cadence tiers (balances instant battle responsiveness with minimal idle CPU)
+    _LIVE_INTERVAL_BATTLE_ACTIVE_S: float = 0.13   # ~7.7 FPS: own turn, charging, recent input, or unlocking
+    _LIVE_INTERVAL_BATTLE_WAIT_S: float = 0.26     # ~3.8 FPS: confirmed idle enemy turn with stable target lock
+    _LIVE_INTERVAL_PREBATTLE_S: float = 0.26       # ~3.8 FPS: matching / VS loading right before battle entry
+    _LIVE_INTERVAL_IDLE_S: float = 0.40            #  2.5 FPS: lobby / room / settlement / card flip
+    _USER_WAKE_HOLD_S: float = 2.5                 # full-speed hold window after user input or dial movement
+    _BATTLE_ENTRY_BOOST_S: float = 3.0             # full-speed lock-on window right after entering battle
+    _INPUT_POLL_BATTLE_MS: int = 25                # 40 Hz passive input observation in battle
+    _INPUT_POLL_IDLE_MS: int = 100                 # 10 Hz passive input observation outside battle
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_DISPLAY_NAME} v{APP_VERSION}")
@@ -608,8 +680,17 @@ class MainWindow(QMainWindow):
         self._live_in_flight: bool = False
         self._live_result_slot: Optional[_LiveWorkResult] = None
         self._live_last_dispatch_ts: float = 0.0
-        self._live_target_interval_s: float = 0.13  # ~7.7 FPS off-thread responsive live recognition
+        self._live_target_interval_s: float = self._LIVE_INTERVAL_BATTLE_ACTIVE_S
         self._live_discover_next_ts: float = 0.0
+        self._last_top_bar_team: Optional[str] = None
+        self._last_user_activity_ts: float = 0.0
+        self._battle_entered_ts: float = 0.0
+        self._battle_info_tick_counter: int = 0
+        self._cached_battle_rows: List[BattleInfoRow] = []
+        self._dial_tick_counter: int = 0
+        self._cached_dial_state: Optional[
+            Tuple[Optional[int], Optional[float], Optional[float], Optional[float], float]
+        ] = None
 
         self._live_timer = QTimer(self)
         self._live_timer.setInterval(35)  # lightweight 35 ms UI drain & dispatch cadence (<3 ms GUI work)
@@ -1307,6 +1388,11 @@ class MainWindow(QMainWindow):
                                 auto_team_confidence=req.auto_team_confidence,
                                 inworld_tick_counter=req.inworld_tick_counter,
                                 cached_inworld_bars=req.cached_inworld_bars,
+                                battle_info_tick_counter=req.battle_info_tick_counter,
+                                cached_battle_rows=req.cached_battle_rows,
+                                dial_tick_counter=req.dial_tick_counter,
+                                cached_dial_state=req.cached_dial_state,
+                                active_turn_hint=req.active_turn_hint,
                                 terrain_cache=self._live_terrain_cache,
                                 tall_terrain_cache=self._live_tall_terrain_cache,
                                 src_tag=req.src_tag,
@@ -1328,11 +1414,59 @@ class MainWindow(QMainWindow):
         self._stop_adb_grabber()
         self._last_adb_seq = -1
         self._adb_device_label = ""
+        eff_iv, _ = self._compute_effective_live_cadence(time.monotonic())
         self._adb_grabber = AdbFrameGrabber(
             adb_path=self._config.farm_adb_path,
             serial=self._config.farm_device_serial,
+            poll_interval_s=eff_iv,
         )
         self._adb_grabber.start()
+
+    def _compute_effective_live_cadence(self, now: float) -> Tuple[float, bool]:
+        """Compute `(target_interval_s, active_turn_hint)` for adaptive CPU throttling with instant wake.
+
+        Returns full 7.7 FPS (`0.13 s`) during own turn, charging, initial battle lock-on, uncertain turn
+        ownership, unlocked targets, or within 2.5 s of any user input/dial adjustment; steps down cleanly
+        to ~3.8 FPS (`0.26 s`) during confirmed idle enemy turns or VS loading, and 2.5 FPS (`0.40 s`)
+        in lobby/room/settlement screens.
+        """
+        if not self._scene_tracker.in_battle:
+            if self._current_scene == SCENE_UNKNOWN:
+                return (self._LIVE_INTERVAL_BATTLE_ACTIVE_S, True)
+            if self._current_sub_scene in ("matching", "vs_loading") or self._current_scene == SCENE_LOADING:
+                return (self._LIVE_INTERVAL_PREBATTLE_S, True)
+            return (self._LIVE_INTERVAL_IDLE_S, False)
+
+        just_entered = self._battle_entered_ts <= 0.0 or (now - self._battle_entered_ts) < self._BATTLE_ENTRY_BOOST_S
+        recent_activity = self._last_user_activity_ts > 0.0 and (now - self._last_user_activity_ts) < self._USER_WAKE_HOLD_S
+        own_turn = (
+            self._last_pass_visible is True
+            or self._turn_countdown_active
+            or (self._last_top_bar_team is not None and self._last_top_bar_team == self._config.self_team)
+        )
+        turn_unknown = (self._last_pass_visible is None) and (self._last_top_bar_team is None)
+        if just_entered or self._live_charging or own_turn or turn_unknown or recent_activity or (not self._last_hud_fresh):
+            return (self._LIVE_INTERVAL_BATTLE_ACTIVE_S, True)
+        return (self._LIVE_INTERVAL_BATTLE_WAIT_S, False)
+
+    def _sync_adaptive_cadence(self, now: Optional[float] = None) -> Tuple[float, bool]:
+        """Apply current adaptive cadence to live dispatcher, ADB frame grabber, and passive input timer."""
+        ts = time.monotonic() if now is None else now
+        eff_iv, active_hint = self._compute_effective_live_cadence(ts)
+        self._live_target_interval_s = eff_iv
+        if self._adb_grabber is not None:
+            self._adb_grabber.set_poll_interval(eff_iv)
+        want_input_ms = self._INPUT_POLL_BATTLE_MS if self._scene_tracker.in_battle else self._INPUT_POLL_IDLE_MS
+        if self._input_timer.interval() != want_input_ms:
+            self._input_timer.setInterval(want_input_ms)
+        return (eff_iv, active_hint)
+
+    def _notify_user_live_activity(self, now: Optional[float] = None) -> None:
+        """Instantly wake live recognition & ADB grabber back to full 7.7 FPS on user interaction."""
+        ts = time.monotonic() if now is None else now
+        self._last_user_activity_ts = ts
+        if self._live_active:
+            self._sync_adaptive_cadence(ts)
 
     def _stop_adb_grabber(self) -> None:
         if self._adb_grabber is not None:
@@ -1367,7 +1501,15 @@ class MainWindow(QMainWindow):
         self._chat_open = False
         self._inworld_tick_counter = 0
         self._cached_inworld_bars = (None, None)
+        self._last_top_bar_team = None
+        self._last_user_activity_ts = 0.0
+        self._battle_entered_ts = 0.0
+        self._battle_info_tick_counter = 0
+        self._cached_battle_rows = []
+        self._dial_tick_counter = 0
+        self._cached_dial_state = None
         self._rediscover_countdown = 0
+        self._sync_adaptive_cadence()
         self._no_box_ticks = 0
         self._last_valid_ts = 0.0
         self._last_box_seen_ts = 0.0
@@ -1857,6 +1999,7 @@ class MainWindow(QMainWindow):
         self._config.save()
         # Respect explicit user override for the rest of the current match (auto resumes next match)
         self._manual_team_override = self._live_active
+        self._notify_user_live_activity()
         self._auto_team_confirmed = False
         self._auto_team_confidence = 0
         self._team_vote_team = None
@@ -2059,6 +2202,7 @@ class MainWindow(QMainWindow):
 
     def _cycle_enemy_target(self) -> None:
         self._enemy_index += 1
+        self._notify_user_live_activity()
         self._smoother._dx_hist.clear()
         self._smoother._dy_hist.clear()
         self._reset_hud_display_cache()
@@ -2152,6 +2296,7 @@ class MainWindow(QMainWindow):
         events = self._input_observer.poll(region=region, tracked_hwnd=tracked_hwnd, now=now)
         if not events:
             return
+        self._notify_user_live_activity(now)
 
         in_battle = self._current_scene == SCENE_BATTLE
         for ev in events:
@@ -2206,11 +2351,16 @@ class MainWindow(QMainWindow):
                     self._last_full_u8 = done_res.full_u8
                 self._inworld_tick_counter = done_res.new_inworld_counter
                 self._cached_inworld_bars = done_res.new_cached_inworld
+                self._battle_info_tick_counter = done_res.new_battle_info_counter
+                self._cached_battle_rows = done_res.new_cached_battle_rows
+                self._dial_tick_counter = done_res.new_dial_counter
+                self._cached_dial_state = done_res.new_cached_dial_state
                 self._commit_live_vision_bundle(done_res)
 
         # 2. Dispatch next background capture/vision job if worker is idle and cadence elapsed
         now = time.monotonic()
-        if in_flight or (now - self._live_last_dispatch_ts) < self._live_target_interval_s:
+        eff_iv, active_turn_hint = self._sync_adaptive_cadence(now)
+        if in_flight or (now - self._live_last_dispatch_ts) < eff_iv:
             return
 
         # Fallback to synchronous tick on non-Windows desktop mode (no Win32 BitBlt)
@@ -2267,6 +2417,11 @@ class MainWindow(QMainWindow):
                 auto_team_confidence=self._auto_team_confidence,
                 inworld_tick_counter=self._inworld_tick_counter,
                 cached_inworld_bars=self._cached_inworld_bars,
+                battle_info_tick_counter=self._battle_info_tick_counter,
+                cached_battle_rows=list(self._cached_battle_rows),
+                dial_tick_counter=self._dial_tick_counter,
+                cached_dial_state=self._cached_dial_state,
+                active_turn_hint=active_turn_hint,
             )
         else:
             # Desktop auto / manual mode: resolve window geometry in <0.1 ms on main thread, capture off-thread!
@@ -2342,6 +2497,11 @@ class MainWindow(QMainWindow):
                 auto_team_confidence=self._auto_team_confidence,
                 inworld_tick_counter=self._inworld_tick_counter,
                 cached_inworld_bars=self._cached_inworld_bars,
+                battle_info_tick_counter=self._battle_info_tick_counter,
+                cached_battle_rows=list(self._cached_battle_rows),
+                dial_tick_counter=self._dial_tick_counter,
+                cached_dial_state=self._cached_dial_state,
+                active_turn_hint=active_turn_hint,
             )
 
         with self._live_worker_lock:
@@ -2602,6 +2762,7 @@ class MainWindow(QMainWindow):
             return
 
         # ---- Step 1: Full-Screen Scene Gate (战斗中 / 房间中 / 匹配排队 / VS加载 / 赛后结算 / 翻牌 / 大厅) ----
+        was_in_battle = self._scene_tracker.in_battle
         sub_scene = ""
         if game_rgb is not None and raw_scene_cls is not None:
             is_matching = bundle.is_matching
@@ -2640,6 +2801,12 @@ class MainWindow(QMainWindow):
 
             self._current_scene = stable_scene
             self._current_sub_scene = sub_scene if not in_battle else ""
+            if in_battle and not was_in_battle:
+                self._battle_entered_ts = now
+                self._battle_info_tick_counter = 0
+                self._cached_battle_rows = []
+                self._dial_tick_counter = 0
+                self._cached_dial_state = None
             if just_exited:
                 exit_reason = f"{sub_scene or stable_scene}_return"
                 self._recorder.end_match(reason=exit_reason, now=now)
@@ -2649,9 +2816,16 @@ class MainWindow(QMainWindow):
                 self._last_valid_ts = 0.0
                 self._last_box_seen_ts = 0.0
                 self._last_battle_cue_ts = 0.0
+                self._battle_entered_ts = 0.0
+                self._last_top_bar_team = None
+                self._battle_info_tick_counter = 0
+                self._cached_battle_rows = []
+                self._dial_tick_counter = 0
+                self._cached_dial_state = None
                 self._reset_match_team_state()
 
             if not in_battle:
+                self._sync_adaptive_cadence(now)
                 self._no_box_ticks += 1
                 self._last_hud_locked = False
                 self._last_hud_fresh = False
@@ -2760,14 +2934,27 @@ class MainWindow(QMainWindow):
             )
             stable_scene, in_battle, just_exited = self._scene_tracker.update(roi_scene, now)
             self._current_scene = stable_scene
+            if in_battle and not was_in_battle:
+                self._battle_entered_ts = now
+                self._battle_info_tick_counter = 0
+                self._cached_battle_rows = []
+                self._dial_tick_counter = 0
+                self._cached_dial_state = None
             if just_exited:
                 self._recorder.end_match(reason=f"{stable_scene}_return", now=now)
                 self._smoother.reset()
                 self._last_valid_ts = 0.0
                 self._last_box_seen_ts = 0.0
                 self._last_battle_cue_ts = 0.0
+                self._battle_entered_ts = 0.0
+                self._last_top_bar_team = None
+                self._battle_info_tick_counter = 0
+                self._cached_battle_rows = []
+                self._dial_tick_counter = 0
+                self._cached_dial_state = None
                 self._reset_match_team_state()
             if not in_battle and stable_scene in (SCENE_ROOM, SCENE_LOADING):
+                self._sync_adaptive_cadence(now)
                 self._last_hud_locked = False
                 self._last_hud_fresh = False
                 self._last_hud_status = "◐ 房间中" if stable_scene == SCENE_ROOM else "◐ 加载中"
@@ -2818,6 +3005,19 @@ class MainWindow(QMainWindow):
         self._live_charging = bool(power_fill >= 2.0)
         self._turn_countdown_active = cd_active
         self._chat_open = chat_open
+        self._last_top_bar_team = top_bar_team
+        # Instant wake to full 7.7 FPS on any turn signal, charging start, or manual aim adjustment
+        if (
+            self._live_charging
+            or raw_det.pass_visible is True
+            or (prev_dial_facing is not None and dial_facing is not None and dial_facing != prev_dial_facing)
+            or (
+                prev_dial_angle is not None
+                and dial_angle_deg is not None
+                and abs(dial_angle_deg - prev_dial_angle) >= 0.8
+            )
+        ):
+            self._last_user_activity_ts = now
         self._maybe_update_auto_team(
             raw_det,
             now,
@@ -3024,6 +3224,7 @@ class MainWindow(QMainWindow):
             scene_rgb=game_rgb,
             full_u8=full_u8,
         )
+        self._sync_adaptive_cadence(now)
 
     def _on_inline_map_toggled(self, checked: bool) -> None:
         self._inline_map_enabled = checked
