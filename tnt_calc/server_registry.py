@@ -22,9 +22,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .adb_driver import AdbDriver
-from .profiles import get_app_dir
+from .profiles import get_user_data_dir, resolve_user_data_file
 
-DEFAULT_AUTOMATION_STATE_PATH = get_app_dir() / "automation_state.json"
+DEFAULT_AUTOMATION_STATE_PATH = get_user_data_dir() / "automation_state.json"
 
 BUILTIN_SERVER_QSEVEN = "qseven"
 BUILTIN_SERVER_NOT_TNT = "not_tnt"
@@ -313,9 +313,9 @@ class ServerRegistry:
         self,
         servers: Optional[List[ServerManifest]] = None,
         scanned_packages: Optional[Dict[str, List[str]]] = None,
-        path: Path = DEFAULT_AUTOMATION_STATE_PATH,
+        path: Optional[Path] = None,
     ) -> None:
-        self.path = path
+        self.path = Path(path) if path is not None else resolve_user_data_file("automation_state.json")
         self.servers: List[ServerManifest] = list(servers) if servers is not None else build_builtin_servers()
         self.scanned_packages: Dict[str, List[str]] = dict(scanned_packages or {})
 
@@ -392,12 +392,13 @@ class ServerRegistry:
         self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: Path = DEFAULT_AUTOMATION_STATE_PATH) -> "ServerRegistry":
+    def load(cls, path: Optional[Path] = None) -> "ServerRegistry":
+        target = Path(path) if path is not None else resolve_user_data_file("automation_state.json")
         builtins = build_builtin_servers()
-        if not path.exists():
-            return cls(servers=builtins, scanned_packages={}, path=path)
+        if not target.exists():
+            return cls(servers=builtins, scanned_packages={}, path=target)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(target.read_text(encoding="utf-8"))
             loaded = [ServerManifest.from_dict(item) for item in data.get("servers", []) if isinstance(item, dict)]
             by_id = {s.server_id: s for s in loaded}
             merged: List[ServerManifest] = []
@@ -423,6 +424,6 @@ class ServerRegistry:
                 for k, v in raw_scan.items()
                 if isinstance(v, list)
             } if isinstance(raw_scan, dict) else {}
-            return cls(servers=merged, scanned_packages=scanned, path=path)
+            return cls(servers=merged, scanned_packages=scanned, path=target)
         except Exception:
-            return cls(servers=builtins, scanned_packages={}, path=path)
+            return cls(servers=builtins, scanned_packages={}, path=target)

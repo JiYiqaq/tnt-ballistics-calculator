@@ -23,7 +23,7 @@ from PySide6.QtGui import QImage
 
 from .adb_driver import AdbDriver
 from .auto_match_recorder import record_prebattle_event
-from .profiles import get_app_dir, get_resource_path
+from .profiles import get_app_dir, get_resource_path, get_user_data_dir
 from .server_registry import EquipmentRule, ServerManifest
 
 # Calibrated 1920x1080 normalized centers of the 6x6 item grid inside `我的背包`
@@ -95,7 +95,11 @@ def load_template_rgb(rel_or_abs: str) -> Optional[np.ndarray]:
         return _TEMPLATE_CACHE[rel_or_abs]
 
     p = Path(rel_or_abs)
-    candidates = [p] if p.is_absolute() else [get_app_dir() / rel_or_abs, get_resource_path(rel_or_abs)]
+    candidates = (
+        [p]
+        if p.is_absolute()
+        else [get_user_data_dir() / rel_or_abs, get_app_dir() / rel_or_abs, get_resource_path(rel_or_abs)]
+    )
     chosen: Optional[Path] = None
     for c in candidates:
         if c.is_file():

@@ -166,3 +166,131 @@ def test_frozen_app_dir_resolves_beside_executable(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(sys, "executable", str(fake_exe))
     assert get_app_dir() == tmp_path
 
+
+def test_dev_parent_anchoring_unifies_onedir_exe_with_parent_dist_data(monkeypatch, tmp_path: Path):
+    import sys
+    from tnt_calc.account_vault import AccountVault
+    from tnt_calc.profiles import (
+        AppConfig,
+        get_app_dir,
+        get_exe_dir,
+        get_user_data_dir,
+        is_dev_unlimited_recording,
+    )
+    from tnt_calc.server_registry import ServerRegistry
+
+    dist_dir = tmp_path / "dist"
+    app_sub = dist_dir / "TNT弹道计算器"
+    app_sub.mkdir(parents=True)
+    fake_exe = app_sub / "TNT弹道计算器.exe"
+    fake_exe.write_bytes(b"")
+    (dist_dir / "dev_unlimited.flag").write_text("dev\n", encoding="utf-8")
+
+    # Seed existing developer vault, server state & config inside parent dist/
+    vault0 = AccountVault(path=dist_dir / "automation_vault.json")
+    vault0.add_or_update_account(server_id="qseven", username="dev_user", password="secret_pw")
+    vault0.save()
+    cfg0 = AppConfig()
+    cfg0.self_team = "red"
+    cfg0.save(dist_dir / "profiles.json")
+    reg0 = ServerRegistry(path=dist_dir / "automation_state.json")
+    reg0.record_scanned_packages("inst0", ["com.qsevenstar.game.u50"])
+    reg0.save()
+
+    monkeypatch.delenv("TNT_DATA_DIR", raising=False)
+    monkeypatch.delenv("TNT_DEV_UNLIMITED", raising=False)
+    monkeypatch.delenv("TNT_PURE_RELEASE", raising=False)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+
+    assert get_exe_dir() == app_sub
+    assert get_app_dir() == dist_dir
+    assert get_user_data_dir() == dist_dir
+    assert is_dev_unlimited_recording() is True
+
+    # Default loaders automatically attach to parent dist/ without any manual copying
+    loaded_vault = AccountVault.load()
+    assert loaded_vault.path == dist_dir / "automation_vault.json"
+    assert len(loaded_vault.list_accounts("qseven")) == 1
+    assert loaded_vault.get_password("qseven:dev_user") == "secret_pw"
+
+    loaded_cfg = AppConfig.load()
+    assert loaded_cfg.self_team == "red"
+
+    loaded_reg = ServerRegistry.load()
+    assert loaded_reg.path == dist_dir / "automation_state.json"
+    assert loaded_reg.scanned_packages.get("inst0") == ["com.qsevenstar.game.u50"]
+
+
+def test_end_user_persistent_data_dir_auto_migration_and_portable_override(monkeypatch, tmp_path: Path):
+    import sys
+    from tnt_calc.account_vault import AccountVault
+    from tnt_calc.profiles import AppConfig, get_app_dir, get_user_data_dir
+
+    local_app = tmp_path / "local_appdata"
+    v216_dir = tmp_path / "v216" / "TNT弹道计算器"
+    v217_dir = tmp_path / "v217" / "TNT弹道计算器"
+    v216_dir.mkdir(parents=True)
+    v217_dir.mkdir(parents=True)
+    exe_216 = v216_dir / "TNT弹道计算器.exe"
+    exe_217 = v217_dir / "TNT弹道计算器.exe"
+    exe_216.write_bytes(b"")
+    exe_217.write_bytes(b"")
+
+    # Seed legacy end-user vault & config beside v2.16.0 exe
+    legacy_vault = AccountVault(path=v216_dir / "automation_vault.json")
+    legacy_vault.add_or_update_account(server_id="qseven", username="player1", password="pw1")
+    legacy_vault.save()
+    legacy_cfg = AppConfig()
+    legacy_cfg.angle_min = 22.0
+    legacy_cfg.save(v216_dir / "profiles.json")
+
+    monkeypatch.delenv("TNT_DATA_DIR", raising=False)
+    monkeypatch.delenv("TNT_DEV_UNLIMITED", raising=False)
+    monkeypatch.delenv("TNT_PURE_RELEASE", raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe_216))
+
+    expected_persist = local_app / "TNTBallisticsCalculator"
+    # Bulky logs stay in unpacked exe folder; lightweight user configs persist in LOCALAPPDATA
+    assert get_app_dir() == v216_dir
+    assert get_user_data_dir() == expected_persist
+
+    # First load migrates non-destructively from v216_dir -> LOCALAPPDATA
+    v_loaded = AccountVault.load()
+    c_loaded = AppConfig.load()
+    assert v_loaded.path == expected_persist / "automation_vault.json"
+    assert v_loaded.get_password("qseven:player1") == "pw1"
+    assert c_loaded.angle_min == 22.0
+    assert (v216_dir / "automation_vault.json").is_file()  # legacy file preserved untouched
+
+    # Upgrading to a brand-new v2.17 folder seamlessly inherits encrypted accounts & settings!
+    monkeypatch.setattr(sys, "executable", str(exe_217))
+    assert get_app_dir() == v217_dir
+    assert get_user_data_dir() == expected_persist
+    v_up = AccountVault.load()
+    c_up = AppConfig.load()
+    assert v_up.get_password("qseven:player1") == "pw1"
+    assert c_up.angle_min == 22.0
+
+    # Explicit portable.flag beside exe opts back into exe-local configs
+    (v217_dir / "portable.flag").write_text("portable\n", encoding="utf-8")
+    assert get_user_data_dir() == v217_dir
+
+    # Parent migration strictly requires legacy single-file `TNT弹道计算器.exe` in parent
+    fresh_local = tmp_path / "local_appdata_2"
+    monkeypatch.setenv("LOCALAPPDATA", str(fresh_local))
+    stray_parent = tmp_path / "stray_parent"
+    stray_sub = stray_parent / "TNT弹道计算器"
+    stray_sub.mkdir(parents=True)
+    stray_exe = stray_sub / "TNT弹道计算器.exe"
+    stray_exe.write_bytes(b"")
+    (stray_parent / "profiles.json").write_text('{"self_team": "red"}', encoding="utf-8")
+    monkeypatch.setattr(sys, "executable", str(stray_exe))
+    assert AppConfig.load().self_team == "blue"  # ignored because parent has no legacy exe
+
+    # When parent DOES contain legacy single-file exe, one-time migration succeeds
+    (stray_parent / "TNT弹道计算器.exe").write_bytes(b"")
+    assert AppConfig.load().self_team == "red"
+

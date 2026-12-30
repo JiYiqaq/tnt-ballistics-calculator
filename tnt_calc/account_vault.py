@@ -19,9 +19,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .profiles import get_app_dir
+from .profiles import get_user_data_dir, resolve_user_data_file
 
-DEFAULT_ACCOUNT_VAULT_PATH = get_app_dir() / "automation_vault.json"
+DEFAULT_ACCOUNT_VAULT_PATH = get_user_data_dir() / "automation_vault.json"
 _DPAPI_PREFIX = "dpapi:"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
@@ -185,9 +185,9 @@ class AccountVault:
         accounts: Optional[List[ServerAccount]] = None,
         daily_ledger: Optional[Dict[str, Dict[str, int]]] = None,
         daily_signin_ledger: Optional[Dict[str, Dict[str, int]]] = None,
-        path: Path = DEFAULT_ACCOUNT_VAULT_PATH,
+        path: Optional[Path] = None,
     ) -> None:
-        self.path = path
+        self.path = Path(path) if path is not None else resolve_user_data_file("automation_vault.json")
         self.accounts: List[ServerAccount] = list(accounts or [])
         # { "YYYY-MM-DD": { "<server_id>:<username>": completed_count } }
         self.daily_ledger: Dict[str, Dict[str, int]] = dict(daily_ledger or {})
@@ -344,11 +344,12 @@ class AccountVault:
         self.path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: Path = DEFAULT_ACCOUNT_VAULT_PATH) -> "AccountVault":
-        if not path.exists():
-            return cls(accounts=[], daily_ledger={}, daily_signin_ledger={}, path=path)
+    def load(cls, path: Optional[Path] = None) -> "AccountVault":
+        target = Path(path) if path is not None else resolve_user_data_file("automation_vault.json")
+        if not target.exists():
+            return cls(accounts=[], daily_ledger={}, daily_signin_ledger={}, path=target)
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(target.read_text(encoding="utf-8"))
             accs = [
                 ServerAccount.from_dict(item)
                 for item in data.get("accounts", [])
@@ -368,6 +369,6 @@ class AccountVault:
                         signin_ledger[str(d_key)] = {
                             str(k): int(v) for k, v in entries.items() if isinstance(v, (int, float))
                         }
-            return cls(accounts=accs, daily_ledger=ledger, daily_signin_ledger=signin_ledger, path=path)
+            return cls(accounts=accs, daily_ledger=ledger, daily_signin_ledger=signin_ledger, path=target)
         except Exception:
-            return cls(accounts=[], daily_ledger={}, daily_signin_ledger={}, path=path)
+            return cls(accounts=[], daily_ledger={}, daily_signin_ledger={}, path=target)

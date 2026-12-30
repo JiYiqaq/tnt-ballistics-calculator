@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,12 +13,89 @@ from typing import Dict, List, Optional
 
 from .physics import PhysicsParams
 
+_USER_DATA_DIR_NAME = "TNTBallisticsCalculator"
 
-def get_app_dir() -> Path:
-    """Return writable directory beside the .exe (when frozen) or project root (from source)."""
+
+def get_exe_dir() -> Path:
+    """Return directory containing the `.exe` (when frozen) or project root (from source)."""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
+
+
+def get_app_dir() -> Path:
+    """Return writable runtime/log directory beside the `.exe` (or parent dir when dev-anchored).
+
+    Developer `--onedir` anchoring: when running frozen from a rebuilt subfolder such as
+    `dist/TNT弹道计算器/TNT弹道计算器.exe` whose parent directory contains `dev_unlimited.flag`,
+    anchor `get_app_dir()` to that parent directory (`dist/`) so developer accounts, configs,
+    unlimited-recording flag, and multi-GB training `battle_logs/` stay unified and safe across
+    PyInstaller rebuilds. End-user distributions never contain `dev_unlimited.flag`.
+    """
+    exe_dir = get_exe_dir()
+    if getattr(sys, "frozen", False):
+        if (exe_dir / "dev_unlimited.flag").is_file():
+            return exe_dir
+        parent = exe_dir.parent
+        if parent != exe_dir and (parent / "dev_unlimited.flag").is_file():
+            return parent
+    return exe_dir
+
+
+def get_user_data_dir() -> Path:
+    """Return persistent directory for lightweight user configs (`profiles.json`, vault, servers).
+
+    Resolution order:
+    1. Explicit `TNT_DATA_DIR` environment override (for isolated tests / custom setups).
+    2. Source-tree execution (non-frozen) -> `get_app_dir()` (keeps dev/pytest isolated from `%LOCALAPPDATA%`).
+    3. Developer local machine (`dev_unlimited.flag` in `get_app_dir()`) -> `get_app_dir()` (keeps all dev
+       configs alongside training `battle_logs/`).
+    4. Explicit portable override (`portable.flag` beside `.exe`) -> `get_exe_dir()`.
+    5. Standard frozen end-user installs -> `%LOCALAPPDATA%/TNTBallisticsCalculator` (Windows) so
+       upgrading to a newer release folder preserves encrypted accounts & settings automatically,
+       while bulky `battle_logs/` stays in `get_app_dir()` (never bloating C: drive).
+    """
+    env_dir = os.environ.get("TNT_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if not getattr(sys, "frozen", False):
+        return get_app_dir()
+    app_dir = get_app_dir()
+    if (app_dir / "dev_unlimited.flag").is_file():
+        return app_dir
+    exe_dir = get_exe_dir()
+    if (exe_dir / "portable.flag").is_file():
+        return exe_dir
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+        return base / _USER_DATA_DIR_NAME
+    return Path.home() / ".local" / "share" / _USER_DATA_DIR_NAME
+
+
+def resolve_user_data_file(filename: str) -> Path:
+    """Resolve persistent config path with one-time non-destructive migration from legacy exe dirs."""
+    target_dir = get_user_data_dir()
+    target = target_dir / filename
+    if target.is_file():
+        return target
+
+    exe_dir = get_exe_dir()
+    if target_dir.resolve() != exe_dir.resolve():
+        candidates: List[Path] = [exe_dir / filename]
+        # Support upgrading from legacy v2.15.0 single-file exe into a subfolder beside it
+        parent = exe_dir.parent
+        if parent != exe_dir and (parent / "TNT弹道计算器.exe").is_file():
+            candidates.append(parent / filename)
+        for legacy in candidates:
+            try:
+                if legacy.is_file() and legacy.stat().st_size > 0:
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(legacy, target)
+                    break
+            except OSError:
+                continue
+    return target
 
 
 def get_resource_path(relative: str) -> Path:
@@ -54,7 +132,7 @@ def is_dev_unlimited_recording() -> bool:
     return (get_app_dir() / "dev_unlimited.flag").is_file()
 
 
-DEFAULT_CONFIG_PATH = get_app_dir() / "profiles.json"
+DEFAULT_CONFIG_PATH = get_user_data_dir() / "profiles.json"
 
 
 @dataclass
@@ -266,7 +344,9 @@ class AppConfig:
                 return True
         return False
 
-    def save(self, path: Path = DEFAULT_CONFIG_PATH) -> None:
+    def save(self, path: Optional[Path] = None) -> None:
+        target = Path(path) if path is not None else resolve_user_data_file("profiles.json")
+        target.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "active_profile": self.active_profile,
             "always_on_top": self.always_on_top,
@@ -331,16 +411,17 @@ class AppConfig:
             "auto_concurrent_multi": self.auto_concurrent_multi,
             "profiles": [p.to_dict() for p in self.profiles],
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: Path = DEFAULT_CONFIG_PATH) -> "AppConfig":
+    def load(cls, path: Optional[Path] = None) -> "AppConfig":
+        target = Path(path) if path is not None else resolve_user_data_file("profiles.json")
         defaults = build_default_profiles()
-        if not path.exists():
+        if not target.exists():
             cfg = cls(profiles=defaults)
             return cfg
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(target.read_text(encoding="utf-8"))
             loaded = [ServerProfile.from_dict(item) for item in data.get("profiles", [])]
             # Ensure all built-in presets exist even if user file is older
             existing_names = {p.name for p in loaded}

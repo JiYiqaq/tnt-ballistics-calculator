@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 
 from ..account_vault import AccountVault
 from ..emulator_manager import EmulatorInstance
-from ..profiles import get_app_dir
+from ..profiles import get_app_dir, get_user_data_dir
 from ..server_registry import (
     EquipmentRule,
     ServerLoginLayout,
@@ -469,11 +469,12 @@ class ServerRegistryDialog(QDialog):
             return
         src = Path(path)
         sid = self.ed_id.text().strip() or "custom"
-        dst_dir = get_app_dir() / "automation_templates" / sid
+        data_dir = get_user_data_dir()
+        dst_dir = data_dir / "automation_templates" / sid
         dst_dir.mkdir(parents=True, exist_ok=True)
         dst = dst_dir / src.name
         shutil.copyfile(src, dst)
-        rel = str(dst.relative_to(get_app_dir())).replace("\\", "/")
+        rel = str(dst.relative_to(data_dir)).replace("\\", "/")
         key = f"custom_{src.stem}"
         self._custom_rules.append(
             EquipmentRule(key=key, label=src.stem, slot_category="equipment", enabled=True, template_relpath=rel)
