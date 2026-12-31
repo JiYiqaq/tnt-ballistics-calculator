@@ -580,6 +580,35 @@ pub fn show_main_window(app: AppHandle) {
 }
 
 #[tauri::command]
+pub fn main_win_minimize(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.minimize();
+    }
+}
+
+#[tauri::command]
+pub fn main_win_toggle_maximize(app: AppHandle) -> bool {
+    if let Some(win) = app.get_webview_window("main") {
+        let is_max = win.is_maximized().unwrap_or(false);
+        if is_max {
+            let _ = win.unmaximize();
+            return false;
+        } else {
+            let _ = win.maximize();
+            return true;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+pub fn main_win_close(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.close();
+    }
+}
+
+#[tauri::command]
 pub fn save_hud_position(state: State<'_, AppState>, x: i32, y: i32) {
     let mut cfg = state.config.lock().unwrap();
     cfg.hud_pos = Some([x, y]);

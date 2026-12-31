@@ -11,13 +11,14 @@
       {
         "label": "main",
         "title": "TNT 弹道计算器 · Pure Rust",
-        "width": 1180,
-        "height": 760,
-        "minWidth": 960,
-        "minHeight": 640,
+        "width": 1200,
+        "height": 776,
+        "minWidth": 980,
+        "minHeight": 650,
         "center": true,
         "resizable": true,
-        "decorations": true,
+        "decorations": false,
+        "shadow": true,
         "visible": true
       }
     ],

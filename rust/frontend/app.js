@@ -228,7 +228,7 @@
     const W = rect.width;
     const H = rect.height;
 
-    ctx.fillStyle = "#111318";
+    ctx.fillStyle = "#121621";
     ctx.fillRect(0, 0, W, H);
 
     const dx = Math.max(0.5, state.lastDx);
@@ -445,7 +445,7 @@
     state.lastStrategies = strategies || [];
     const tbody = $("tbody-strategies");
     if (state.lastStrategies.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-dim);">当前参数无可解弹道</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--ink-3);">当前参数无可解弹道</td></tr>`;
       return;
     }
     tbody.innerHTML = state.lastStrategies.map((s, idx) => {
@@ -541,18 +541,44 @@
     manualTimer = setTimeout(recalcManual, 35);
   }
 
+  function syncTitlebarLivePill() {
+    const pill = $("tb-live-pill");
+    const txt = $("tb-live-text");
+    if (!pill || !txt) return;
+    pill.classList.remove("show", "pvp");
+    if (state.pvpRunning) {
+      pill.classList.add("show", "pvp");
+      txt.textContent = "AI 对战运行中";
+    } else if (state.afkRunning) {
+      pill.classList.add("show");
+      txt.textContent = "日常挂机运行中";
+    } else if (state.liveRunning) {
+      pill.classList.add("show");
+      txt.textContent = "实时弹道识别中";
+    }
+  }
+
+  function syncSegmentedControl(groupId, val) {
+    const grp = $(groupId);
+    if (!grp) return;
+    grp.querySelectorAll(".seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.val === val);
+    });
+  }
+
   // ==================== Live Assist Event Handling ====================
   function applyLivePayload(p) {
     if (!p) return;
     state.liveRunning = !!p.running;
     const dot = $("nav-dot-assist");
     if (dot) dot.classList.toggle("on", state.liveRunning);
+    syncTitlebarLivePill();
     const btn = $("btn-live-toggle");
     if (state.liveRunning) {
-      btn.innerHTML = "停止实时识别 <kbd>F2</kbd>";
+      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 停止实时识别 <kbd>F2</kbd>`;
       btn.className = "btn btn-danger";
     } else {
-      btn.innerHTML = "开始实时识别 <kbd>F2</kbd>";
+      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 开始实时识别 <kbd>F2</kbd>`;
       btn.className = "btn btn-primary";
     }
 
@@ -734,14 +760,28 @@
     const pill = $("afk-quota-pill");
     const inpWrap = $("afk-matches-input-wrap");
 
+    const srv = state.servers.find((s) => s.server_id === $("afk-srv").value);
+    const acc = state.accounts.find((a) => a.account_id === $("afk-acc").value);
+    const defQ = srv ? srv.daily_match_quota : 15;
+    const q = acc ? serverQuota(srv, acc) : defQ;
+    const done = acc ? (acc.completed_today || 0) : 0;
+    const signStage = acc ? (acc.signin_stage_today || 0) : 0;
+
+    // Update Hero Quota Progress Bar
+    const fillEl = $("afk-quota-fill");
+    const progTxt = $("afk-hero-progress");
+    if (fillEl && progTxt) {
+      const pct = q > 0 ? Math.min(100, Math.round((done / q) * 100)) : 0;
+      fillEl.style.width = `${pct}%`;
+      fillEl.classList.toggle("full", q > 0 && done >= q);
+      const who = acc ? `${acc.username} · ` : (srv ? `${srv.name} · ` : "");
+      progTxt.textContent = `${who}今日进度 ${done} / ${q} 局 · 签到 ${signStage}/2`;
+    }
+
     if (respectQuota && !isContinue) {
       lbl.textContent = "配额局数";
-      const srv = state.servers.find((s) => s.server_id === $("afk-srv").value);
-      const acc = state.accounts.find((a) => a.account_id === $("afk-acc").value);
-      const defQ = srv ? srv.daily_match_quota : 15;
       if (acc && srv) {
         const rem = accountRemaining(srv, acc);
-        const q = serverQuota(srv, acc);
         pill.textContent = rem > 0 ? `剩 ${rem} 局 (按配额)` : `今日已满 (${q}局)`;
       } else {
         pill.textContent = `共 ${defQ} 局 (按配额)`;
@@ -775,6 +815,7 @@
       const el = $(id);
       if (el) el.disabled = locked;
     });
+    document.querySelectorAll("#seg-pvp-tactic .seg-btn").forEach((b) => { b.disabled = locked; });
   }
 
   function setAfkControlsLocked(locked) {
@@ -789,6 +830,7 @@
       const el = $(id);
       if (el) el.disabled = locked;
     });
+    document.querySelectorAll("#seg-afk-action .seg-btn").forEach((b) => { b.disabled = locked; });
     syncAfkStrategyInputs();
   }
 
@@ -797,10 +839,13 @@
     state.pvpRunning = !!running;
     const dot = $("nav-dot-pvp");
     if (dot) dot.classList.toggle("on", state.pvpRunning);
+    syncTitlebarLivePill();
     setPvpControlsLocked(state.pvpRunning);
     const btn = $("btn-pvp-toggle");
-    btn.innerHTML = running ? "急停 AI 对战 <kbd>F4</kbd>" : "一键全自动 AI 对战 <kbd>F4</kbd>";
-    btn.className = running ? "btn btn-primary btn-lg" : "btn btn-danger btn-lg";
+    btn.innerHTML = running
+      ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 急停 AI 对战 <kbd>F4</kbd>`
+      : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 一键全自动 AI 对战 <kbd>F4</kbd>`;
+    btn.className = running ? "btn btn-primary btn-hero" : "btn btn-danger btn-hero";
 
     if (st) {
       const lbl = $("pvp-state-label");
@@ -809,15 +854,10 @@
       if (st.detail) $("pvp-detail").textContent = st.detail;
       $("pvp-m-time").textContent = fmtTime(st.elapsed_secs);
 
-      const hitPart = (st.ballistic_evaluated || 0) > 0
-        ? `（命中 ${st.ballistic_hits || 0}/${st.ballistic_evaluated}）`
-        : "";
-      const flightPart = (st.flight_escapes || 0) > 0
-        ? ` · 飞行换位 ${st.flight_escapes}`
-        : "";
-      const pwrPart = st.last_power_mark != null ? `${st.last_power_mark.toFixed(1)}` : "--";
-      $("pvp-counters").textContent =
-        `已完成 ${st.matches_completed || 0} 局 · 真弹道强攻 ${st.ballistic_shots || 0} 次${hitPart}${flightPart} · 关弹窗 ${st.popups_dismissed || 0} · 最近实测红标力度 ${pwrPart}`;
+      $("pvp-k-matches").textContent = String(st.matches_completed || 0);
+      $("pvp-k-shots").textContent = String(st.ballistic_shots || 0);
+      $("pvp-k-hits").textContent = `${st.ballistic_hits || 0} / ${st.ballistic_evaluated || 0}`;
+      $("pvp-k-pwr").textContent = st.last_power_mark != null ? st.last_power_mark.toFixed(1) : "--";
     } else if (!running) {
       $("pvp-state-label").textContent = "待命中";
       $("pvp-state-label").className = "monitor-state";
@@ -831,10 +871,13 @@
     state.afkRunning = !!running;
     const dot = $("nav-dot-afk");
     if (dot) dot.classList.toggle("on", state.afkRunning);
+    syncTitlebarLivePill();
     setAfkControlsLocked(state.afkRunning);
     const btn = $("btn-afk-toggle");
-    btn.innerHTML = running ? "急停挂机 <kbd>F4</kbd>" : "一键全自动挂机 <kbd>F4</kbd>";
-    btn.className = running ? "btn btn-danger btn-lg" : "btn btn-primary btn-lg";
+    btn.innerHTML = running
+      ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 急停挂机 <kbd>F4</kbd>`
+      : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 一键全自动挂机 <kbd>F4</kbd>`;
+    btn.className = running ? "btn btn-danger btn-hero" : "btn btn-primary btn-hero";
 
     if (st) {
       const lbl = $("afk-state-label");
@@ -843,10 +886,11 @@
       if (st.detail) $("afk-detail").textContent = st.detail;
       $("afk-m-time").textContent = fmtTime(st.elapsed_secs);
 
-      const passPart = (st.pass_turns || 0) > 0 ? ` · PASS跳过 ${st.pass_turns}` : "";
-      const pwrPart = st.last_power_mark != null ? `${st.last_power_mark.toFixed(1)}` : "--";
-      $("afk-counters").textContent =
-        `已完成 ${st.matches_completed || 0} 局 · 神枪手 ${st.sniper_shots || 0} · 冷却自伤 ${st.self_shots || 0}${passPart} · 关弹窗 ${st.popups_dismissed || 0} · 自伤力度 ${pwrPart}`;
+      $("afk-k-matches").textContent = String(st.matches_completed || 0);
+      $("afk-k-sniper").textContent = String(st.sniper_shots || 0);
+      const passN = st.pass_turns || 0;
+      $("afk-k-self").textContent = passN > 0 ? `${st.self_shots || 0} / ${passN}` : String(st.self_shots || 0);
+      $("afk-k-pwr").textContent = st.last_power_mark != null ? st.last_power_mark.toFixed(1) : "--";
     } else if (!running) {
       $("afk-state-label").textContent = "已停止";
       $("afk-state-label").className = "monitor-state";
@@ -918,7 +962,7 @@
   function renderAccountsTable() {
     const tbody = $("tbody-accounts");
     if (state.accounts.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-dim);">尚未保存账号，请在下方表单添加</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--ink-3);">尚未保存账号，请在下方表单添加</td></tr>`;
       return;
     }
     tbody.innerHTML = state.accounts.map((a) => {
@@ -1044,7 +1088,7 @@
   function renderBatchTable() {
     const tbody = $("tbody-batch");
     if (state.batchJobs.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-dim);">队列为空，可点击上方快捷导入或下方逐条添加</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--ink-3);">队列为空，可点击上方快捷导入或下方逐条添加</td></tr>`;
       updateQueueBadge();
       return;
     }
@@ -1109,6 +1153,7 @@
     $("pvp-watchdog").checked = !!cfg.pvp_watchdog;
     $("pvp-post-action").value = cfg.pvp_post_action || "none";
     $("pvp-tactic").value = cfg.pvp_tactic || "smart_siege";
+    syncSegmentedControl("seg-pvp-tactic", $("pvp-tactic").value);
     $("pvp-slope-walk").checked = !!cfg.pvp_allow_slope_walk;
     $("pvp-flight").checked = !!cfg.pvp_allow_flight_escape;
     $("pvp-props").checked = !!cfg.pvp_use_props;
@@ -1128,6 +1173,7 @@
     $("afk-post-action").value = cfg.auto_post_action || "none";
     $("afk-use-sniper").checked = !!cfg.farm_use_sniper;
     $("afk-turn-action").value = cfg.farm_afk_turn_action || "self_damage";
+    syncSegmentedControl("seg-afk-action", $("afk-turn-action").value);
     $("afk-buff-taps").value = cfg.farm_self_buff_taps ?? 2;
     $("afk-hold-ms").value = cfg.farm_self_fire_hold_ms ?? 65;
     $("afk-move-ms").value = cfg.farm_self_move_ms ?? 240;
@@ -1153,7 +1199,35 @@
     showToast(`已扫描模拟器实例: ${state.emulators.length} 个`);
   }
 
-  // ==================== Event Bindings ====================
+  // ==================== Custom Titlebar & Event Bindings ====================
+  ["btn-win-min", "btn-win-max", "btn-win-close"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("mousedown", (e) => e.stopPropagation());
+  });
+  $("btn-win-min")?.addEventListener("click", () => invoke("main_win_minimize"));
+  $("btn-win-max")?.addEventListener("click", () => invoke("main_win_toggle_maximize"));
+  $("btn-win-close")?.addEventListener("click", () => invoke("main_win_close"));
+  $("custom-titlebar")?.addEventListener("dblclick", (e) => {
+    if (!e.target.closest("button")) invoke("main_win_toggle_maximize");
+  });
+
+  // Segmented pill bindings for PvP tactic & AFK turn strategy
+  document.querySelectorAll("#seg-pvp-tactic .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (state.pvpRunning) return;
+      $("pvp-tactic").value = b.dataset.val;
+      syncSegmentedControl("seg-pvp-tactic", b.dataset.val);
+    });
+  });
+  document.querySelectorAll("#seg-afk-action .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (state.afkRunning) return;
+      $("afk-turn-action").value = b.dataset.val;
+      syncSegmentedControl("seg-afk-action", b.dataset.val);
+      syncAfkStrategyInputs();
+    });
+  });
+
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const tab = btn.dataset.tab;

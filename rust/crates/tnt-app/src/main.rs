@@ -49,6 +49,10 @@ fn main() {
         .setup(move |app| {
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_always_on_top(init_always_on_top);
+                #[cfg(windows)]
+                if let Ok(h) = main_win.hwnd() {
+                    overlay_win32::apply_fluent_main_window_styles(h.0 as isize);
+                }
             }
             let gs = app.global_shortcut();
             for sc in [f2, f3, f4, f6] {
@@ -94,6 +98,9 @@ fn main() {
             commands::discover_game_windows,
             commands::toggle_mini_hud,
             commands::show_main_window,
+            commands::main_win_minimize,
+            commands::main_win_toggle_maximize,
+            commands::main_win_close,
             commands::save_hud_position,
             commands::open_region_picker,
             commands::get_picker_capture,

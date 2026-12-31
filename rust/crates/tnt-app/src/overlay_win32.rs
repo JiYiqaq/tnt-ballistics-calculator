@@ -122,6 +122,36 @@ pub fn virtual_screen_rect() -> VirtualScreenRect {
     }
 }
 
+/// Apply native Windows 11 rounded corners (`DWMWCP_ROUND`) and subtle DWM frame shadow
+/// to the frameless main window (safely ignored on Windows 10 where the attribute is absent).
+pub fn apply_fluent_main_window_styles(hwnd_raw: isize) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        };
+
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let pref = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &pref as *const _ as *const std::ffi::c_void,
+                std::mem::size_of_val(&pref) as u32,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+    }
+}
+
 /// Open a local directory in Windows Explorer cleanly.
 pub fn open_directory_in_explorer(dir: &Path) -> bool {
     #[cfg(windows)]
