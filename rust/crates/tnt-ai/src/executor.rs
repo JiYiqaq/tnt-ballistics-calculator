@@ -666,7 +666,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         let prop_label = |kind: &str| -> (&'static str, &'static str) {
             match kind {
                 "extra_shots" => ("+2连发", "激活 +2 连发"),
-                "damage_boost" => ("+43%增伤", "叠加 +43% 增伤"),
+                "damage_boost" => ("增伤", "叠加增伤"),
                 "trident" => ("×3三叉", "激活 ×3 三叉戟"),
                 _ => ("道具", "激活道具"),
             }

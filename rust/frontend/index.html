@@ -19,7 +19,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">TNT 弹道</span>
-          <span id="lbl-version" class="brand-ver">v0.1.9</span>
+          <span id="lbl-version" class="brand-ver">v0.1.10</span>
         </div>
       </div>
 
@@ -306,7 +306,7 @@
                 <div class="chk-stack">
                   <label class="chk bold"><input id="pvp-slope-walk" type="checkbox" checked /> 武器允许角度受限或被挡时，自动左右走位找斜坡拓展角度</label>
                   <label class="chk bold"><input id="pvp-flight" type="checkbox" checked /> 遇不可破坏障碍/死角卡位时，自动用【飞行】安全换位（1回合冷却）</label>
-                  <label class="chk bold"><input id="pvp-props" type="checkbox" checked /> 直击优先双 +43% 增伤，被掩体挡住自动切换 +2 / 双 +2 破掩体</label>
+                  <label class="chk bold"><input id="pvp-props" type="checkbox" checked /> 直击优先双增伤，被掩体挡住自动切换 +2 / 双 +2 破掩体</label>
                   <label class="chk bold"><input id="pvp-ult" type="checkbox" checked /> 怒气满自动释放大招（有障碍物先用 22 打通，无障再放）</label>
                   <label class="chk"><input id="pvp-ult-pierce" type="checkbox" /> 当前武器大招可穿墙/无视地形（怒气满遇障碍也直接放大招）</label>
                 </div>
@@ -405,7 +405,7 @@
                   <label class="chk bold"><input id="afk-use-sniper" type="checkbox" checked /> 用神枪手</label>
                   <span class="lbl" style="margin-left:4px;">回合策略</span>
                   <select id="afk-turn-action" style="flex:1;">
-                    <option value="self_damage">增伤自杀（血杯 +43% 扣血）</option>
+                    <option value="self_damage">增伤自杀（血杯增伤扣血）</option>
                     <option value="dig_bury">2+3 技能挖坑自埋（+2 + ×3 砸脚下）</option>
                     <option value="pass_turn">直接按 PASS 跳过回合</option>
                   </select>
@@ -414,7 +414,7 @@
                 <div class="field-inline" style="margin-bottom:8px;">
                   <span class="lbl">增伤</span>
                   <div class="unit-input">
-                    <input id="afk-buff-taps" type="number" min="1" max="3" value="2" title="冷却回合点击第1格(+43%)增伤技能次数" />
+                    <input id="afk-buff-taps" type="number" min="1" max="3" value="2" title="冷却回合点击第1格增伤技能次数" />
                     <span>次</span>
                   </div>
                   <span class="lbl">按住</span>
