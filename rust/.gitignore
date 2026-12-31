@@ -1,0 +1,16 @@
+# Rust / Cargo build outputs
+/target/
+/dist/
+/release/
+**/*.rs.bk
+*.exe
+*.pdb
+
+# Isolated local runtime data & golden parity test cache (never touch Python data)
+/.local_data/
+/golden_cache/
+
+# Optional web/Tauri frontend outputs
+/frontend/node_modules/
+/frontend/dist/
+/crates/tnt-app/gen/

@@ -27,3 +27,14 @@ apk_analysis/
 Thumbs.db
 .vscode/
 .agents/
+
+# Isolated pure-Rust migration workspace artifacts & local runtime data
+rust/target/
+rust/dist/
+rust/release/
+rust/.local_data/
+rust/golden_cache/
+rust/frontend/node_modules/
+rust/frontend/dist/
+rust/**/*.exe
+rust/**/*.pdb
