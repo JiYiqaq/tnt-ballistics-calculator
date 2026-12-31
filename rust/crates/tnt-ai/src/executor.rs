@@ -1,0 +1,2593 @@
+//! Complete real-ballistic AI turn executor (`BallisticTurnExecutor`) with pure-touch
+//! visual servoing, reverse-facing (`反身倒挂`), slope repositioning, TNT flight escape,
+//! obstacle-aware burst props + Ultimate, and zero-latency post-shot evaluation.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tnt_core::physics::{solve_force_for_angle, PhysicsParams, ShotBranch, ShotSolution};
+use tnt_platform::adb_driver::AdbDriver;
+use tnt_platform::frame::RgbFrame;
+use tnt_vision::{
+    apply_inworld_hp_fusion, check_trajectory_obstruction, detect_battle_chat_open,
+    detect_battle_info_rows, detect_inworld_hp_bars_both, FrameDetection, InWorldHpBar,
+    ObstructionResult,
+};
+
+use crate::dial_ocr::{read_angle_dial_state, AngleDialState};
+use crate::hud_battle::{
+    classify_skill_bar_slots, detect_flight_skill_ready, detect_ultimate_ready,
+    read_inworld_stamina_ratio, SkillSlotState,
+};
+use crate::memory::{
+    compute_minimap_fingerprint, evaluate_previous_shot, measure_solid_ratio_at_norm,
+    minimap_point_to_norm, plan_flight_escape, read_enemy_hp_ratio_with_source, BattleMemoryStore,
+    BlockedAngleBand, FlightEscapePlan, IndestructibleZone, MatchMemory, ShotOutcomeSnapshot,
+};
+use crate::planner::{
+    best_range_angle_in_sector, estimate_slope_reposition_direction, is_direction_walk_safe,
+    plan_ballistic_turn, plan_reverse_ballistic_turn, resolve_allowed_angle_bounds,
+    resolve_forward_angle_bounds, BallisticShotPlan, BallisticTurnConfig, PlanOptions,
+};
+use crate::power_bar::{estimate_power_bar_state, PowerChargeCalibrator};
+use crate::{
+    BTN_ANGLE_DOWN, BTN_ANGLE_UP, BTN_BATTLE_INFO_TOGGLE, BTN_CHAT_TOGGLE, BTN_FACE_LEFT,
+    BTN_FACE_RIGHT, BTN_FIRE, BTN_FLIGHT_SKILL, BTN_ULTIMATE_RAGE,
+};
+
+#[inline]
+fn round_n(v: f64, decimals: i32) -> f64 {
+    let f = 10.0f64.powi(decimals);
+    (v * f).round() / f
+}
+
+/// Abstract touch + frame-capture device (implemented by `AdbDriver` and test mocks).
+pub trait BattleDevice {
+    fn capture_frame(&mut self) -> Option<RgbFrame>;
+    fn tap_norm(&mut self, rx: f64, ry: f64) -> (bool, (i32, i32));
+    fn touch_hold_norm(&mut self, rx: f64, ry: f64, duration_ms: i32) -> (bool, (i32, i32));
+}
+
+impl BattleDevice for AdbDriver {
+    fn capture_frame(&mut self) -> Option<RgbFrame> {
+        AdbDriver::capture_frame(self)
+    }
+
+    fn tap_norm(&mut self, rx: f64, ry: f64) -> (bool, (i32, i32)) {
+        AdbDriver::tap_norm(self, rx, ry)
+    }
+
+    fn touch_hold_norm(&mut self, rx: f64, ry: f64, duration_ms: i32) -> (bool, (i32, i32)) {
+        AdbDriver::touch_hold_norm(self, rx, ry, duration_ms)
+    }
+}
+
+/// Telemetry summary returned after executing one ballistic turn.
+#[derive(Debug, Clone, Default)]
+pub struct BallisticShotReport {
+    pub fired: bool,
+    pub dx: Option<f64>,
+    pub dy: Option<f64>,
+    pub wind_eff: f64,
+    pub planned_angle_deg: Option<i32>,
+    pub achieved_angle_deg: Option<f64>,
+    pub planned_force: Option<f64>,
+    pub held_fire_ms: i32,
+    pub actual_power_mark: Option<f64>,
+    pub props_used: Vec<String>,
+    pub ultimate_used: bool,
+    pub flight_used: bool,
+    pub reverse_facing: bool,
+    pub prev_shot_outcome: String,
+    pub repositioned_dir: Option<String>,
+    pub stamina_ratio: Option<f64>,
+    pub reason: String,
+    pub telemetry: Value,
+    pub start_frame: Option<RgbFrame>,
+    pub pre_fire_frame: Option<RgbFrame>,
+    pub post_shot_frame: Option<RgbFrame>,
+}
+
+type LogCallback<'a> = Box<dyn FnMut(&str) + 'a>;
+type StateCallback<'a> = Box<dyn FnMut(&str, &str, &str) + 'a>;
+type FrameCallback<'a> = Box<dyn FnMut(&RgbFrame, Option<(f64, f64)>) + 'a>;
+type AnalyzeCallback<'a> = Box<dyn FnMut(&RgbFrame) -> FrameDetection + 'a>;
+
+/// Executes one complete real-ballistic AI attack turn via pure-touch ADB visual servoing.
+pub struct BallisticTurnExecutor<'a, D: BattleDevice> {
+    pub driver: &'a mut D,
+    pub params: PhysicsParams,
+    pub calibrator: &'a mut PowerChargeCalibrator,
+    pub cfg: BallisticTurnConfig,
+    pub observed_weapon_span_deg: Option<f64>,
+    stop_flag: Option<Arc<AtomicBool>>,
+    on_log: Option<LogCallback<'a>>,
+    on_state: Option<StateCallback<'a>>,
+    on_frame: Option<FrameCallback<'a>>,
+    analyze_fn: Option<AnalyzeCallback<'a>>,
+    memory_store: Option<&'a BattleMemoryStore>,
+    ms_per_deg: f64,
+    last_self_hp_bar: Option<InWorldHpBar>,
+}
+
+impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
+    pub fn new(
+        driver: &'a mut D,
+        params: PhysicsParams,
+        calibrator: &'a mut PowerChargeCalibrator,
+        cfg: BallisticTurnConfig,
+    ) -> Self {
+        let ms_per_deg = cfg.angle_hold_ms_per_deg;
+        let obs_span = cfg.known_weapon_span_deg;
+        Self {
+            driver,
+            params,
+            calibrator,
+            cfg,
+            observed_weapon_span_deg: obs_span,
+            stop_flag: None,
+            on_log: None,
+            on_state: None,
+            on_frame: None,
+            analyze_fn: None,
+            memory_store: None,
+            ms_per_deg,
+            last_self_hp_bar: None,
+        }
+    }
+
+    pub fn with_stop_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.stop_flag = Some(flag);
+        self
+    }
+
+    pub fn with_memory_store(mut self, store: &'a BattleMemoryStore) -> Self {
+        self.memory_store = Some(store);
+        self
+    }
+
+    pub fn with_on_log<F: FnMut(&str) + 'a>(mut self, f: F) -> Self {
+        self.on_log = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_on_state<F: FnMut(&str, &str, &str) + 'a>(mut self, f: F) -> Self {
+        self.on_state = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_on_frame<F: FnMut(&RgbFrame, Option<(f64, f64)>) + 'a>(mut self, f: F) -> Self {
+        self.on_frame = Some(Box::new(f));
+        self
+    }
+
+    pub fn with_analyze_fn<F: FnMut(&RgbFrame) -> FrameDetection + 'a>(mut self, f: F) -> Self {
+        self.analyze_fn = Some(Box::new(f));
+        self
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    fn log(&mut self, msg: &str) {
+        if let Some(ref mut cb) = self.on_log {
+            cb(msg);
+        }
+    }
+
+    fn set_state(&mut self, code: &str, label: &str, detail: &str) {
+        if let Some(ref mut cb) = self.on_state {
+            cb(code, label, detail);
+        }
+    }
+
+    fn sleep_check(&self, sec: f64) -> bool {
+        if sec <= 0.0 {
+            return !self.is_stopped();
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(sec);
+        while Instant::now() < deadline {
+            if self.is_stopped() {
+                return false;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(rem.min(Duration::from_millis(20)));
+        }
+        !self.is_stopped()
+    }
+
+    fn grab(&mut self, target: Option<(f64, f64)>) -> Option<RgbFrame> {
+        let f = self.driver.capture_frame();
+        if let (Some(ref frame), Some(ref mut cb)) = (&f, &mut self.on_frame) {
+            cb(frame, target);
+        }
+        f
+    }
+
+    fn enrich_detection(
+        &mut self,
+        frame: &RgbFrame,
+        mut det: FrameDetection,
+        match_team: &str,
+    ) -> FrameDetection {
+        let (iw_blue, iw_red) = detect_inworld_hp_bars_both(frame, None, None, false, false);
+        self.last_self_hp_bar = if match_team == "blue" {
+            iw_blue.clone()
+        } else {
+            iw_red.clone()
+        };
+        apply_inworld_hp_fusion(
+            &mut det,
+            iw_blue.as_ref(),
+            iw_red.as_ref(),
+            match_team,
+            0,
+            self.params.units_per_screen,
+            None,
+        );
+        det
+    }
+
+    fn rescue_missing_enemy_geometry(
+        &mut self,
+        mut frame: RgbFrame,
+        det: FrameDetection,
+        match_team: &str,
+    ) -> (RgbFrame, FrameDetection) {
+        if det.dx.is_some()
+            && det.dy.is_some()
+            && det.facing.is_some_and(|f| f == -1 || f == 1)
+        {
+            return (frame, det);
+        }
+
+        let enemy_team = if match_team == "red" { "blue" } else { "red" };
+        let mut rows = detect_battle_info_rows(&frame);
+        if rows.is_empty() {
+            self.driver
+                .tap_norm(BTN_BATTLE_INFO_TOGGLE.0, BTN_BATTLE_INFO_TOGGLE.1);
+            if !self.sleep_check(0.55) {
+                return (frame, det);
+            }
+            if let Some(f2) = self.grab(None) {
+                frame = f2;
+                rows = detect_battle_info_rows(&frame);
+            }
+        }
+
+        let mut enemy_rows: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|&(i, r)| i > 0 && r.team == enemy_team && r.hp_green_frac > 0.008)
+            .map(|(_, r)| r.clone())
+            .collect();
+        if enemy_rows.is_empty() {
+            enemy_rows = rows
+                .iter()
+                .enumerate()
+                .filter(|&(i, r)| i > 0 && r.team == enemy_team)
+                .map(|(_, r)| r.clone())
+                .collect();
+        }
+        if let Some(er) = enemy_rows.first() {
+            if self.analyze_fn.is_some() {
+                self.log("小地图敌方点暂缺，点击右上战斗信息敌方行辅助定位...");
+                self.driver.tap_norm(er.tap_rx, er.ry);
+                if self.sleep_check(0.65) {
+                    if let Some(f_pan) = self.grab(None) {
+                        let raw_det = (self.analyze_fn.as_mut().unwrap())(&f_pan);
+                        let det_pan = self.enrich_detection(&f_pan, raw_det, match_team);
+                        if det_pan.dx.is_some() && det_pan.dy.is_some() {
+                            if let Some(first_row) = rows.first() {
+                                self.driver.tap_norm(first_row.tap_rx, first_row.ry);
+                                let _ = self.sleep_check(0.45);
+                            }
+                            let f_back = self.grab(None).unwrap_or(f_pan);
+                            return (f_back, det_pan);
+                        }
+                    }
+                }
+            }
+        }
+        (frame, det)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_needed_slope_angle_delta(
+        &self,
+        dx: f64,
+        dy: f64,
+        wind_eff: f64,
+        dial: &AngleDialState,
+        det: &FrameDetection,
+        cur_plan: Option<&BallisticShotPlan>,
+        indestructible_zones: &[IndestructibleZone],
+        blocked_angle_bands: &[BlockedAngleBand],
+        facing_sign: Option<i32>,
+    ) -> f64 {
+        if cur_plan.is_some_and(|p| !p.is_dig_shot) {
+            return 0.0;
+        }
+        let (a_lo, a_hi) = resolve_allowed_angle_bounds(dial, self.observed_weapon_span_deg);
+        let hypo_dial = AngleDialState {
+            facing: dial.facing.clone(),
+            angle_deg: dial.angle_deg,
+            sector_min_deg: Some((a_lo - 30).max(-36) as f64),
+            sector_max_deg: Some((a_hi + 30).min(86) as f64),
+            confidence: 1.0,
+        };
+        let opts = PlanOptions {
+            det: Some(det),
+            trident_max_dx: self.cfg.trident_max_dx,
+            tactic_style: &self.cfg.tactic_style,
+            known_weapon_span_deg: self.observed_weapon_span_deg,
+            thick_obstacle_units: self.cfg.thick_obstacle_units,
+            indestructible_zones,
+            blocked_angle_bands,
+            facing_sign,
+            angle_bounds_override: None,
+        };
+        if let Some(hypo_plan) = plan_ballistic_turn(dx, dy, wind_eff, &hypo_dial, &self.params, &opts) {
+            let unlocks_from_unreachable = cur_plan.is_none();
+            let unlocks_clean = !hypo_plan.is_dig_shot;
+            let escapes_indestructible = cur_plan.is_some_and(|p| p.indestructible_blocked)
+                && !hypo_plan.indestructible_blocked;
+            let cur_roof_stuck = cur_plan.is_some_and(|p| {
+                (p.obstruction.ceiling_blocked || p.obstruction.out_of_bounds)
+                    && !hypo_plan.obstruction.ceiling_blocked
+                    && !hypo_plan.obstruction.out_of_bounds
+            });
+            let major_thinning = cur_plan.is_some_and(|p| {
+                p.obstacle_thickness_units >= 1.25
+                    && hypo_plan.obstacle_thickness_units
+                        <= (p.obstacle_thickness_units * 0.55).max(0.55)
+                    && (p.obstacle_thickness_units - hypo_plan.obstacle_thickness_units) >= 0.85
+            });
+            if unlocks_from_unreachable
+                || unlocks_clean
+                || escapes_indestructible
+                || cur_roof_stuck
+                || major_thinning
+            {
+                if hypo_plan.target_angle_deg > a_hi {
+                    return (hypo_plan.target_angle_deg - a_hi) as f64;
+                }
+                if hypo_plan.target_angle_deg < a_lo {
+                    return (hypo_plan.target_angle_deg - a_lo) as f64;
+                }
+            }
+        }
+        if cur_plan.is_none() {
+            if let Some((phys_ang, _)) = best_range_angle_in_sector(
+                dx,
+                dy,
+                wind_eff,
+                (a_lo - 35).max(-36),
+                (a_hi + 35).min(86),
+                &self.params,
+                98.5,
+            ) {
+                if phys_ang < a_lo {
+                    return (phys_ang - a_lo).max(-24) as f64;
+                }
+                if phys_ang > a_hi {
+                    return (phys_ang - a_hi).min(24) as f64;
+                }
+                return 0.0;
+            }
+            return if dy >= -1.2 { 16.0 } else { -16.0 };
+        }
+        0.0
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn maybe_reposition_on_slope(
+        &mut self,
+        mut frame: RgbFrame,
+        mut det: FrameDetection,
+        mut dial: AngleDialState,
+        mut plan: Option<BallisticShotPlan>,
+        mut dx: f64,
+        mut dy: f64,
+        mut wind_eff: f64,
+        mut req_facing_sign: i32,
+        req_facing: &str,
+        match_team: &str,
+        indestructible_zones: &[IndestructibleZone],
+        blocked_angle_bands: &[BlockedAngleBand],
+    ) -> (
+        RgbFrame,
+        FrameDetection,
+        AngleDialState,
+        Option<BallisticShotPlan>,
+        f64,
+        f64,
+        f64,
+        Option<String>,
+    ) {
+        if !self.cfg.allow_slope_walk {
+            return (frame, det, dial, plan, dx, dy, wind_eff, None);
+        }
+
+        let need_delta = self.compute_needed_slope_angle_delta(
+            dx,
+            dy,
+            wind_eff,
+            &dial,
+            &det,
+            plan.as_ref(),
+            indestructible_zones,
+            blocked_angle_bands,
+            Some(req_facing_sign),
+        );
+        if need_delta.abs() < 1.5 {
+            return (frame, det, dial, plan, dx, dy, wind_eff, None);
+        }
+
+        let slots_pre = classify_skill_bar_slots(&frame);
+        if !slots_pre
+            .iter()
+            .any(|s| (s.kind == "extra_shots" || s.kind == "damage_boost") && s.available)
+        {
+            return (frame, det, dial, plan, dx, dy, wind_eff, None);
+        }
+        if let Some(stam) = read_inworld_stamina_ratio(&frame, self.last_self_hp_bar.as_ref()) {
+            if stam < 0.55 {
+                return (frame, det, dial, plan, dx, dy, wind_eff, None);
+            }
+        }
+
+        let cur_slope_hint = if let Some(s_min) = dial.sector_min_deg.filter(|&v| v >= 50.0) {
+            Some(s_min - 42.0)
+        } else {
+            dial.sector_max_deg
+                .filter(|&v| v <= 42.0)
+                .map(|s_max| s_max - 52.0)
+        };
+
+        let Some(mut walk_dir) =
+            estimate_slope_reposition_direction(&det, req_facing_sign, need_delta, cur_slope_hint)
+        else {
+            return (frame, det, dial, plan, dx, dy, wind_eff, None);
+        };
+
+        let mut moved_dir: Option<String> = None;
+        let mut reversed_once = false;
+        let mut reversing_this_step = false;
+        let mut max_steps = if plan
+            .as_ref()
+            .is_some_and(|p| p.obstruction.ceiling_blocked || p.obstruction.out_of_bounds)
+        {
+            3
+        } else {
+            2
+        };
+        let mut step_idx = 0usize;
+
+        while step_idx < max_steps {
+            if self.is_stopped() {
+                break;
+            }
+            let mut base_ms = if step_idx == 0 {
+                self.cfg.slope_walk_ms
+            } else {
+                (self.cfg.slope_walk_ms as f64 * 0.85) as i32
+            };
+            if reversing_this_step {
+                base_ms = (self.cfg.slope_walk_ms as f64 * 1.35).round() as i32;
+                reversing_this_step = false;
+            }
+            let hold_ms = base_ms.clamp(180, 520);
+            let btn_walk = if walk_dir == "right" {
+                BTN_FACE_RIGHT
+            } else {
+                BTN_FACE_LEFT
+            };
+            let dir_cn = if walk_dir == "right" { "右▶" } else { "左◀" };
+            let (old_lo, old_hi) = resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg);
+            self.set_state(
+                "BALLISTIC_SLOPE",
+                &format!("斜坡走位破角 ({dir_cn} {hold_ms}ms)"),
+                &format!("当前武器扇区 [{old_lo}°..{old_hi}°] 受限，借地形斜坡拓展仰俯角"),
+            );
+            self.log(&format!(
+                "📐 当前武器角度范围 [{old_lo}°..{old_hi}°] 受限（需{need_delta:+.0}°），向{dir_cn}走位 {hold_ms}ms 借斜坡调角..."
+            ));
+            self.driver.touch_hold_norm(btn_walk.0, btn_walk.1, hold_ms);
+            moved_dir = Some(walk_dir.to_string());
+            if !self.sleep_check((self.cfg.step_delay_s * 0.85).max(0.16)) {
+                break;
+            }
+
+            if walk_dir != req_facing {
+                let btn_face = if req_facing == "right" {
+                    BTN_FACE_RIGHT
+                } else {
+                    BTN_FACE_LEFT
+                };
+                self.driver.touch_hold_norm(
+                    btn_face.0,
+                    btn_face.1,
+                    self.cfg.turn_nudge_ms.max(55),
+                );
+                if !self.sleep_check((self.cfg.step_delay_s * 0.7).max(0.14)) {
+                    break;
+                }
+            }
+
+            let Some(f_new) = self.grab(None) else {
+                break;
+            };
+            frame = f_new;
+            if self.analyze_fn.is_some() {
+                let raw_d = (self.analyze_fn.as_mut().unwrap())(&frame);
+                det = self.enrich_detection(&frame, raw_d, match_team);
+                if let Some(d_dx) = det.dx.filter(|&v| v > 0.05) {
+                    dx = d_dx;
+                }
+                if let Some(d_dy) = det.dy {
+                    dy = d_dy;
+                }
+                if let Some(f) = det.facing.filter(|&v| v == -1 || v == 1) {
+                    req_facing_sign = f;
+                }
+                let w_dir = det.wind_dir.filter(|&v| (-1..=1).contains(&v)).unwrap_or(0);
+                let w_mag = det.wind_mag.unwrap_or(0.0);
+                wind_eff = round_n(w_dir as f64 * w_mag * req_facing_sign as f64, 2);
+            }
+
+            let d_new = read_angle_dial_state(&frame);
+            if d_new.facing.is_some() || d_new.angle_deg.is_some() {
+                dial = d_new;
+                if let (Some(lo), Some(hi)) = (dial.sector_min_deg, dial.sector_max_deg) {
+                    let span = hi - lo;
+                    if (6.0..=70.0).contains(&span) {
+                        self.observed_weapon_span_deg = Some(round_n(span, 1));
+                    }
+                }
+            }
+
+            let opts = PlanOptions {
+                det: Some(&det),
+                trident_max_dx: self.cfg.trident_max_dx,
+                tactic_style: &self.cfg.tactic_style,
+                known_weapon_span_deg: self.observed_weapon_span_deg,
+                thick_obstacle_units: self.cfg.thick_obstacle_units,
+                indestructible_zones,
+                blocked_angle_bands,
+                facing_sign: Some(req_facing_sign),
+                angle_bounds_override: None,
+            };
+            plan = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts);
+            let (new_lo, new_hi) = resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg);
+            self.log(&format!(
+                "📐 斜坡走位后武器允许角度更新为 [{new_lo}°..{new_hi}°] (距={dx:.1}, 高={dy:+.1})"
+            ));
+
+            if plan.as_ref().is_some_and(|p| !p.is_dig_shot) {
+                break;
+            }
+
+            let slots_now = classify_skill_bar_slots(&frame);
+            if !slots_now
+                .iter()
+                .any(|s| s.kind == "extra_shots" && s.available)
+            {
+                break;
+            }
+            let gained = if need_delta > 0.0 {
+                (new_hi - old_hi) as f64
+            } else {
+                (old_lo - new_lo) as f64
+            };
+            if gained < 2.0 {
+                let alt_dir = if walk_dir == "left" { "right" } else { "left" };
+                if step_idx == 0
+                    && !reversed_once
+                    && gained <= -1.5
+                    && is_direction_walk_safe(&det, alt_dir)
+                {
+                    let stam_ok = read_inworld_stamina_ratio(&frame, self.last_self_hp_bar.as_ref())
+                        .is_none_or(|s| s >= 0.45);
+                    if stam_ok {
+                        reversed_once = true;
+                        reversing_this_step = true;
+                        walk_dir = alt_dir;
+                        max_steps = (max_steps + 1).min(3);
+                        let alt_cn = if alt_dir == "right" { "右▶" } else { "左◀" };
+                        self.log(&format!(
+                            "🔄 实测走位后角度向反方向恶化 [{old_lo}°..{old_hi}°] → [{new_lo}°..{new_hi}°]，自动调头向{alt_cn}纠偏..."
+                        ));
+                        step_idx += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            step_idx += 1;
+        }
+
+        (frame, det, dial, plan, dx, dy, wind_eff, moved_dir)
+    }
+
+    fn activate_burst_props_and_ultimate(
+        &mut self,
+        mut frame: RgbFrame,
+        plan: &BallisticShotPlan,
+        walked_this_turn: bool,
+        max_prop_budget_s: Option<f64>,
+    ) -> (RgbFrame, Vec<String>, bool) {
+        let mut props_used: Vec<String> = Vec::new();
+        let mut ult_used = false;
+        let tap_gap = (self.cfg.step_delay_s * 0.7).clamp(0.01, 0.14);
+        let path_blocked = plan.is_dig_shot || plan.obstruction.blocked;
+
+        // 1. Ultimate check
+        let mut holding_ult_for_obstacle = false;
+        if self.cfg.use_ultimate {
+            let (ult_ready, glow) = detect_ultimate_ready(&frame);
+            if ult_ready {
+                if !path_blocked || self.cfg.ult_pierces_terrain {
+                    let ult_desc = if path_blocked && self.cfg.ult_pierces_terrain {
+                        "怒气已满 · 穿墙必杀直放"
+                    } else {
+                        "怒气已满 · 无障直放必杀大招"
+                    };
+                    self.set_state("BALLISTIC_ULT", ult_desc, &format!("glow={glow:.2}（跳过道具省体力）"));
+                    if path_blocked && self.cfg.ult_pierces_terrain {
+                        self.log("⚡ 怒气已满且已启用【穿墙/无视地形大招】，直接穿透障碍释放必杀！");
+                    }
+                    self.driver.tap_norm(BTN_ULTIMATE_RAGE.0, BTN_ULTIMATE_RAGE.1);
+                    ult_used = true;
+                    let _ = self.sleep_check(tap_gap);
+                    if let Some(f_ult) = self.grab(None) {
+                        frame = f_ult;
+                    }
+                    return (frame, props_used, ult_used);
+                }
+                if plan.indestructible_blocked {
+                    self.log("🛡 弹道受不可破坏障碍阻挡且飞行在冷却/不可用，保留大招怒气并避免浪费双+2连发");
+                } else {
+                    holding_ult_for_obstacle = true;
+                    self.log(&format!(
+                        "🚧 怒气已满但弹道有障碍物（厚 {:.2} 距），暂留大招，先用 22（双 +2 连发）打通掩体，确保无障后再放大招",
+                        plan.obstacle_thickness_units
+                    ));
+                }
+            }
+        }
+
+        let prop_label = |kind: &str| -> (&'static str, &'static str) {
+            match kind {
+                "extra_shots" => ("+2连发", "激活 +2 连发"),
+                "damage_boost" => ("+43%增伤", "叠加 +43% 增伤"),
+                "trident" => ("×3三叉", "激活 ×3 三叉戟"),
+                _ => ("道具", "激活道具"),
+            }
+        };
+
+        if (self.cfg.use_all_in_props || holding_ult_for_obstacle) && !plan.indestructible_blocked {
+            let is_thick_dig = path_blocked
+                && (holding_ult_for_obstacle
+                    || plan.obstacle_thickness_units >= self.cfg.thick_obstacle_units);
+            let mut remaining: Vec<&'static str> = if is_thick_dig {
+                vec!["extra_shots", "extra_shots", "damage_boost", "damage_boost"]
+            } else if path_blocked {
+                vec!["extra_shots", "damage_boost", "extra_shots", "damage_boost"]
+            } else {
+                vec!["damage_boost", "damage_boost"]
+            };
+
+            let mut slots = classify_skill_bar_slots(&frame);
+            let stam_now = read_inworld_stamina_ratio(&frame, self.last_self_hp_bar.as_ref());
+            let full_stamina_fast_pair =
+                !walked_this_turn && stam_now.is_none_or(|s| s >= 0.75);
+            let mut trident_used = false;
+
+            let find_affordable =
+                |cur_slots: &[SkillSlotState], kind: &str, tri_used: bool| -> Option<SkillSlotState> {
+                    if kind == "trident" && tri_used {
+                        return None;
+                    }
+                    cur_slots
+                        .iter()
+                        .find(|s| s.index < 3 && s.kind == kind && s.available)
+                        .cloned()
+                };
+
+            if full_stamina_fast_pair && remaining.len() >= 2 {
+                let s1 = find_affordable(&slots, remaining[0], trident_used);
+                let s2 = find_affordable(&slots, remaining[1], trident_used);
+                if let (Some(sl1), Some(sl2)) = (s1, s2) {
+                    let pair = [(remaining[0], sl1), (remaining[1], sl2)];
+                    for (k_item, sl_obj) in pair {
+                        let (tag_name, desc) = prop_label(k_item);
+                        self.set_state("BALLISTIC_PROP", "挂载体力连招", desc);
+                        self.driver.tap_norm(sl_obj.xy.0, sl_obj.xy.1);
+                        props_used.push(tag_name.to_string());
+                        if k_item == "trident" {
+                            trident_used = true;
+                        }
+                        if !self.sleep_check(tap_gap) {
+                            break;
+                        }
+                    }
+                    remaining.drain(0..2);
+                    if let Some(f_chk) = self.grab(None) {
+                        frame = f_chk;
+                        slots = classify_skill_bar_slots(&frame);
+                    }
+                }
+            }
+
+            let prop_t0 = Instant::now();
+            while !remaining.is_empty() && props_used.len() < 4 {
+                if let Some(budget) = max_prop_budget_s {
+                    if prop_t0.elapsed().as_secs_f64() >= budget {
+                        self.log("⏱ 剩余回合时间紧张，跳过后续可选道具立即蓄力开火以防 15s 超时");
+                        break;
+                    }
+                }
+                let mut picked_idx: Option<usize> = None;
+                let mut picked_slot: Option<SkillSlotState> = None;
+                for (q_i, &k_cand) in remaining.iter().enumerate() {
+                    if let Some(sl_cand) = find_affordable(&slots, k_cand, trident_used) {
+                        picked_idx = Some(q_i);
+                        picked_slot = Some(sl_cand);
+                        break;
+                    }
+                }
+                let (k_exec, sl_exec) = if let (Some(idx), Some(sl)) = (picked_idx, picked_slot) {
+                    (remaining.remove(idx), sl)
+                } else if plan.is_dig_shot {
+                    if let Some(fb_dmg) = find_affordable(&slots, "damage_boost", trident_used) {
+                        ("damage_boost", fb_dmg)
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                };
+
+                let (tag_name, desc) = prop_label(k_exec);
+                self.set_state("BALLISTIC_PROP", "挂载体力连招", desc);
+                self.driver.tap_norm(sl_exec.xy.0, sl_exec.xy.1);
+                props_used.push(tag_name.to_string());
+                if k_exec == "trident" {
+                    trident_used = true;
+                }
+                if !self.sleep_check(tap_gap) {
+                    break;
+                }
+                let Some(f_chk) = self.grab(None) else {
+                    break;
+                };
+                frame = f_chk;
+                slots = classify_skill_bar_slots(&frame);
+            }
+        }
+
+        (frame, props_used, ult_used)
+    }
+
+    fn servo_angle_closed_loop(
+        &mut self,
+        mut frame: RgbFrame,
+        target_deg: i32,
+        deadline: Option<Instant>,
+    ) -> (RgbFrame, Option<f64>) {
+        let mut dial = read_angle_dial_state(&frame);
+        if dial.angle_deg.is_none()
+            && self.sleep_check((self.cfg.step_delay_s * 0.75).clamp(0.01, 0.16))
+        {
+            if let Some(f_re) = self.grab(None) {
+                frame = f_re;
+                dial = read_angle_dial_state(&frame);
+            }
+        }
+        let Some(mut cur_deg) = dial.angle_deg else {
+            return (frame, None);
+        };
+
+        let mut moved_unverified = false;
+        let mut prev_err_sign = 0i32;
+
+        for step in 0..5 {
+            let err = target_deg as f64 - cur_deg;
+            if err.abs() <= 0.9 {
+                break;
+            }
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if (now >= dl && err.abs() <= 4.5)
+                    || now >= dl + Duration::from_millis(900)
+                {
+                    break;
+                }
+            }
+            let err_sign = if err > 0.0 { 1 } else { -1 };
+            let btn = if err > 0.0 {
+                BTN_ANGLE_UP
+            } else {
+                BTN_ANGLE_DOWN
+            };
+            let dir_s = if err > 0.0 { "上调▲" } else { "下调▼" };
+
+            if err.abs() >= 3.5 && step < 4 {
+                let gain = if prev_err_sign != 0 && err_sign != prev_err_sign {
+                    0.78
+                } else if err.abs() >= 12.0 && step == 0 {
+                    0.88
+                } else {
+                    0.96
+                };
+                prev_err_sign = err_sign;
+                let hold_ms = (err.abs() * self.ms_per_deg * gain)
+                    .clamp(70.0, 1350.0)
+                    .round() as i32;
+                self.set_state(
+                    "BALLISTIC_ANGLE",
+                    &format!("闭环调角 {cur_deg:.0}° → {target_deg}°"),
+                    &format!("{dir_s} 按住 {hold_ms}ms"),
+                );
+                let prev_deg = cur_deg;
+                self.driver.touch_hold_norm(btn.0, btn.1, hold_ms);
+                if !self.sleep_check((self.cfg.step_delay_s * 0.8).max(0.14)) {
+                    break;
+                }
+                let Some(f_new) = self.grab(None) else {
+                    break;
+                };
+                frame = f_new;
+                let mut d_new = read_angle_dial_state(&frame);
+                if d_new.angle_deg.is_none()
+                    && self.sleep_check((self.cfg.step_delay_s * 0.65).clamp(0.01, 0.14))
+                {
+                    if let Some(f_new2) = self.grab(None) {
+                        frame = f_new2;
+                        d_new = read_angle_dial_state(&frame);
+                    }
+                }
+                if let Some(na) = d_new.angle_deg {
+                    let moved = (na - prev_deg).abs();
+                    let unrestricted = match (d_new.sector_min_deg, d_new.sector_max_deg) {
+                        (Some(s_min), Some(s_max)) => na > s_min + 1.0 && na < s_max - 1.0,
+                        _ => true,
+                    };
+                    if moved >= 2.0 && unrestricted {
+                        let obs_rate = hold_ms as f64 / moved;
+                        self.ms_per_deg =
+                            (0.65 * self.ms_per_deg + 0.35 * obs_rate).clamp(32.0, 95.0);
+                    }
+                    cur_deg = na;
+                    moved_unverified = false;
+                } else {
+                    moved_unverified = true;
+                    break;
+                }
+            } else {
+                let taps = (err.abs().round() as usize).clamp(1, 3);
+                self.set_state(
+                    "BALLISTIC_ANGLE",
+                    &format!("微调锁角 {cur_deg:.1}° → {target_deg}°"),
+                    &format!("{dir_s} 点按 {taps} 次"),
+                );
+                for _ in 0..taps {
+                    self.driver.tap_norm(btn.0, btn.1);
+                    if !self.sleep_check((self.cfg.step_delay_s * 0.55).max(0.08)) {
+                        return (frame, Some(cur_deg));
+                    }
+                }
+                let Some(f_new) = self.grab(None) else {
+                    break;
+                };
+                frame = f_new;
+                let mut d_new = read_angle_dial_state(&frame);
+                if d_new.angle_deg.is_none()
+                    && self.sleep_check((self.cfg.step_delay_s * 0.65).clamp(0.01, 0.14))
+                {
+                    if let Some(f_new2) = self.grab(None) {
+                        frame = f_new2;
+                        d_new = read_angle_dial_state(&frame);
+                    }
+                }
+                if let Some(na) = d_new.angle_deg {
+                    cur_deg = na;
+                    moved_unverified = false;
+                } else {
+                    moved_unverified = true;
+                    break;
+                }
+            }
+        }
+
+        (frame, if moved_unverified { None } else { Some(cur_deg) })
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn maybe_execute_flight_escape(
+        &mut self,
+        mut frame: RgbFrame,
+        det: &FrameDetection,
+        mut dial: AngleDialState,
+        plan: Option<&BallisticShotPlan>,
+        dx: f64,
+        dy: f64,
+        wind_eff: f64,
+        req_facing_sign: i32,
+        turn_idx: usize,
+        match_memory: Option<&MatchMemory>,
+        indestructible_zones: &[IndestructibleZone],
+        blocked_angle_bands: &[BlockedAngleBand],
+    ) -> Option<(
+        RgbFrame,
+        FlightEscapePlan,
+        Option<f64>,
+        i32,
+        Option<f64>,
+        Option<f64>,
+    )> {
+        if !self.cfg.allow_flight_escape {
+            return None;
+        }
+        if self.cfg.use_ultimate
+            && self.cfg.ult_pierces_terrain
+            && detect_ultimate_ready(&frame).0
+        {
+            return None;
+        }
+        if let Some(mm) = match_memory {
+            if let Some(last_ft) = mm.last_flight_turn {
+                if turn_idx.saturating_sub(last_ft) < 2 {
+                    return None;
+                }
+            }
+        }
+
+        let trapped_indestr = plan.is_some_and(|p| p.indestructible_blocked);
+        let trapped_roof = plan
+            .is_some_and(|p| p.obstruction.ceiling_blocked || p.obstruction.out_of_bounds);
+        let trapped_unreachable = plan.is_none();
+        let trapped_deep_pit = plan
+            .is_some_and(|p| p.is_dig_shot && dy >= 4.2 && p.obstacle_thickness_units >= 2.2);
+        let trapped_thick_mountain =
+            plan.is_some_and(|p| p.is_dig_shot && p.obstacle_thickness_units >= 3.2);
+        if !(trapped_indestr
+            || trapped_roof
+            || trapped_unreachable
+            || trapped_deep_pit
+            || trapped_thick_mountain)
+        {
+            return None;
+        }
+
+        if !detect_flight_skill_ready(&frame).0 {
+            return None;
+        }
+
+        let (a_lo, a_hi) = resolve_forward_angle_bounds(&dial, self.observed_weapon_span_deg)?;
+        let span_est = self
+            .observed_weapon_span_deg
+            .unwrap_or(((a_hi - a_lo) as f64).max(20.0))
+            .clamp(16.0, 48.0);
+
+        let cur_thick = plan.map_or(4.5, |p| p.obstacle_thickness_units);
+        let params = self.params;
+        let trident_max_dx = self.cfg.trident_max_dx;
+        let tactic_style = self.cfg.tactic_style.clone();
+        let obs_span = self.observed_weapon_span_deg;
+        let thick_u = self.cfg.thick_obstacle_units;
+
+        let eval_land = |det_land: &FrameDetection,
+                         new_dx: f64,
+                         new_dy: f64,
+                         new_weff: f64,
+                         new_facing: i32|
+         -> (bool, f64, Option<i32>) {
+            let sim_dial = AngleDialState {
+                facing: Some(if new_facing > 0 { "right" } else { "left" }.to_string()),
+                angle_deg: Some(48.0),
+                sector_min_deg: Some((48.0 - 0.5 * span_est).max(10.0)),
+                sector_max_deg: Some((48.0 + 0.5 * span_est).min(84.0)),
+                confidence: 1.0,
+            };
+            let opts = PlanOptions {
+                det: Some(det_land),
+                trident_max_dx,
+                tactic_style: &tactic_style,
+                known_weapon_span_deg: obs_span,
+                thick_obstacle_units: thick_u,
+                indestructible_zones,
+                blocked_angle_bands,
+                facing_sign: Some(new_facing),
+                angle_bounds_override: None,
+            };
+            let Some(p_next) =
+                plan_ballistic_turn(new_dx, new_dy, new_weff, &sim_dial, &params, &opts)
+            else {
+                return (false, -10.0, None);
+            };
+            if p_next.indestructible_blocked
+                || p_next.obstruction.ceiling_blocked
+                || p_next.obstruction.out_of_bounds
+            {
+                return (false, -5.0, Some(p_next.target_angle_deg));
+            }
+            if !p_next.is_dig_shot {
+                let q = 25.0 + ((dx - new_dx) * 1.2).max(0.0)
+                    - 0.15 * (p_next.target_force - 80.0).max(0.0);
+                return (true, q, Some(p_next.target_angle_deg));
+            }
+            let thick_drop = cur_thick - p_next.obstacle_thickness_units;
+            if p_next.obstacle_thickness_units <= 1.6 && thick_drop >= 1.5 {
+                return (false, 18.0 + thick_drop * 4.0, Some(p_next.target_angle_deg));
+            }
+            if (trapped_indestr || trapped_roof || trapped_unreachable)
+                && p_next.obstacle_thickness_units <= 1.8
+            {
+                return (false, 18.0, Some(p_next.target_angle_deg));
+            }
+            (false, 4.0, Some(p_next.target_angle_deg))
+        };
+
+        let failed_flights = match_memory.map(|m| m.failed_flights.as_slice()).unwrap_or(&[]);
+        if !failed_flights.is_empty() {
+            if let Some(cur_sn) = det
+                .self_dot
+                .as_ref()
+                .and_then(|sd| minimap_point_to_norm(Some((sd.x, sd.y)), det.minimap_bounds))
+            {
+                let same_spot_fails = failed_flights
+                    .iter()
+                    .filter(|ff| (ff.self_nx - cur_sn.0).hypot(ff.self_ny - cur_sn.1) <= 0.08)
+                    .count();
+                if same_spot_fails >= 2 {
+                    return None;
+                }
+            }
+        }
+
+        let fplan = plan_flight_escape(
+            det,
+            wind_eff,
+            a_lo,
+            a_hi,
+            req_facing_sign,
+            &self.params,
+            indestructible_zones,
+            Some(&eval_land),
+            22.0,
+            trapped_deep_pit,
+            trapped_deep_pit || trapped_indestr || trapped_roof || trapped_unreachable,
+            failed_flights,
+        )?;
+
+        if dial.facing.as_deref().is_some_and(|f| f != fplan.target_facing) {
+            let btn_turn = if fplan.target_facing == "right" {
+                BTN_FACE_RIGHT
+            } else {
+                BTN_FACE_LEFT
+            };
+            for turn_try in 0..2 {
+                if self.is_stopped() {
+                    return None;
+                }
+                let nudge = (self.cfg.turn_nudge_ms + turn_try * 30).max(55);
+                self.driver.touch_hold_norm(btn_turn.0, btn_turn.1, nudge);
+                if !self.sleep_check((self.cfg.step_delay_s * 0.85).max(0.16)) {
+                    return None;
+                }
+                if let Some(f_t) = self.grab(None) {
+                    frame = f_t;
+                    dial = read_angle_dial_state(&frame);
+                    if dial.facing.is_none()
+                        || dial.facing.as_deref() == Some(fplan.target_facing.as_str())
+                    {
+                        break;
+                    }
+                }
+            }
+            if dial.facing.as_deref().is_some_and(|f| f != fplan.target_facing) {
+                return None;
+            }
+        }
+
+        if self.is_stopped() {
+            return None;
+        }
+        let (f_servo, final_ang) =
+            self.servo_angle_closed_loop(frame, fplan.target_angle_deg, None);
+        frame = f_servo;
+        if self.is_stopped() {
+            return None;
+        }
+        if let Some(fa) = final_ang {
+            if (fa - fplan.target_angle_deg as f64).abs() > 6.0 {
+                self.log(&format!(
+                    "⚠ 飞行起飞角实测受限在 {fa:.1}°（偏离安全落点角 {}°），取消起飞防坠崖",
+                    fplan.target_angle_deg
+                ));
+                return None;
+            }
+        }
+
+        let tap_gap = (self.cfg.step_delay_s * 0.8).clamp(0.02, 0.18);
+        self.set_state(
+            "BALLISTIC_FLIGHT",
+            &format!(
+                "✈ 飞行安全换位 ({}° / {:.1}力)",
+                fplan.target_angle_deg, fplan.target_force
+            ),
+            &format!("{}（飞行不受风力影响，飞后自动结束回合）", fplan.reason),
+        );
+        self.log(&format!(
+            "✈ 检测到卡位/不可破坏障碍，激活【飞行】技能安全换位：{} {}° / {:.1}力（{}）",
+            fplan.target_facing, fplan.target_angle_deg, fplan.target_force, fplan.reason
+        ));
+        self.driver
+            .tap_norm(BTN_FLIGHT_SKILL.0, BTN_FLIGHT_SKILL.1);
+        if !self.sleep_check(tap_gap) {
+            return None;
+        }
+        if let Some(f_pre) = self.grab(None) {
+            frame = f_pre;
+        }
+        if self.is_stopped() {
+            return None;
+        }
+
+        let (_, pre_mark) = estimate_power_bar_state(&frame);
+        let hold_ms = self.calibrator.hold_ms_for_force(fplan.target_force);
+        let (ok_fire, _) = self
+            .driver
+            .touch_hold_norm(BTN_FIRE.0, BTN_FIRE.1, hold_ms);
+        if !ok_fire {
+            return None;
+        }
+
+        let mut actual_mark: Option<f64> = None;
+        if self.sleep_check((self.cfg.step_delay_s * 1.4).max(0.32)) {
+            if let Some(f_after) = self.grab(None) {
+                let (_, pm) = estimate_power_bar_state(&f_after);
+                actual_mark = pm;
+                self.calibrator
+                    .observe_actual_force(fplan.target_force, hold_ms, actual_mark, pre_mark);
+            }
+        }
+        Some((frame, fplan, final_ang, hold_ms, pre_mark, actual_mark))
+    }
+
+    fn is_self_dot_in_viewport(det: &FrameDetection) -> bool {
+        let (Some(sd), Some([bx1, by1, bx2, by2])) = (det.self_dot.as_ref(), det.box_rect) else {
+            return true;
+        };
+        let bw = (bx2 - bx1).max(1.0);
+        let bh = (by2 - by1).max(1.0);
+        (bx1 - 0.12 * bw) <= sd.x
+            && sd.x <= (bx2 + 0.12 * bw)
+            && (by1 - 0.15 * bh) <= sd.y
+            && sd.y <= (by2 + 0.15 * bh)
+    }
+
+    fn refine_detection_with_match_memory(
+        &self,
+        mut det: FrameDetection,
+        match_team: &str,
+        match_memory: Option<&MatchMemory>,
+    ) -> FrameDetection {
+        let Some(mm) = match_memory else {
+            return det;
+        };
+        let Some(bw) = det.box_width.filter(|&w| w > 20.0) else {
+            return det;
+        };
+        let ppu_x = bw / self.params.units_per_screen.max(1.0);
+        let mut ppu_y = ppu_x;
+        if let (Some(bh), Some(va)) = (det.box_height, det.viewport_aspect) {
+            if bh > 12.0 && (1.1..=2.6).contains(&va) {
+                let cand_y = bh / (self.params.units_per_screen / va).max(1.0);
+                if 0.55 * ppu_x <= cand_y && cand_y <= 1.50 * ppu_x {
+                    ppu_y = cand_y;
+                }
+            }
+        }
+
+        // 1. Temporal self_dot teleport guard
+        let prev_was_flight = mm.last_flight_turn.is_some_and(|ft| ft >= mm.turn_counter);
+        if let (Some((spx, spy)), false, None, Some(cur_sd)) = (
+            mm.last_self_xy,
+            prev_was_flight,
+            det.inworld_self_norm,
+            det.self_dot.clone(),
+        ) {
+            let mut cur_s_jump_u = (cur_sd.x - spx).hypot(cur_sd.y - spy) / ppu_x.max(1e-3);
+            let self_list = if match_team == "blue" {
+                &det.blue_dots
+            } else {
+                &det.red_dots
+            };
+            if self_list.len() >= 2 && cur_s_jump_u >= 4.0 {
+                if let Some(best_s) = self_list
+                    .iter()
+                    .min_by(|a, b| {
+                        (a.x - spx)
+                            .hypot(a.y - spy)
+                            .total_cmp(&(b.x - spx).hypot(b.y - spy))
+                    })
+                    .cloned()
+                {
+                    let best_s_jump_u = (best_s.x - spx).hypot(best_s.y - spy) / ppu_x.max(1e-3);
+                    if best_s != cur_sd
+                        && best_s_jump_u <= 3.5
+                        && cur_s_jump_u >= best_s_jump_u + 2.5
+                        && best_s.ring_ratio >= 0.55
+                    {
+                        det.self_dot = Some(best_s.clone());
+                        if let Some(ref ed) = det.enemy_dot {
+                            let dx_px = ed.x - best_s.x;
+                            let dy_px = best_s.y - ed.y;
+                            det.facing = Some(if dx_px >= 0.0 { 1 } else { -1 });
+                            det.dx = Some(dx_px.abs() / ppu_x);
+                            det.dy = Some(dy_px / ppu_y);
+                        }
+                        cur_s_jump_u = best_s_jump_u;
+                    }
+                }
+            }
+            if cur_s_jump_u >= 5.0 {
+                det.self_dot = None;
+                det.dx = None;
+                det.dy = None;
+                det.facing = None;
+                return det;
+            }
+        }
+
+        let Some(ref sd) = det.self_dot else {
+            return det;
+        };
+        let Some((px, py)) = mm.last_enemy_xy else {
+            return det;
+        };
+        if det.inworld_enemy_norm.is_some() {
+            return det;
+        }
+        let enemy_list = if match_team == "blue" {
+            &det.red_dots
+        } else {
+            &det.blue_dots
+        };
+        if enemy_list.is_empty() {
+            return det;
+        }
+        let best_e = enemy_list
+            .iter()
+            .min_by(|a, b| {
+                (a.x - px)
+                    .hypot(a.y - py)
+                    .total_cmp(&(b.x - px).hypot(b.y - py))
+            })
+            .cloned()
+            .unwrap();
+        let best_jump_u = (best_e.x - px).hypot(best_e.y - py) / ppu_x.max(1e-3);
+        let cur_e = det.enemy_dot.clone();
+        let cur_jump_u = cur_e
+            .as_ref()
+            .map_or(999.0, |ce| (ce.x - px).hypot(ce.y - py) / ppu_x.max(1e-3));
+
+        if enemy_list.len() >= 2
+            && cur_e.as_ref() != Some(&best_e)
+            && best_jump_u <= 3.5
+            && cur_jump_u >= best_jump_u + 2.5
+            && best_e.ring_ratio >= 0.65
+            && cur_e.as_ref().is_none_or(|ce| best_e.score >= ce.score - 1.2)
+        {
+            let dx_px = best_e.x - sd.x;
+            let dy_px = sd.y - best_e.y;
+            det.enemy_dot = Some(best_e);
+            det.facing = Some(if dx_px >= 0.0 { 1 } else { -1 });
+            det.dx = Some(dx_px.abs() / ppu_x);
+            det.dy = Some(dy_px / ppu_y);
+            return det;
+        }
+
+        let flipped_far = mm.last_facing.is_some_and(|pf| {
+            (pf == -1 || pf == 1)
+                && det.facing.is_some_and(|cf| (cf == -1 || cf == 1) && cf != pf)
+                && mm.last_dx.is_some_and(|pdx| pdx >= 4.0)
+        });
+        if let Some(ref ce) = cur_e {
+            if cur_jump_u >= 5.5 {
+                let weak_phantom = ce.ring_ratio < 0.72
+                    || ce.score < 8.2
+                    || (flipped_far && ce.ring_ratio < 0.90);
+                if weak_phantom {
+                    det.enemy_dot = None;
+                    det.dx = None;
+                    det.dy = None;
+                    det.facing = None;
+                }
+            }
+        }
+        det
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn probe_reverse_facing_if_beneficial(
+        &mut self,
+        mut frame: RgbFrame,
+        det: &FrameDetection,
+        mut dial: AngleDialState,
+        front_plan: Option<BallisticShotPlan>,
+        dx: f64,
+        dy: f64,
+        wind_eff: f64,
+        req_facing_sign: i32,
+        req_facing: &str,
+        indestructible_zones: &[IndestructibleZone],
+        blocked_angle_bands: &[BlockedAngleBand],
+    ) -> (RgbFrame, AngleDialState, Option<BallisticShotPlan>) {
+        if front_plan
+            .as_ref()
+            .is_some_and(|p| !p.is_dig_shot && !p.indestructible_blocked)
+        {
+            return (frame, dial, front_plan);
+        }
+        if self.cfg.use_ultimate
+            && self.cfg.ult_pierces_terrain
+            && detect_ultimate_ready(&frame).0
+        {
+            return (frame, dial, front_plan);
+        }
+
+        let should_probe = front_plan.is_none()
+            || front_plan.as_ref().is_some_and(|p| {
+                p.indestructible_blocked || (p.is_dig_shot && p.obstacle_thickness_units >= 1.45)
+            })
+            || dial.sector_max_deg.is_some_and(|v| v <= 54.0)
+            || dial.sector_min_deg.is_some_and(|v| v <= 18.0);
+        if !should_probe {
+            return (frame, dial, front_plan);
+        }
+
+        let back_facing = if req_facing == "right" { "left" } else { "right" };
+        let btn_back = if back_facing == "right" {
+            BTN_FACE_RIGHT
+        } else {
+            BTN_FACE_LEFT
+        };
+        let btn_front = if req_facing == "right" {
+            BTN_FACE_RIGHT
+        } else {
+            BTN_FACE_LEFT
+        };
+        let back_cn = if back_facing == "right" { "右▶" } else { "左◀" };
+
+        let mut dial_back = dial.clone();
+        for turn_try in 0..2 {
+            if self.is_stopped() {
+                return (frame, dial, front_plan);
+            }
+            let nudge_ms = (self.cfg.turn_nudge_ms + turn_try * 30).max(55);
+            self.set_state(
+                "BALLISTIC_REVERSE_PROBE",
+                &format!("试探反身倒挂 ({back_cn})"),
+                "检测背身 >90° 高抛扇区",
+            );
+            self.driver.touch_hold_norm(btn_back.0, btn_back.1, nudge_ms);
+            if !self.sleep_check((self.cfg.step_delay_s * 0.85).max(0.16)) {
+                return (frame, dial, front_plan);
+            }
+            if let Some(f_b) = self.grab(None) {
+                frame = f_b;
+                dial_back = read_angle_dial_state(&frame);
+                if dial_back.facing.as_deref() == Some(back_facing) {
+                    break;
+                }
+            }
+        }
+
+        let mut rev_plan: Option<BallisticShotPlan> = None;
+        if dial_back.facing.as_deref() == Some(back_facing) {
+            let opts = PlanOptions {
+                det: Some(det),
+                trident_max_dx: 0.0,
+                tactic_style: &self.cfg.tactic_style,
+                known_weapon_span_deg: self.observed_weapon_span_deg,
+                thick_obstacle_units: self.cfg.thick_obstacle_units,
+                indestructible_zones,
+                blocked_angle_bands,
+                facing_sign: Some(req_facing_sign),
+                angle_bounds_override: None,
+            };
+            rev_plan = plan_reverse_ballistic_turn(dx, dy, wind_eff, &dial_back, &self.params, &opts);
+        }
+
+        let rev_self_norm = det
+            .self_dot
+            .as_ref()
+            .and_then(|sd| minimap_point_to_norm(Some((sd.x, sd.y)), det.minimap_bounds));
+        let rev_is_banned = rev_plan.as_ref().is_some_and(|rp| {
+            blocked_angle_bands.iter().any(|b| {
+                b.matches(
+                    rp.target_angle_deg as f64,
+                    req_facing_sign,
+                    rev_self_norm.map(|s| s.0),
+                    rev_self_norm.map(|s| s.1),
+                )
+            })
+        });
+
+        let mut adopt_reverse = false;
+        if let Some(ref rp) = rev_plan {
+            if !rev_is_banned || front_plan.is_none() {
+                if !rp.is_dig_shot && rp.target_force <= 96.0 {
+                    adopt_reverse = true;
+                } else if let Some(ref fp) = front_plan {
+                    if (fp.indestructible_blocked && !rp.indestructible_blocked)
+                        || (fp.is_dig_shot
+                            && rp.is_dig_shot
+                            && (fp.obstacle_thickness_units - rp.obstacle_thickness_units) >= 0.80
+                            && rp.obstacle_thickness_units <= fp.obstacle_thickness_units * 0.68)
+                    {
+                        adopt_reverse = true;
+                    }
+                } else {
+                    adopt_reverse = true;
+                }
+            }
+        }
+
+        if adopt_reverse {
+            if let Some(rp) = rev_plan {
+                let back_dir_txt = if back_facing == "right" { "右" } else { "左" };
+                self.log(&format!(
+                    "🔄 反身倒挂解锁更优弹道！背身朝{back_dir_txt} 盘角={}°（等效正向 {}°） / {:.1}力（{}）",
+                    rp.target_dial_deg(),
+                    rp.target_angle_deg,
+                    rp.target_force,
+                    rp.tier_tag
+                ));
+                return (frame, dial_back, Some(rp));
+            }
+        }
+
+        if dial_back.facing.as_deref() == Some(back_facing) {
+            let mut flipped_back = false;
+            let mut last_df = dial_back;
+            for turn_try in 0..3 {
+                if self.is_stopped() {
+                    break;
+                }
+                let nudge_ms = (self.cfg.turn_nudge_ms + turn_try * 40).max(55);
+                self.driver
+                    .touch_hold_norm(btn_front.0, btn_front.1, nudge_ms);
+                if !self.sleep_check((self.cfg.step_delay_s * 0.85).max(0.16)) {
+                    break;
+                }
+                if let Some(f_f) = self.grab(None) {
+                    frame = f_f;
+                    let d_f = read_angle_dial_state(&frame);
+                    if d_f.facing.is_some() || d_f.angle_deg.is_some() {
+                        last_df = d_f.clone();
+                    }
+                    if d_f.facing.as_deref() == Some(req_facing) {
+                        dial = d_f;
+                        flipped_back = true;
+                        break;
+                    }
+                }
+            }
+            if !flipped_back && last_df.facing.as_deref() == Some(back_facing) {
+                if let Some(rp) = rev_plan {
+                    self.log("⚠ 反身试探后回转正向受阻，改为沿用有效反身倒挂弹道避免打反");
+                    return (frame, last_df, Some(rp));
+                }
+                self.log("⚠ 反身试探后回转正向未生效，同步真实角度盘朝向防止调角失控");
+                dial = last_df;
+            }
+        }
+
+        (frame, dial, front_plan)
+    }
+
+    /// Execute one complete ballistic turn from turn-start frame to calibrated fire + post-shot feedback.
+    pub fn execute_turn(
+        &mut self,
+        first_frame: RgbFrame,
+        first_det: FrameDetection,
+        match_team: &str,
+        mut match_memory: Option<&mut MatchMemory>,
+    ) -> BallisticShotReport {
+        let mut rep = BallisticShotReport::default();
+        let turn_t0 = Instant::now();
+        let mut frame = first_frame;
+
+        // 0. Close open chat overlay if present
+        if detect_battle_chat_open(&frame) {
+            self.driver.tap_norm(BTN_CHAT_TOGGLE.0, BTN_CHAT_TOGGLE.1);
+            if !self.sleep_check(0.28) {
+                rep.reason = "stopped".to_string();
+                return rep;
+            }
+            if let Some(f_c) = self.grab(None) {
+                frame = f_c;
+            }
+        }
+
+        let mut det = self.enrich_detection(&frame, first_det, match_team);
+        det = self.refine_detection_with_match_memory(det, match_team, match_memory.as_deref());
+
+        // 0b. Multi-frame blink & viewport-box sanity verification
+        let needs_geom_recheck = |d: &FrameDetection, mm: Option<&MatchMemory>| -> bool {
+            if d.dx.is_none()
+                || d.dy.is_none()
+                || !d.facing.is_some_and(|f| f == -1 || f == 1)
+            {
+                return true;
+            }
+            if !Self::is_self_dot_in_viewport(d) {
+                return true;
+            }
+            if d.self_dot.as_ref().is_some_and(|s| s.ring_ratio < 0.55) {
+                return true;
+            }
+            if d.enemy_dot.as_ref().is_some_and(|e| e.ring_ratio < 0.55) {
+                return true;
+            }
+            if let Some(m) = mm {
+                if d.inworld_enemy_norm.is_none() {
+                    if let (Some(pf), Some(pdx)) = (m.last_facing, m.last_dx) {
+                        if (pf == -1 || pf == 1) && d.facing != Some(pf) && pdx >= 3.5 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+
+        let geom_quality = |d: &FrameDetection| -> f64 {
+            let (Some(sd), Some(ed)) = (d.self_dot.as_ref(), d.enemy_dot.as_ref()) else {
+                return -10.0;
+            };
+            if d.dx.is_none() {
+                return -10.0;
+            }
+            let vp_ok = if Self::is_self_dot_in_viewport(d) {
+                10.0
+            } else {
+                0.0
+            };
+            let min_rr = sd.ring_ratio.min(ed.ring_ratio);
+            vp_ok + min_rr * 6.0 + 0.35 * (sd.score + ed.score)
+        };
+
+        if self.analyze_fn.is_some() && needs_geom_recheck(&det, match_memory.as_deref()) {
+            let mut best_frame = frame.clone();
+            let mut best_det = det.clone();
+            let mut best_q = geom_quality(&det);
+            for _ in 0..2 {
+                if !self.sleep_check((self.cfg.step_delay_s * 1.15).clamp(0.01, 0.26)) {
+                    rep.reason = "stopped".to_string();
+                    return rep;
+                }
+                let Some(f_rc) = self.grab(None) else {
+                    break;
+                };
+                let raw_rc = (self.analyze_fn.as_mut().unwrap())(&f_rc);
+                let d_rc = self.enrich_detection(&f_rc, raw_rc, match_team);
+                let d_rc =
+                    self.refine_detection_with_match_memory(d_rc, match_team, match_memory.as_deref());
+                if !needs_geom_recheck(&d_rc, match_memory.as_deref()) {
+                    best_frame = f_rc;
+                    best_det = d_rc;
+                    break;
+                }
+                let q_rc = geom_quality(&d_rc);
+                if q_rc > best_q {
+                    best_frame = f_rc;
+                    best_det = d_rc;
+                    best_q = q_rc;
+                }
+            }
+            frame = best_frame;
+            det = best_det;
+        }
+
+        if det.self_dot.is_some() && !Self::is_self_dot_in_viewport(&det) {
+            self.log("⚠ 检测到小地图己方红/蓝点偏离当前视口框（疑似背景杂点），拒绝错误朝向并触发定位恢复");
+            det.self_dot = None;
+            det.dx = None;
+            det.dy = None;
+            det.facing = None;
+        }
+
+        let (f_rescued, det_rescued) = self.rescue_missing_enemy_geometry(frame, det, match_team);
+        frame = f_rescued;
+        det = det_rescued;
+        rep.start_frame = Some(frame.clone());
+
+        // 0c. Zero-latency previous-shot outcome evaluation
+        let turn_idx = match_memory.as_deref().map_or(0, |m| m.turn_counter) + 1;
+        let map_fp = if let Some(ref mut mm) = match_memory {
+            mm.turn_counter = turn_idx;
+            if mm.map_fingerprint.is_empty() {
+                let fp = compute_minimap_fingerprint(&det);
+                if !fp.is_empty() {
+                    mm.map_fingerprint = fp;
+                }
+            }
+            if let Some(prev_snap) = mm.last_shot.take() {
+                let ev = evaluate_previous_shot(
+                    &prev_snap,
+                    &frame,
+                    &det,
+                    match_team,
+                    mm,
+                    self.memory_store,
+                );
+                rep.prev_shot_outcome = ev.outcome;
+                if !ev.summary.is_empty() {
+                    self.log(&ev.summary);
+                }
+            }
+            mm.map_fingerprint.clone()
+        } else {
+            compute_minimap_fingerprint(&det)
+        };
+
+        let mut active_indestr: Vec<IndestructibleZone> = match_memory
+            .as_deref()
+            .map(|m| m.indestructible_zones.clone())
+            .unwrap_or_default();
+        if let Some(store) = self.memory_store {
+            if !map_fp.is_empty() {
+                for kz in store.get_confirmed_zones(&map_fp, 2) {
+                    if !active_indestr
+                        .iter()
+                        .any(|z| z.contains_norm(kz.nx, kz.ny, 0.01))
+                    {
+                        active_indestr.push(kz);
+                    }
+                }
+            }
+        }
+        let active_bands: Vec<BlockedAngleBand> = match_memory
+            .as_deref()
+            .map(|m| m.blocked_angle_bands.clone())
+            .unwrap_or_default();
+        let (enemy_hp_before, enemy_hp_src) = read_enemy_hp_ratio_with_source(&frame, match_team);
+
+        let slots_init = classify_skill_bar_slots(&frame);
+        let (ult_ready_init, ult_glow_init) = detect_ultimate_ready(&frame);
+        let cal_before = json!({
+            "ms_per_force": round_n(self.calibrator.ms_per_force, 3),
+            "offset_ms": round_n(self.calibrator.offset_ms, 2),
+            "samples": self.calibrator.samples,
+        });
+
+        let (mut dx, mut dy, req_facing_sign) =
+            if let (Some(d_dx), Some(d_f)) = (det.dx.filter(|&v| v > 0.05), det.facing.filter(|&f| f == -1 || f == 1)) {
+                (d_dx, det.dy.unwrap_or(0.0), d_f)
+            } else if let Some(mm) = match_memory.as_deref().filter(|m| m.last_facing.is_some_and(|f| f == -1 || f == 1)) {
+                let d_x = mm.last_dx.unwrap_or(8.0);
+                let d_y = mm.last_dy.unwrap_or(0.0);
+                let f = mm.last_facing.unwrap();
+                self.log(&format!(
+                    "ℹ 本帧小地图目标暂缺，沿用本局上次确认坐标（距={d_x:.1} 高={d_y:+.1} 朝{}）",
+                    if f > 0 { "右" } else { "左" }
+                ));
+                (d_x, d_y, f)
+            } else {
+                (8.0, 0.0, 1)
+            };
+        let req_facing = if req_facing_sign > 0 { "right" } else { "left" };
+
+        let w_dir = det.wind_dir.filter(|&v| (-1..=1).contains(&v)).unwrap_or(0);
+        let w_mag = det.wind_mag.unwrap_or(0.0);
+        let mut wind_eff = round_n(w_dir as f64 * w_mag * req_facing_sign as f64, 2);
+
+        // 1. Read Angle Dial
+        let mut dial = read_angle_dial_state(&frame);
+        if dial.sector_min_deg.is_none() && self.sleep_check(self.cfg.step_delay_s.clamp(0.01, 0.18))
+        {
+            if let Some(f_retry) = self.grab(None) {
+                let d_retry = read_angle_dial_state(&f_retry);
+                if d_retry.sector_min_deg.is_some() || d_retry.angle_deg.is_some() {
+                    frame = f_retry;
+                    dial = d_retry;
+                }
+            }
+        }
+
+        let dial_before_json = json!({
+            "facing": dial.facing,
+            "angle_deg": dial.angle_deg.map(|v| round_n(v, 2)),
+            "sector_min_deg": dial.sector_min_deg.map(|v| round_n(v, 2)),
+            "sector_max_deg": dial.sector_max_deg.map(|v| round_n(v, 2)),
+            "confidence": round_n(dial.confidence, 3),
+        });
+
+        if let (Some(lo), Some(hi)) = (dial.sector_min_deg, dial.sector_max_deg) {
+            let span = hi - lo;
+            if (6.0..=58.0).contains(&span) {
+                self.observed_weapon_span_deg = Some(round_n(span, 1));
+            }
+        }
+
+        let mut plan: Option<BallisticShotPlan> = None;
+        if dial.facing.as_deref().is_some_and(|f| f != req_facing) {
+            // Scenario A: back-facing >90° already yields clean reverse shot
+            if dial.sector_max_deg.is_some_and(|v| v >= 92.5) {
+                let opts = PlanOptions {
+                    det: Some(&det),
+                    trident_max_dx: 0.0,
+                    tactic_style: &self.cfg.tactic_style,
+                    known_weapon_span_deg: self.observed_weapon_span_deg,
+                    thick_obstacle_units: self.cfg.thick_obstacle_units,
+                    indestructible_zones: &active_indestr,
+                    blocked_angle_bands: &active_bands,
+                    facing_sign: Some(req_facing_sign),
+                    angle_bounds_override: None,
+                };
+                let rev_pre =
+                    plan_reverse_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts);
+                let rev_sn = det
+                    .self_dot
+                    .as_ref()
+                    .and_then(|sd| minimap_point_to_norm(Some((sd.x, sd.y)), det.minimap_bounds));
+                let rev_pre_banned = rev_pre.as_ref().is_some_and(|rp| {
+                    active_bands.iter().any(|b| {
+                        b.matches(
+                            rp.target_angle_deg as f64,
+                            req_facing_sign,
+                            rev_sn.map(|s| s.0),
+                            rev_sn.map(|s| s.1),
+                        )
+                    })
+                });
+                if let Some(rp) = rev_pre {
+                    if !rp.is_dig_shot && !rev_pre_banned && rp.target_force <= 94.0 {
+                        self.log(&format!(
+                            "🔄 当前背身扇区可达 >90°（[{:.0}°..{:.0}°]），直接启用【反身倒挂】免转身直击：盘角 {}°（等效正向 {}°） / {:.1}力",
+                            dial.sector_min_deg.unwrap_or(0.0),
+                            dial.sector_max_deg.unwrap_or(0.0),
+                            rp.target_dial_deg(),
+                            rp.target_angle_deg,
+                            rp.target_force
+                        ));
+                        plan = Some(rp);
+                    }
+                }
+            }
+
+            if plan.is_none() {
+                let btn_turn = if req_facing == "right" {
+                    BTN_FACE_RIGHT
+                } else {
+                    BTN_FACE_LEFT
+                };
+                let dir_cn = if req_facing == "right" { "右▶" } else { "左◀" };
+                for turn_try in 0..3 {
+                    let nudge_ms = (self.cfg.turn_nudge_ms + turn_try * 35).max(55);
+                    self.set_state(
+                        "BALLISTIC_TURN",
+                        &format!("转向朝敌 ({dir_cn})"),
+                        &format!("距离 {dx:.1} 距"),
+                    );
+                    let cur_cn = if dial.facing.as_deref() == Some("right") {
+                        "右"
+                    } else {
+                        "左"
+                    };
+                    let extra = if turn_try == 0 {
+                        String::new()
+                    } else {
+                        format!("（第 {} 次校验补按 {nudge_ms}ms）", turn_try + 1)
+                    };
+                    self.log(&format!("角色当前朝{cur_cn}，轻触向{dir_cn}转向锁敌{extra}"));
+                    self.driver.touch_hold_norm(btn_turn.0, btn_turn.1, nudge_ms);
+                    if !self.sleep_check(self.cfg.step_delay_s.max(0.18)) {
+                        rep.reason = "stopped".to_string();
+                        return rep;
+                    }
+                    if let Some(f_turned) = self.grab(None) {
+                        frame = f_turned;
+                        dial = read_angle_dial_state(&frame);
+                        if dial.facing.is_none() || dial.facing.as_deref() == Some(req_facing) {
+                            break;
+                        }
+                    }
+                }
+                if dial.facing.as_deref().is_some_and(|f| f != req_facing) {
+                    rep.reason = "facing_flip_failed".to_string();
+                    let cur_cn = if dial.facing.as_deref() == Some("right") {
+                        "右"
+                    } else {
+                        "左"
+                    };
+                    self.log(&format!(
+                        "⚠ 连续 3 次转向后角色仍朝{cur_cn}（目标朝{dir_cn}），放弃本次发射防止反向打空"
+                    ));
+                    return rep;
+                }
+                if dial.sector_min_deg.is_none()
+                    && self.sleep_check(self.cfg.step_delay_s.clamp(0.01, 0.18))
+                {
+                    if let Some(f_r2) = self.grab(None) {
+                        let d_r2 = read_angle_dial_state(&f_r2);
+                        if d_r2.sector_min_deg.is_some() || d_r2.angle_deg.is_some() {
+                            frame = f_r2;
+                            dial = d_r2;
+                        }
+                    }
+                }
+                if let (Some(lo), Some(hi)) = (dial.sector_min_deg, dial.sector_max_deg) {
+                    let span = hi - lo;
+                    if (6.0..=58.0).contains(&span) {
+                        self.observed_weapon_span_deg = Some(round_n(span, 1));
+                    }
+                }
+            }
+        }
+
+        // 2. Plan inside weapon's allowed angle sector
+        if plan.is_none() {
+            let opts = PlanOptions {
+                det: Some(&det),
+                trident_max_dx: self.cfg.trident_max_dx,
+                tactic_style: &self.cfg.tactic_style,
+                known_weapon_span_deg: self.observed_weapon_span_deg,
+                thick_obstacle_units: self.cfg.thick_obstacle_units,
+                indestructible_zones: &active_indestr,
+                blocked_angle_bands: &active_bands,
+                facing_sign: Some(req_facing_sign),
+                angle_bounds_override: None,
+            };
+            plan = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts);
+
+            // Scenario B: probe reverse facing once
+            let (f_p, d_p, p_p) = self.probe_reverse_facing_if_beneficial(
+                frame,
+                &det,
+                dial,
+                plan,
+                dx,
+                dy,
+                wind_eff,
+                req_facing_sign,
+                req_facing,
+                &active_indestr,
+                &active_bands,
+            );
+            frame = f_p;
+            dial = d_p;
+            plan = p_p;
+        }
+
+        // 2b. Slope walk repositioning
+        let mut moved_dir: Option<String> = None;
+        if plan.as_ref().is_none_or(|p| !p.use_reverse_facing) {
+            let (f_s, d_s, dl_s, p_s, dx_s, dy_s, we_s, md) = self.maybe_reposition_on_slope(
+                frame,
+                det,
+                dial,
+                plan,
+                dx,
+                dy,
+                wind_eff,
+                req_facing_sign,
+                req_facing,
+                match_team,
+                &active_indestr,
+                &active_bands,
+            );
+            frame = f_s;
+            det = d_s;
+            dial = dl_s;
+            plan = p_s;
+            dx = dx_s;
+            dy = dy_s;
+            wind_eff = we_s;
+            moved_dir = md;
+            if moved_dir.is_some() && plan.is_none() {
+                let (f_p, d_p, p_p) = self.probe_reverse_facing_if_beneficial(
+                    frame,
+                    &det,
+                    dial,
+                    plan,
+                    dx,
+                    dy,
+                    wind_eff,
+                    req_facing_sign,
+                    req_facing,
+                    &active_indestr,
+                    &active_bands,
+                );
+                frame = f_p;
+                dial = d_p;
+                plan = p_p;
+            }
+        }
+        rep.repositioned_dir = moved_dir.clone();
+        rep.stamina_ratio = read_inworld_stamina_ratio(&frame, self.last_self_hp_bar.as_ref());
+
+        if self.is_stopped() {
+            rep.reason = "stopped".to_string();
+            return rep;
+        }
+
+        // 2c. TNT Flight escape
+        if plan.as_ref().is_none_or(|p| !p.use_reverse_facing || p.is_dig_shot) {
+            if let Some((f_pre_fly, fplan, fly_ang, fly_hold_ms, fly_pre_mark, fly_actual_mark)) =
+                self.maybe_execute_flight_escape(
+                    frame.clone(),
+                    &det,
+                    dial.clone(),
+                    plan.as_ref(),
+                    dx,
+                    dy,
+                    wind_eff,
+                    req_facing_sign,
+                    turn_idx,
+                    match_memory.as_deref(),
+                    &active_indestr,
+                    &active_bands,
+                )
+            {
+                rep.fired = true;
+                rep.flight_used = true;
+                rep.dx = Some(round_n(dx, 2));
+                rep.dy = Some(round_n(dy, 2));
+                rep.wind_eff = wind_eff;
+                rep.planned_angle_deg = Some(fplan.target_angle_deg);
+                rep.achieved_angle_deg = fly_ang;
+                rep.planned_force = Some(fplan.target_force);
+                rep.held_fire_ms = fly_hold_ms;
+                rep.actual_power_mark = fly_actual_mark;
+                rep.pre_fire_frame = Some(f_pre_fly);
+                if let Some(ref mut mm) = match_memory {
+                    mm.last_flight_turn = Some(turn_idx);
+                    mm.last_shot = Some(ShotOutcomeSnapshot {
+                        turn_idx,
+                        angle_deg: fly_ang.unwrap_or(fplan.target_angle_deg as f64),
+                        force: fplan.target_force,
+                        dx,
+                        dy,
+                        wind_eff,
+                        facing_sign: if fplan.target_facing == "right" { 1 } else { -1 },
+                        was_dig_shot: false,
+                        was_flight: true,
+                        was_ultimate: false,
+                        enemy_hp_before,
+                        self_xy_norm: det.self_dot.as_ref().and_then(|sd| {
+                            minimap_point_to_norm(Some((sd.x, sd.y)), det.minimap_bounds)
+                        }),
+                        hit_point_norm: None,
+                        hit_patch_solid_ratio: None,
+                        map_fingerprint: map_fp,
+                        flight_expected_norm: Some(fplan.land_xy_norm),
+                        enemy_hp_source: String::new(),
+                    });
+                }
+                rep.telemetry = json!({
+                    "match_team": match_team,
+                    "dx": rep.dx,
+                    "dy": rep.dy,
+                    "wind_eff": wind_eff,
+                    "prev_shot_outcome": rep.prev_shot_outcome,
+                    "flight_used": true,
+                    "flight_plan": {
+                        "target_facing": fplan.target_facing,
+                        "target_angle_deg": fplan.target_angle_deg,
+                        "target_force": fplan.target_force,
+                        "land_xy_norm": [fplan.land_xy_norm.0, fplan.land_xy_norm.1],
+                        "unlocks_clean_attack": fplan.unlocks_clean_attack,
+                        "reason": fplan.reason,
+                    },
+                    "achieved_angle_deg": fly_ang.map(|v| round_n(v, 2)),
+                    "held_fire_ms": fly_hold_ms,
+                    "pre_shot_power_mark": fly_pre_mark.map(|v| round_n(v, 2)),
+                    "actual_power_mark": fly_actual_mark.map(|v| round_n(v, 2)),
+                    "fired": true,
+                });
+                return rep;
+            }
+        }
+
+        // Extreme out-of-range fallback strictly inside weapon's sector
+        let mut plan = plan.unwrap_or_else(|| {
+            let (w_lo, w_hi) = resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg);
+            let (fb_ang, fb_force) =
+                best_range_angle_in_sector(dx, dy, wind_eff, w_lo, w_hi, &self.params, 98.5)
+                    .unwrap_or((if dy >= -1.2 { w_hi } else { w_lo }, 92.0));
+            let fb_sol = ShotSolution {
+                label: "极限强轰".to_string(),
+                angle_deg: fb_ang as f64,
+                force: fb_force,
+                flight_time: 3.5,
+                apex_y: 5.0,
+                impact_angle_deg: 45.0,
+                wind_drift_per_05: 0.2,
+                force_sensitivity: 0.2,
+                branch: ShotBranch::Descending,
+                tag: "极限强轰".to_string(),
+            };
+            let fb_obs = if det.terrain_mask.is_some() {
+                check_trajectory_obstruction(&det, &fb_sol, dx, dy, wind_eff, &self.params, 140, 2, None)
+            } else {
+                ObstructionResult::default()
+            };
+            let thick = if fb_obs.blocked {
+                round_n(fb_obs.solid_distance_units, 2)
+            } else {
+                0.0
+            };
+            BallisticShotPlan {
+                target_angle_deg: fb_ang,
+                target_force: fb_force,
+                solution: fb_sol,
+                obstruction: fb_obs.clone(),
+                use_trident: false,
+                is_dig_shot: fb_obs.blocked,
+                tier_tag: if fb_obs.blocked {
+                    "极限破障强轰"
+                } else {
+                    "极限强轰"
+                }
+                .to_string(),
+                obstacle_thickness_units: thick,
+                indestructible_blocked: false,
+                use_reverse_facing: false,
+            }
+        });
+
+        rep.dx = Some(round_n(dx, 2));
+        rep.dy = Some(round_n(dy, 2));
+        rep.wind_eff = wind_eff;
+        rep.planned_angle_deg = Some(plan.target_angle_deg);
+        rep.planned_force = Some(plan.target_force);
+        rep.reverse_facing = plan.use_reverse_facing;
+
+        // 2d. Facing safety sync
+        let want_facing = if plan.use_reverse_facing {
+            if req_facing == "right" { "left" } else { "right" }
+        } else {
+            req_facing
+        };
+        if dial.facing.as_deref().is_some_and(|f| f != want_facing) {
+            let btn_sync = if want_facing == "right" {
+                BTN_FACE_RIGHT
+            } else {
+                BTN_FACE_LEFT
+            };
+            for sync_try in 0..2 {
+                if self.is_stopped() {
+                    rep.reason = "stopped".to_string();
+                    return rep;
+                }
+                self.driver
+                    .touch_hold_norm(btn_sync.0, btn_sync.1, 155 + sync_try * 65);
+                if !self.sleep_check((self.cfg.step_delay_s * 0.9).max(0.18)) {
+                    rep.reason = "stopped".to_string();
+                    return rep;
+                }
+                if let Some(f_sy) = self.grab(None) {
+                    frame = f_sy;
+                    let d_sy = read_angle_dial_state(&frame);
+                    if d_sy.facing.is_some() || d_sy.angle_deg.is_some() {
+                        dial = d_sy;
+                    }
+                    if dial.facing.as_deref() == Some(want_facing) {
+                        break;
+                    }
+                }
+            }
+            if dial.facing.as_deref().is_some_and(|f| f != want_facing) && !plan.use_reverse_facing {
+                let opts = PlanOptions {
+                    det: Some(&det),
+                    trident_max_dx: 0.0,
+                    tactic_style: &self.cfg.tactic_style,
+                    known_weapon_span_deg: self.observed_weapon_span_deg,
+                    thick_obstacle_units: self.cfg.thick_obstacle_units,
+                    indestructible_zones: &active_indestr,
+                    blocked_angle_bands: &active_bands,
+                    facing_sign: Some(req_facing_sign),
+                    angle_bounds_override: None,
+                };
+                if let Some(rev_rescue) =
+                    plan_reverse_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts)
+                {
+                    self.log(&format!(
+                        "🔄 回转正向受阻，自动切换有效反身倒挂弹道 {}°/{:.1}力 避免反向开炮",
+                        rev_rescue.target_dial_deg(),
+                        rev_rescue.target_force
+                    ));
+                    plan = rev_rescue;
+                    rep.planned_angle_deg = Some(plan.target_angle_deg);
+                    rep.planned_force = Some(plan.target_force);
+                    rep.reverse_facing = true;
+                }
+            }
+        }
+
+        // 3. Closed-loop Angle Dial servoing FIRST
+        if self.is_stopped() {
+            rep.reason = "stopped".to_string();
+            return rep;
+        }
+        let servo_deadline = turn_t0 + Duration::from_secs_f64(8.5);
+        let (f_sv, mut final_dial) =
+            self.servo_angle_closed_loop(frame, plan.target_dial_deg(), Some(servo_deadline));
+        frame = f_sv;
+        if self.is_stopped() {
+            rep.reason = "stopped".to_string();
+            return rep;
+        }
+
+        if plan.use_reverse_facing && final_dial.is_some_and(|fd| fd <= 90.5) {
+            self.log(&format!(
+                "⚠ 反身倒挂调角受限在 {:.1}°（≤90°），自动转回正向 {req_facing} 常规攻击避免空过回合...",
+                final_dial.unwrap_or(90.0)
+            ));
+            let btn_back_fwd = if req_facing == "right" {
+                BTN_FACE_RIGHT
+            } else {
+                BTN_FACE_LEFT
+            };
+            for turn_try in 0..3 {
+                if self.is_stopped() {
+                    rep.reason = "stopped".to_string();
+                    return rep;
+                }
+                let nudge_ms = (self.cfg.turn_nudge_ms + turn_try * 35).max(55);
+                self.driver
+                    .touch_hold_norm(btn_back_fwd.0, btn_back_fwd.1, nudge_ms);
+                if !self.sleep_check((self.cfg.step_delay_s * 0.85).max(0.16)) {
+                    rep.reason = "stopped".to_string();
+                    return rep;
+                }
+                if let Some(f_fb) = self.grab(None) {
+                    frame = f_fb;
+                    dial = read_angle_dial_state(&frame);
+                    if dial.facing.is_none() || dial.facing.as_deref() == Some(req_facing) {
+                        break;
+                    }
+                }
+            }
+            if dial.facing.as_deref().is_some_and(|f| f != req_facing) {
+                rep.reason = "reverse_angle_clamped_below_90".to_string();
+                return rep;
+            }
+
+            let opts = PlanOptions {
+                det: Some(&det),
+                trident_max_dx: self.cfg.trident_max_dx,
+                tactic_style: &self.cfg.tactic_style,
+                known_weapon_span_deg: self.observed_weapon_span_deg,
+                thick_obstacle_units: self.cfg.thick_obstacle_units,
+                indestructible_zones: &active_indestr,
+                blocked_angle_bands: &active_bands,
+                facing_sign: Some(req_facing_sign),
+                angle_bounds_override: None,
+            };
+            let fb_plan = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts)
+                .unwrap_or_else(|| {
+                    let (w_lo, w_hi) =
+                        resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg);
+                    let (fb_ang, fb_force) =
+                        best_range_angle_in_sector(dx, dy, wind_eff, w_lo, w_hi, &self.params, 98.5)
+                            .unwrap_or((if dy >= -1.2 { w_hi } else { w_lo }, 92.0));
+                    let fb_sol = ShotSolution {
+                        label: "极限强轰".to_string(),
+                        angle_deg: fb_ang as f64,
+                        force: fb_force,
+                        flight_time: 3.5,
+                        apex_y: 5.0,
+                        impact_angle_deg: 45.0,
+                        wind_drift_per_05: 0.2,
+                        force_sensitivity: 0.2,
+                        branch: ShotBranch::Descending,
+                        tag: "极限强轰".to_string(),
+                    };
+                    let fb_obs = if det.terrain_mask.is_some() {
+                        check_trajectory_obstruction(
+                            &det,
+                            &fb_sol,
+                            dx,
+                            dy,
+                            wind_eff,
+                            &self.params,
+                            140,
+                            2,
+                            None,
+                        )
+                    } else {
+                        ObstructionResult::default()
+                    };
+                    BallisticShotPlan {
+                        target_angle_deg: fb_ang,
+                        target_force: fb_force,
+                        solution: fb_sol,
+                        obstruction: fb_obs.clone(),
+                        use_trident: false,
+                        is_dig_shot: fb_obs.blocked,
+                        tier_tag: if fb_obs.blocked {
+                            "极限破障强轰"
+                        } else {
+                            "极限强轰"
+                        }
+                        .to_string(),
+                        obstacle_thickness_units: if fb_obs.blocked {
+                            round_n(fb_obs.solid_distance_units, 2)
+                        } else {
+                            0.0
+                        },
+                        indestructible_blocked: false,
+                        use_reverse_facing: false,
+                    }
+                });
+            plan = fb_plan;
+            rep.planned_angle_deg = Some(plan.target_angle_deg);
+            rep.planned_force = Some(plan.target_force);
+            rep.reverse_facing = false;
+            let (f_sv2, fd2) = self.servo_angle_closed_loop(frame, plan.target_dial_deg(), None);
+            frame = f_sv2;
+            final_dial = fd2;
+            if self.is_stopped() {
+                rep.reason = "stopped".to_string();
+                return rep;
+            }
+        }
+
+        let final_ang = final_dial.map(|fd| {
+            if plan.use_reverse_facing {
+                round_n(180.0 - fd, 2)
+            } else {
+                fd
+            }
+        });
+        rep.achieved_angle_deg = final_ang;
+
+        let mut fire_force = plan.target_force;
+        if let Some(fa) = final_ang {
+            if (fa - plan.target_angle_deg as f64).abs() >= 0.8 && (fa > 2.0 || dy < -0.08) {
+                if let Some(re_sol) = solve_force_for_angle(
+                    dx,
+                    dy,
+                    wind_eff,
+                    fa.round(),
+                    &self.params,
+                    99.0,
+                    false,
+                    None,
+                ) {
+                    if (4.0..=99.0).contains(&re_sol.force) {
+                        fire_force = round_n(re_sol.force, 1);
+                        rep.planned_force = Some(fire_force);
+                        if det.terrain_mask.is_some()
+                            && det.self_dot.is_some()
+                            && det.enemy_dot.is_some()
+                        {
+                            let obs_final = check_trajectory_obstruction(
+                                &det,
+                                &re_sol,
+                                dx,
+                                dy,
+                                wind_eff,
+                                &self.params,
+                                160,
+                                2,
+                                None,
+                            );
+                            if obs_final.blocked && !plan.is_dig_shot {
+                                let raw_obs_f = check_trajectory_obstruction(
+                                    &det,
+                                    &re_sol,
+                                    dx,
+                                    dy,
+                                    wind_eff,
+                                    &self.params,
+                                    160,
+                                    0,
+                                    None,
+                                );
+                                let thick_f = round_n(
+                                    if raw_obs_f.blocked {
+                                        raw_obs_f.solid_distance_units
+                                    } else {
+                                        obs_final.solid_distance_units * 0.4
+                                    },
+                                    2,
+                                );
+                                self.log(&format!(
+                                    "🚧 实测调角锁定在 {fa:.1}°（受限未达 {}°）且该弹道受掩体阻挡（厚 {thick_f:.2} 距），自动切换破障连招",
+                                    plan.target_angle_deg
+                                ));
+                                let tag_f = if plan.use_reverse_facing {
+                                    "反身倒挂破障"
+                                } else if thick_f >= self.cfg.thick_obstacle_units {
+                                    "双连发破厚障"
+                                } else {
+                                    "穿山破掩体"
+                                };
+                                plan = BallisticShotPlan {
+                                    target_angle_deg: fa.round() as i32,
+                                    target_force: fire_force,
+                                    solution: re_sol,
+                                    obstruction: obs_final,
+                                    use_trident: false,
+                                    is_dig_shot: true,
+                                    tier_tag: tag_f.to_string(),
+                                    obstacle_thickness_units: thick_f,
+                                    indestructible_blocked: false,
+                                    use_reverse_facing: plan.use_reverse_facing,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Stack obstacle-aware burst props & Ultimate
+        let est_hold_s = self.calibrator.hold_ms_for_force(fire_force) as f64 / 1000.0;
+        let rem_prop_budget_s =
+            (13.8 - turn_t0.elapsed().as_secs_f64() - est_hold_s).max(0.35);
+        let (f_pr, props_used, ult_used) = self.activate_burst_props_and_ultimate(
+            frame,
+            &plan,
+            moved_dir.is_some(),
+            Some(rem_prop_budget_s),
+        );
+        frame = f_pr;
+        rep.props_used = props_used.clone();
+        rep.ultimate_used = ult_used;
+
+        // Persist ONLY high-confidence confirmed geometry
+        if let Some(ref mut mm) = match_memory {
+            if det.dx.is_some() && det.facing.is_some_and(|f| f == -1 || f == 1) {
+                let self_ok = det
+                    .self_dot
+                    .as_ref()
+                    .is_none_or(|s| s.score >= 6.0 && s.ring_ratio >= 0.60);
+                let enemy_ok = det
+                    .enemy_dot
+                    .as_ref()
+                    .is_none_or(|e| e.score >= 6.5 && e.ring_ratio >= 0.65);
+                if self_ok && enemy_ok {
+                    mm.last_dx = Some(dx);
+                    mm.last_dy = Some(dy);
+                    mm.last_facing = Some(req_facing_sign);
+                    if let Some(ref sd) = det.self_dot {
+                        mm.last_self_xy = Some((sd.x, sd.y));
+                    }
+                    if let Some(ref ed) = det.enemy_dot {
+                        mm.last_enemy_xy = Some((ed.x, ed.y));
+                    }
+                }
+            }
+        }
+
+        // 5. Calibrated Power Bar charge & release
+        if self.is_stopped() {
+            rep.reason = "stopped".to_string();
+            return rep;
+        }
+        let (_, pre_shot_mark) = estimate_power_bar_state(&frame);
+        rep.pre_fire_frame = Some(frame);
+        let hold_ms = self.calibrator.hold_ms_for_force(fire_force);
+        rep.held_fire_ms = hold_ms;
+
+        let mut combo_parts = props_used.clone();
+        if ult_used {
+            combo_parts.push("必杀".to_string());
+        }
+        let combo_txt = if combo_parts.is_empty() {
+            "平A".to_string()
+        } else {
+            combo_parts.join("+")
+        };
+        let disp_ang_hdr = if plan.use_reverse_facing {
+            format!(
+                "盘{}°→{}°",
+                final_dial.unwrap_or(plan.target_dial_deg() as f64).round() as i32,
+                final_ang.unwrap_or(plan.target_angle_deg as f64).round() as i32
+            )
+        } else {
+            format!(
+                "{}°",
+                final_ang.unwrap_or(plan.target_angle_deg as f64).round() as i32
+            )
+        };
+        self.set_state(
+            "BALLISTIC_FIRE",
+            &format!("真弹道蓄力轰炸 ({} {disp_ang_hdr} / {fire_force:.1}力)", plan.tier_tag),
+            &format!("连招[{combo_txt}] · 按住 {hold_ms}ms"),
+        );
+
+        let (ok_fire, _) = self
+            .driver
+            .touch_hold_norm(BTN_FIRE.0, BTN_FIRE.1, hold_ms);
+        if !ok_fire {
+            rep.reason = "fire_touch_failed".to_string();
+            rep.telemetry = json!({
+                "match_team": match_team,
+                "dx": rep.dx,
+                "dy": rep.dy,
+                "wind_dir": det.wind_dir,
+                "wind_mag": det.wind_mag,
+                "wind_eff": wind_eff,
+                "facing_required": req_facing,
+                "dial_before": dial_before_json,
+                "planned_angle_deg": rep.planned_angle_deg,
+                "achieved_angle_deg": rep.achieved_angle_deg,
+                "reverse_facing": plan.use_reverse_facing,
+                "planned_force": rep.planned_force,
+                "held_fire_ms": hold_ms,
+                "props_used": props_used,
+                "ultimate_used": ult_used,
+                "fired": false,
+                "reason": rep.reason,
+            });
+            return rep;
+        }
+
+        rep.fired = true;
+
+        // Save shot outcome snapshot for zero-latency evaluation on our next turn
+        if let Some(ref mut mm) = match_memory {
+            let hp_norm = if plan.is_dig_shot {
+                minimap_point_to_norm(plan.obstruction.hit_point, det.minimap_bounds)
+            } else {
+                None
+            };
+            let hp_solid = hp_norm.and_then(|hn| measure_solid_ratio_at_norm(&det, hn, 6));
+            mm.last_shot = Some(ShotOutcomeSnapshot {
+                turn_idx,
+                angle_deg: final_ang.unwrap_or(plan.target_angle_deg as f64),
+                force: fire_force,
+                dx,
+                dy,
+                wind_eff,
+                facing_sign: req_facing_sign,
+                was_dig_shot: plan.is_dig_shot,
+                was_flight: false,
+                was_ultimate: ult_used,
+                enemy_hp_before,
+                self_xy_norm: det
+                    .self_dot
+                    .as_ref()
+                    .and_then(|sd| minimap_point_to_norm(Some((sd.x, sd.y)), det.minimap_bounds)),
+                hit_point_norm: hp_norm,
+                hit_patch_solid_ratio: hp_solid,
+                map_fingerprint: map_fp,
+                flight_expected_norm: None,
+                enemy_hp_source: enemy_hp_src,
+            });
+        }
+
+        // 6. Post-shot crimson marker readout & online calibrator update
+        if self.sleep_check((self.cfg.step_delay_s * 1.4).max(0.32)) {
+            if let Some(f_after) = self.grab(det.inworld_enemy_norm) {
+                let (_, pm) = estimate_power_bar_state(&f_after);
+                rep.post_shot_frame = Some(f_after);
+                rep.actual_power_mark = pm;
+                self.calibrator
+                    .observe_actual_force(fire_force, hold_ms, pm, pre_shot_mark);
+            }
+        }
+
+        let slot_json: Vec<Value> = slots_init
+            .iter()
+            .map(|s| {
+                json!({
+                    "index": s.index,
+                    "kind": s.kind,
+                    "available": s.available,
+                    "brightness": round_n(s.brightness, 1),
+                })
+            })
+            .collect();
+
+        rep.telemetry = json!({
+            "match_team": match_team,
+            "dx": rep.dx,
+            "dy": rep.dy,
+            "minimap_debug": {
+                "box_rect": det.box_rect.map(|b| [round_n(b[0], 1), round_n(b[1], 1), round_n(b[2], 1), round_n(b[3], 1)]),
+                "box_color": det.box_color,
+                "inworld_src": det.inworld_fusion_source,
+                "self_dot": det.self_dot.as_ref().map(|d| [round_n(d.x, 1), round_n(d.y, 1), round_n(d.score, 2), round_n(d.ring_ratio, 2)]),
+                "enemy_dot": det.enemy_dot.as_ref().map(|d| [round_n(d.x, 1), round_n(d.y, 1), round_n(d.score, 2), round_n(d.ring_ratio, 2)]),
+                "n_red": det.red_dots.len(),
+                "n_blue": det.blue_dots.len(),
+            },
+            "wind_dir": det.wind_dir,
+            "wind_mag": det.wind_mag.map(|v| round_n(v, 2)),
+            "wind_conf": round_n(det.wind_conf, 3),
+            "wind_eff": wind_eff,
+            "facing_required": req_facing,
+            "dial_before": dial_before_json,
+            "dial_after_slope": {
+                "facing": dial.facing,
+                "angle_deg": dial.angle_deg.map(|v| round_n(v, 2)),
+                "sector_min_deg": dial.sector_min_deg.map(|v| round_n(v, 2)),
+                "sector_max_deg": dial.sector_max_deg.map(|v| round_n(v, 2)),
+            },
+            "repositioned_dir": moved_dir,
+            "stamina_ratio": rep.stamina_ratio.map(|v| round_n(v, 3)),
+            "plan": {
+                "tier_tag": plan.tier_tag,
+                "target_angle_deg": plan.target_angle_deg,
+                "target_dial_deg": plan.target_dial_deg(),
+                "use_reverse_facing": plan.use_reverse_facing,
+                "target_force": round_n(fire_force, 2),
+                "is_dig_shot": plan.is_dig_shot,
+                "obstacle_thickness_units": round_n(plan.obstacle_thickness_units, 2),
+                "obstructed": plan.obstruction.blocked,
+                "hit_progress": round_n(plan.obstruction.hit_progress, 3),
+                "solid_distance_units": round_n(plan.obstruction.solid_distance_units, 2),
+            },
+            "skill_slots_before": slot_json,
+            "ultimate_ready_before": ult_ready_init,
+            "ultimate_glow_before": round_n(ult_glow_init, 3),
+            "ultimate_used": ult_used,
+            "flight_used": false,
+            "reverse_facing": plan.use_reverse_facing,
+            "prev_shot_outcome": rep.prev_shot_outcome,
+            "indestructible_zones_count": active_indestr.len(),
+            "blocked_angle_bands_count": active_bands.len(),
+            "props_used": props_used,
+            "achieved_angle_deg": final_ang.map(|v| round_n(v, 2)),
+            "achieved_dial_deg": final_dial.map(|v| round_n(v, 2)),
+            "held_fire_ms": hold_ms,
+            "pre_shot_power_mark": pre_shot_mark.map(|v| round_n(v, 2)),
+            "actual_power_mark": rep.actual_power_mark.map(|v| round_n(v, 2)),
+            "calibrator_before": cal_before,
+            "calibrator_after": {
+                "ms_per_force": round_n(self.calibrator.ms_per_force, 3),
+                "offset_ms": round_n(self.calibrator.offset_ms, 2),
+                "samples": self.calibrator.samples,
+            },
+            "fired": true,
+        });
+
+        let w_txt = if wind_eff > 0.05 {
+            format!("顺风+{wind_eff:.1}")
+        } else if wind_eff < -0.05 {
+            format!("逆风{wind_eff:.1}")
+        } else {
+            "无风".to_string()
+        };
+        let ang_txt = if plan.use_reverse_facing {
+            let d_txt = final_dial
+                .map(|v| format!("{v:.1}°"))
+                .unwrap_or_else(|| format!("{}°", plan.target_dial_deg()));
+            let w_ang_txt = final_ang
+                .map(|v| format!("{v:.1}°"))
+                .unwrap_or_else(|| format!("{}°", plan.target_angle_deg));
+            format!("盘角{d_txt}(反身等效{w_ang_txt})")
+        } else {
+            final_ang
+                .map(|v| format!("{v:.1}°"))
+                .unwrap_or_else(|| format!("{}°", plan.target_angle_deg))
+        };
+        let pm_txt = rep
+            .actual_power_mark
+            .map(|v| format!(" → 实测红标 {v:.1}力"))
+            .unwrap_or_default();
+        self.log(&format!(
+            "🔥 真弹道发射 [{}]：距={dx:.1} 高={dy:+.1} {w_txt} | 角度={ang_txt} 目标={fire_force:.1}力 (按住{hold_ms}ms{pm_txt}) | 连招=[{combo_txt}]",
+            plan.tier_tag
+        ));
+        rep
+    }
+}

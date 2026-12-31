@@ -4,6 +4,8 @@ members = [
     "crates/tnt-core",
     "crates/tnt-platform",
     "crates/tnt-vision",
+    "crates/tnt-ai",
+    "crates/tnt-automation",
 ]
 
 [workspace.package]
