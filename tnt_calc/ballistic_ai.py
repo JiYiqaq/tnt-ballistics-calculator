@@ -698,8 +698,17 @@ def detect_ultimate_ready(frame_u8: Optional[np.ndarray]) -> Tuple[bool, float]:
 
 
 def classify_skill_bar_slots(frame_u8: Optional[np.ndarray]) -> List[SkillSlotState]:
-    """Classify the 6 bottom prop slots into `damage_boost` (43%), `extra_shots` (+2), `trident` (×3), or `empty`,
-    and evaluate whether each occupied slot is currently bright/affordable (`available=True`) vs dimmed (`False`).
+    """Classify the 6 bottom prop slots into core stamina attack props (`damage_boost`, `extra_shots`, `trident`),
+    battlefield pickup/consumable props (`other`), or `empty`, and evaluate whether each occupied slot is
+    currently bright/affordable (`available=True`) vs dimmed (`False`).
+
+    Layout & robustness invariants verified across live 1080p/720p Q7 matches:
+    - **Slots 0–2 (left 3 slots)** are the permanent stamina attack slots (`+XX% 增伤`, `+2 连发`, `×3 三叉`).
+      Upgraded damage-boost icons (`46%`, `50%`, etc.) add a bright gold border/text (`gold_amber ~= 0.45`),
+      so `damage_boost` MUST be detected from its crimson red arrow (`true_crimson` / upper-half `up_crimson`)
+      rather than penalizing high `gold_amber`!
+    - **Slots 3–5 (right 3 slots)** hold battlefield crate pickups / consumables (e.g., red-cross Medical Kit
+      `医疗包`, freeze, stealth, bombs) and MUST NEVER be classified as `damage_boost` / `extra_shots` / `trident`!
     """
     out: List[SkillSlotState] = []
     if frame_u8 is None or frame_u8.ndim != 3:
@@ -733,23 +742,51 @@ def classify_skill_bar_slots(frame_u8: Optional[np.ndarray]) -> List[SkillSlotSt
         edge_energy = float(np.abs(np.diff(pf, axis=1)).mean() + np.abs(np.diff(pf, axis=0)).mean())
 
         # Empty translucent teal slot: smooth blurred map background has edge_energy <= 9.5, whereas real
-        # vector prop icons (43%, +2, ×3) have crisp internal glyph strokes with edge_energy >= 16.0!
+        # vector prop icons (43%/46%, +2, ×3, medkit, etc.) have crisp internal glyph strokes (>= 16.0)!
         if edge_energy < 11.5 or std_val < 16.0:
             out.append(SkillSlotState(index=idx, xy=(sx, sy), kind="empty", available=False, brightness=p90_max))
             continue
 
-        # Distinguishes crimson-red 43% arrow (low G < 80, R - G > 85) from vivid orange-gold +2 bullets
-        # (high G >= 75, R > B + 50, G > B + 30; gold_amber ~0.33 vs strict crimson ~0.09 on real 1080p HUD)
-        # so full-brightness +2 连发 (Slot 1) is NEVER misclassified as 43%!
+        # Empirically calibrated across 1080p/900p/720p gameplay + mid-turn stamina depletion (`scr_000051` -> `scr_000054`):
+        # - True LIT (stamina-affordable) icons have p90_max = 225..255 AND p90_chroma = 170..244
+        # - Mid-turn stamina-depleted icons drop to p90_max = 170..212 (even with white keybind hint overlay!)
+        # - Sniper-locked / enemy-turn / explosion-flash icons have p90_max <= 200 or p90_chroma <= 137
+        available = bool(p90_max >= 218.0 and p90_chroma >= 160.0)
+
+        # Slots 3..5 strictly hold battlefield pickup / consumable items (e.g. red-cross Medical Kit) —
+        # NEVER misclassify them as core stamina attack combos!
+        if idx >= 3:
+            out.append(
+                SkillSlotState(
+                    index=idx,
+                    xy=(sx, sy),
+                    kind="other",
+                    available=available,
+                    brightness=round(p90_max, 1),
+                )
+            )
+            continue
+
+        # Distinguishes crimson-red damage-boost arrow (any tier: 30%/40%/43%/46%/50%+ — true_crimson ~0.18..0.20,
+        # upper-half up_crimson ~0.28..0.30 even when upgraded 46%+ gold text/border raises gold_amber to ~0.46)
+        # from vivid orange-gold +2 bullets (true_crimson ~0.074, up_crimson ~0.11, gold_amber ~0.32)
+        # and electric cyan-blue ×3 trident (blue_trident ~0.72).
         true_crimson = float(((r > g + 85) & (g < 80) & (r > b + 40) & (r > 110)).mean())
+        ph = patch.shape[0]
+        ru, gu, bu = r[: max(1, ph // 2)], g[: max(1, ph // 2)], b[: max(1, ph // 2)]
+        up_crimson = float(((ru > gu + 85) & (gu < 80) & (ru > bu + 40) & (ru > 110)).mean())
+        dim_rc = float(((r * 10 > g * 16) & (r > g + 30) & (r > b + 15) & (r > 65)).mean())
+        up_dim_rc = float(((ru * 10 > gu * 16) & (ru > gu + 30) & (ru > bu + 15) & (ru > 65)).mean())
         gold_amber = float(((r > b + 50) & (g > b + 30) & (g >= 75) & (r > 100)).mean())
         blue_trident = float(((b > r + 55) & (g > r + 25) & (b > 105)).mean())
 
-        if blue_trident >= 0.14 and true_crimson < 0.05 and gold_amber < 0.08:
-            kind = "trident"
-        elif true_crimson >= 0.12 and true_crimson >= gold_amber * 0.65:
+        if true_crimson >= 0.13 or up_crimson >= 0.20:
             kind = "damage_boost"
-        elif gold_amber >= 0.12 and gold_amber > true_crimson * 1.5:
+        elif (not available) and dim_rc >= 0.095 and up_dim_rc >= 0.14:
+            kind = "damage_boost"
+        elif (blue_trident >= 0.45 or (blue_trident >= 0.14 and idx == 2)) and true_crimson < 0.05 and gold_amber < 0.08:
+            kind = "trident"
+        elif gold_amber >= 0.12 and true_crimson < 0.12 and up_crimson < 0.18:
             kind = "extra_shots"
         elif true_crimson >= 0.06 and true_crimson >= gold_amber:
             kind = "damage_boost"
@@ -767,11 +804,6 @@ def classify_skill_bar_slots(frame_u8: Optional[np.ndarray]) -> List[SkillSlotSt
             out.append(SkillSlotState(index=idx, xy=(sx, sy), kind="empty", available=False, brightness=p90_max))
             continue
 
-        # Empirically calibrated across 1080p/900p gameplay + mid-turn stamina depletion (`scr_000051` -> `scr_000054`):
-        # - True LIT (stamina-affordable) icons have p90_max = 225..255 AND p90_chroma = 170..244
-        # - Mid-turn stamina-depleted icons drop to p90_max = 170..212 (even with white keybind hint overlay!)
-        # - Sniper-locked / enemy-turn / explosion-flash icons have p90_max <= 200 or p90_chroma <= 137
-        available = bool(p90_max >= 218.0 and p90_chroma >= 160.0)
         out.append(
             SkillSlotState(
                 index=idx,
@@ -2086,7 +2118,7 @@ class BallisticTurnExecutor:
             def _find_affordable_slot(cur_slots: List[SkillSlotState], kind: str) -> Optional[SkillSlotState]:
                 if kind == "trident" and trident_used:
                     return None
-                return next((s for s in cur_slots if s.kind == kind and s.available), None)
+                return next((s for s in cur_slots if s.index < 3 and s.kind == kind and s.available), None)
 
             # Fast initial pair when full-stamina (taps first 2 affordable items before 1st verification frame,
             # saving ~0.35s of the 15s turn countdown while still checking live HUD for 3rd/4th stamina combos!)

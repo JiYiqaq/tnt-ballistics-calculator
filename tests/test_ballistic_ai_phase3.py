@@ -1583,4 +1583,111 @@ def test_stop_event_aborts_before_firing_shot():
     assert sim.fired_hold_ms is None
 
 
+def test_v2172_upgraded_46pct_damage_boost_and_slot3_medkit_isolation():
+    """Regression test for v2.17.2:
+    1. Upgraded damage-boost icons (`46%`, `50%`, etc.) carry heavy golden text/border (`gold_amber ~= 0.46`)
+       on top of the crimson arrow (`true_crimson ~= 0.19`). Slot 0 MUST still classify as `damage_boost`
+       (both lit and dimmed), NEVER `extra_shots` (which caused unobstructed turns to fire plain `平A`).
+    2. Battlefield pickup items in Slots 3..5 (especially a red-cross Medical Kit `医疗包` in Slot 3 or blue
+       Freeze item in Slot 4) MUST strictly classify as `other`, NEVER `damage_boost` / `trident`, so the AI
+       taps Slot 0 twice for real double damage boost and NEVER consumes Slot 3's Medical Kit!
+    """
+    f = _render_synthetic_battle_hud(
+        facing="left",
+        angle_deg=59.0,
+        sector_min_deg=47.0,
+        sector_max_deg=84.0,
+        rage_ready=False,
+        active_slots=("damage_boost", "extra_shots", "trident", "empty", "empty", "empty"),
+    )
+    H, W = f.shape[:2]
+
+    # Paint realistic upgraded 46% icon in Slot 0: upper crimson arrow + heavy bright gold 46% lower half/border
+    sx0, sy0 = SKILL_SLOT_XYS[0]
+    x1, x2 = int(round((sx0 - 0.020) * W)), int(round((sx0 + 0.020) * W))
+    y1, y2 = int(round((sy0 - 0.028) * H)), int(round((sy0 + 0.028) * H))
+    f[y1:y2, x1:x2] = (232, 188, 42)  # Heavy bright gold background/text (~55% gold_amber)
+    ph = y2 - y1
+    pw = x2 - x1
+    # Upper crimson arrow occupying ~20% of full patch (~36% of upper half)
+    f[y1 + 2 : y1 + int(ph * 0.50), x1 + int(pw * 0.22) : x1 + int(pw * 0.72)] = (224, 34, 36)
+    f[y1 + 4 : y2 - 4 : 5, x1 + 4 : x2 - 4] = (26, 28, 34)  # Crisp internal strokes
+
+    # Paint a bright white + crimson-red Medical Kit (`医疗包`) in Slot 3 and cyan Freeze prop in Slot 4
+    sx3, sy3 = SKILL_SLOT_XYS[3]
+    mx1, mx2 = int(round((sx3 - 0.020) * W)), int(round((sx3 + 0.020) * W))
+    my1, my2 = int(round((sy3 - 0.028) * H)), int(round((sy3 + 0.028) * H))
+    f[my1:my2, mx1:mx2] = (242, 244, 246)  # White medical box
+    f[my1 + 4 : my1 + int((my2 - my1) * 0.60), mx1 + 8 : mx2 - 8] = (220, 28, 36)  # Big crimson red cross!
+    f[my1 + 5 : my2 - 5 : 6, mx1 + 6 : mx2 - 6] = (32, 32, 36)
+
+    sx4, sy4 = SKILL_SLOT_XYS[4]
+    fx1, fx2 = int(round((sx4 - 0.020) * W)), int(round((sx4 + 0.020) * W))
+    fy1, fy2 = int(round((sy4 - 0.028) * H)), int(round((sy4 + 0.028) * H))
+    f[fy1:fy2, fx1:fx2] = (32, 175, 245)  # Blue pickup item
+    f[fy1 + 5 : fy2 - 5 : 6, fx1 + 6 : fx2 - 6] = (22, 30, 42)
+
+    slots = classify_skill_bar_slots(f)
+    assert slots[0].kind == "damage_boost" and slots[0].available is True, f"got slot0={slots[0]}"
+    assert slots[1].kind == "extra_shots" and slots[1].available is True, f"got slot1={slots[1]}"
+    assert slots[2].kind == "trident" and slots[2].available is True, f"got slot2={slots[2]}"
+    assert slots[3].kind == "other", f"Slot 3 Medkit must be 'other', got {slots[3]}"
+    assert slots[4].kind == "other", f"Slot 4 pickup must be 'other', got {slots[4]}"
+    assert slots[5].kind == "empty"
+
+    # Dimmed (post-shot / stamina-depleted) 46% in Slot 0 must also stay `damage_boost` with `available=False`
+    f_dim = np.clip(f.astype(np.float32) * 0.58, 0, 255).astype(np.uint8)
+    slots_dim = classify_skill_bar_slots(f_dim)
+    assert slots_dim[0].kind == "damage_boost" and slots_dim[0].available is False, f"got dim slot0={slots_dim[0]}"
+    assert slots_dim[3].kind == "other" and slots_dim[3].available is False
+
+    # End-to-end verification: unobstructed turn taps Slot 0 TWICE and NEVER taps Slot 3 (Medkit)!
+    tapped_slots: List[int] = []
+
+    class _Recording46Driver:
+        def __init__(self, frame_u8: np.ndarray):
+            self._frame = frame_u8
+            self.fired_ms: Optional[int] = None
+
+        def capture_frame(self) -> np.ndarray:
+            return self._frame.copy()
+
+        def tap_norm(self, rx: float, ry: float) -> Tuple[bool, Tuple[int, int]]:
+            for i, (sx, sy) in enumerate(SKILL_SLOT_XYS):
+                if abs(rx - sx) < 0.02 and abs(ry - sy) < 0.03:
+                    tapped_slots.append(i)
+            return (True, (int(rx * W), int(ry * H)))
+
+        def touch_hold_norm(self, rx: float, ry: float, duration_ms: int = 80) -> Tuple[bool, Tuple[int, int]]:
+            if rx > 0.80 and ry > 0.72:
+                self.fired_ms = duration_ms
+            return (True, (int(rx * W), int(ry * H)))
+
+    drv = _Recording46Driver(f)
+    det = FrameDetection(
+        self_dot=DotCandidate(x=425.0, y=160.0, score=9.0, ring_ratio=1.0),
+        enemy_dot=DotCandidate(x=255.0, y=163.0, score=10.0, ring_ratio=1.0),
+        box_rect=(321.0, 95.0, 492.0, 196.0),
+        box_width=171.0,
+        dx=11.9,
+        dy=-0.3,
+        facing=-1,
+        wind_dir=1,
+        wind_mag=5.7,
+        pass_visible=True,
+    )
+    ex = BallisticTurnExecutor(
+        driver=drv,  # type: ignore[arg-type]
+        params=PhysicsParams(),
+        calibrator=PowerChargeCalibrator(ms_per_force=51.25, offset_ms=160.0),
+        turn_cfg=BallisticTurnConfig(tactic_style="smart_siege", step_delay_s=0.01),
+    )
+    rep = ex.execute_turn(f, det, match_team="blue")
+    assert rep.fired is True
+    assert rep.props_used == ["+43%增伤", "+43%增伤"]
+    assert tapped_slots == [0, 0], f"Expected two taps on Slot 0 (46%), got {tapped_slots}"
+    assert 3 not in tapped_slots, "MUST NEVER tap Slot 3 (Medical Kit)!"
+
+
+
 
