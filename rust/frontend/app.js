@@ -90,7 +90,7 @@
       ctx.lineTo(sx, H - padB);
       ctx.stroke();
       ctx.fillStyle = "#64748b";
-      ctx.font = "11px 'Segoe UI', 'Microsoft YaHei UI', sans-serif";
+      ctx.font = "11px 'Segoe UI', 'Noto Sans SC', 'DengXian', 'Microsoft YaHei', sans-serif";
       ctx.fillText(gx.toFixed(0), sx - 4, H - 10);
     }
 
@@ -134,7 +134,7 @@
         ctx.setLineDash([]);
         ctx.globalAlpha = 1.0;
         ctx.fillStyle = colors[i % colors.length];
-        ctx.font = "600 12px 'Segoe UI', 'Microsoft YaHei UI', sans-serif";
+        ctx.font = "600 12px 'Segoe UI', 'Noto Sans SC', 'DengXian', 'Microsoft YaHei', sans-serif";
         ctx.fillText(
           `${t.tier_name} ${Math.round(t.angle_deg)}° / ${t.force.toFixed(1)}力 (${t.badge_text})`,
           Math.min(W - 190, Math.max(padL + 6, toX(apexPt[0]) - 60)),
@@ -181,7 +181,7 @@
     ctx.roundRect(W - 126, 8, 116, 24, 6);
     ctx.fill();
     ctx.fillStyle = Math.abs(w) < 0.05 ? "#94a3b8" : (w > 0 ? "#4ade80" : "#fb923c");
-    ctx.font = "600 11.5px 'Segoe UI', 'Microsoft YaHei UI', sans-serif";
+    ctx.font = "600 11.5px 'Segoe UI', 'Noto Sans SC', 'DengXian', 'Microsoft YaHei', sans-serif";
     ctx.fillText(wTxt, W - 118, 24);
   }
 

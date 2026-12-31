@@ -14,8 +14,8 @@
   --success: #059669;
   --warning: #d97706;
   --radius: 10px;
-  --font-sans: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
-  --font-mono: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
+  --font-sans: "Segoe UI", "Noto Sans SC", "HarmonyOS Sans SC", "PingFang SC", "DengXian", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "Noto Sans SC", "DengXian", "Microsoft YaHei", monospace;
 }
 
 * {
@@ -402,11 +402,11 @@ label.chk {
 }
 
 .tier-unit {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 500;
   margin-left: 3px;
   letter-spacing: 0;
-  opacity: 0.88;
+  opacity: 0.92;
 }
 
 .tier-meta {
