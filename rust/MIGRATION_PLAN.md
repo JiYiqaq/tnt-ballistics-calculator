@@ -103,9 +103,9 @@ tnt-app (GUI / 悬浮 HUD / 热键)
 | 阶段 | 范围 | 交付产物 | 完成标准（Gate） |
 | --- | --- | --- | --- |
 | **Phase 0（已完成）** | 隔离基线与蓝图冻结 | `rust/README.md`、`rust/MIGRATION_PLAN.md`、`.gitignore` 双重隔离 | 根目录 Python 主线零修改、全部既有 pytest 通过 |
-| **Phase 1（环境 + 核心数学）** | 安装 `rustup` + MSVC；建立 `rust/Cargo.toml` 与 `tnt-core` | 物理弹道、参考表、校准、配置契约、区服表 + 黄金测试 | `cargo test -p tnt-core` 全绿；与 `test_physics.py` 数值 100% 对齐 |
-| **Phase 2（平台能力层）** | `tnt-platform` | Win32 窗口跟踪/截图、直连 ADB socket、模拟器发现、DPAPI 保险库、热键/输入监听 | 本机实机抓帧、ADB 零拷贝解码、DPAPI 读写隔离自测通过 |
-| **Phase 3（视觉与 ONNX）** | `tnt-vision` | 拆分后的视觉管线 + `ort` 加载 `tnt_minimap_seg.onnx` + 离线帧批测 CLI | 离线对局帧识别率与 mask IoU 对齐 `v2.17.2`，单帧耗时显著优于 Python |
+| **Phase 1（已完成）** | 安装 `rustup` + MSVC；建立 `rust/Cargo.toml` 与 `tnt-core` | 物理弹道、300 点参考表、校准、隔离配置契约、区服表 + `golden/core_golden.json` + 性能基准 | `cargo test -p tnt-core` 6/6 全绿、`clippy -D warnings` 0 警告；300 点表求解提速 **37.1x**（`55.15 ms -> 1.49 ms`），精度小数点后 5 位一致 |
+| **Phase 2（已完成）** | `tnt-platform` | Win32 窗口跟踪/GDI 复用抓屏、直连 ADB Smart-Socket + raw/PNG 解码 + 后台抓帧、模拟器管理、DPAPI 保险库、输入监听、崩溃守护、隐私安全反馈包导出 | `cargo test -p tnt-platform` 5/5 全绿（含实机 Windows DPAPI 往返、隐私安全 ZIP 导出）、`clippy -D warnings` 0 警告 |
+| **Phase 3（下一阶段）** | `tnt-vision` | 拆分后的视觉管线 + `ort` 加载 `tnt_minimap_seg.onnx` + 离线帧批测 CLI | 离线对局帧识别率与 mask IoU 对齐 `v2.17.2`，单帧耗时显著优于 Python |
 | **Phase 4（弹道 AI + 自动化）** | `tnt-ai` + `tnt-automation` | 完整弹道规划、在线学习、挂机状态机、录制与磁盘熔断 + 无头实机试跑 CLI | 关键场景决策回放 100% 对齐；可在无 GUI 模式下端到端实机联调 |
 | **Phase 5（桌面 UI 换壳）** | `tnt-app`（Tauri v2 或 Slint） | 主窗口、弹道画布、透明穿透 `live_hud`、区域框选、设置与挂机面板 | 高 DPI、中文 IME、悬浮跟随穿透与热键实测稳定 |
 | **Phase 6（并行灰度与发布）** | 打包 `rust/dist/` 独立绿色包 | 独立纯 Rust `.exe` + 体积/启动/多开压测报告 | 与 Python 版并行实机验证无回归后，再决定是否切为主发布版本 |

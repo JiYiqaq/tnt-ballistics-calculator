@@ -39,32 +39,25 @@ rust/
 
 ---
 
-## 三、本机环境检查结果与准备步骤（Windows `cmd`）
+## 三、本机环境状态（Windows x64，已就绪）
 
-基线探测时间：2026-12-31（Windows x64）：
+核验时间：2026-12-31：
 
 | 组件 | 当前状态 | 说明 |
 | --- | --- | --- |
-| `rustc` / `cargo` (`rustup`) | **未安装** | 需安装 `x86_64-pc-windows-msvc` 默认工具链 |
-| Visual Studio C++ Build Tools (MSVC) | **未安装** | 链接 `windows` crate 与 `ort` (ONNX Runtime) 必需 |
-| `winget` | 已就绪 | 可用于一键安装上述两项 |
+| `rustc` / `cargo` / `clippy` | **已就绪 (`1.101.0`)** | 默认工具链 `stable-x86_64-pc-windows-msvc` |
+| Visual Studio 2022 C++ Build Tools | **已就绪 (MSVC `14.44`)** | `link.exe` 与 Windows 10 SDK (`10.0.19041.0`) 均验证可链接 |
 | `WebView2 Runtime` | 已就绪 (`147.0.3912.98`) | 若 GUI 采用 Tauri v2，开箱即用 |
 | `Node.js` / `npm` | 已就绪 | 若 GUI 采用 Tauri v2 前端，可直接构建 |
-| GPU | `NVIDIA GeForce GTX 1650 Ti` (4 GB) + `AMD Radeon` | `ort` 默认以高兼容 CPU 推理为基线，支持后续扩展 DirectML/CUDA 加速 |
+| GPU | `NVIDIA GeForce GTX 1650 Ti` (4 GB) + `AMD Radeon` | `ort` 默认以高兼容 CPU 推理为基线，支持后续扩展 DirectML 加速 |
 
-### 在 VS Code `cmd` 终端安装 Rust 工具链
+### 常用构建与验证命令（VS Code `cmd`）
 
-1. **安装 Visual Studio 2022 C++ 生成工具（含 Windows 10/11 SDK 与 MSVC 链接器）**：
-   ```cmd
-   winget install -e --id Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-   ```
-2. **安装 `rustup`（含 `rustc`、`cargo`、`clippy`、`rustfmt`）**：
-   ```cmd
-   winget install -e --id Rustlang.Rustup
-   ```
-3. **重开一个 `cmd` 终端，验证工具链就绪**：
-   ```cmd
-   rustc --version && cargo --version && rustup show active-toolchain
-   ```
+```cmd
+cd /d "g:\tnt\rust" && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
+```
 
-> 验证通过后，即可直接启动 `MIGRATION_PLAN.md` 中的 **Phase 1（`tnt-core` 物理弹道核心 + 黄金数值对齐测试）**。
+运行弹道求解性能基准（`--release`）：
+```cmd
+cd /d "g:\tnt\rust" && cargo run --release -p tnt-core --example bench_physics
+```
