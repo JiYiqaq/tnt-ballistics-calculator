@@ -67,7 +67,7 @@
         ctx.strokeRect(wiX, wiY, wiW, wiH);
         ctx.setLineDash([]);
 
-        ctx.font = "600 12px 'Segoe UI', 'Noto Sans SC', 'DengXian', 'Microsoft YaHei', sans-serif";
+        ctx.font = "600 12px 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif";
         ctx.fillStyle = "#f0abfc";
         ctx.fillText("小地图识别区", mmX + 6, mmY + 16);
         ctx.fillStyle = "#fde68a";
@@ -87,7 +87,7 @@
     ctx.fill();
     ctx.stroke();
 
-    ctx.font = "600 13px 'Segoe UI', 'Noto Sans SC', 'DengXian', 'Microsoft YaHei', sans-serif";
+    ctx.font = "600 13px 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif";
     ctx.fillStyle = "#0f172a";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";

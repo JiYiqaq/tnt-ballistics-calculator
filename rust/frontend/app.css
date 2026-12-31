@@ -14,8 +14,8 @@
   --success: #059669;
   --warning: #d97706;
   --radius: 10px;
-  --font-sans: "Segoe UI", "Noto Sans SC", "HarmonyOS Sans SC", "PingFang SC", "DengXian", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-  --font-mono: "Cascadia Mono", "Consolas", "Noto Sans SC", "DengXian", "Microsoft YaHei", monospace;
+  --font-sans: "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", "Microsoft YaHei", monospace;
 }
 
 * {
@@ -449,16 +449,30 @@ label.chk input[type="checkbox"] {
 
 .tier-nums {
   display: flex;
-  align-items: baseline;
-  gap: 14px;
+  align-items: flex-end;
+  gap: 24px;
   font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
-  margin: 1px 0 3px;
+  margin: 2px 0 4px;
+}
+
+.tier-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.tier-sub {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  line-height: 1.2;
 }
 
 .tier-angle {
   font-size: 24px;
   font-weight: 700;
+  line-height: 1.12;
   letter-spacing: -0.3px;
   color: #0369a1;
 }
@@ -466,16 +480,9 @@ label.chk input[type="checkbox"] {
 .tier-force {
   font-size: 24px;
   font-weight: 700;
+  line-height: 1.12;
   letter-spacing: -0.3px;
   color: #c2410c;
-}
-
-.tier-unit {
-  font-size: 14px;
-  font-weight: 500;
-  margin-left: 3px;
-  letter-spacing: 0;
-  opacity: 0.9;
 }
 
 .tier-meta {
