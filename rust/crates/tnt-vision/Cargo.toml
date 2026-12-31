@@ -1,0 +1,16 @@
+[package]
+name = "tnt-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Real-time computer vision, template NCC, HUD detectors, and ONNX minimap segmentation for TNT Ballistics Calculator"
+
+[dependencies]
+tnt-core = { path = "../tnt-core" }
+tnt-platform = { path = "../tnt-platform" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rustfft = "6"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-20"] }

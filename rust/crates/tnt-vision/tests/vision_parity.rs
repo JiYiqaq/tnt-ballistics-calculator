@@ -1,0 +1,506 @@
+//! Golden parity & benchmark tests for `tnt-vision` against Python v2.17.2.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use serde::Deserialize;
+use tnt_core::physics::PhysicsParams;
+use tnt_platform::frame::RgbFrame;
+use tnt_vision::{
+    analyze_rois, build_6ch_input_f32, build_terrain_and_ceiling_masks, clamp_safe_target_xy,
+    detect_minimap_bounds_ex, detect_minimap_dots, detect_overhead_ceiling, detect_viewport_box,
+    detect_wind, is_onnx_seg_available, load_template_rgb, match_template_ncc,
+    predict_minimap_probs, recommend_tiered_shots, reset_session_for_tests, AnalyzeRoisOptions,
+    DotCandidate, FrameDetection, Mask2D, MinimapTerrainCache, RgbF32, TemporalSmoother,
+    WIND_DIGIT_BITMAPS,
+};
+
+#[derive(Debug, Deserialize)]
+struct GoldenDot {
+    x: f64,
+    y: f64,
+    score: f64,
+    ring: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenTier {
+    tier_name: String,
+    angle: f64,
+    force: f64,
+    blocked: bool,
+    ceiling_blocked: bool,
+    is_dig_fallback: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenMinimap {
+    bounds: [usize; 4],
+    bezel_quality: f64,
+    box_rect: Option<[f64; 4]>,
+    box_color: Option<String>,
+    blue_dots: Vec<GoldenDot>,
+    red_dots: Vec<GoldenDot>,
+    onnx_input_ch5_mean: f64,
+    onnx_input_ch5_max: f64,
+    onnx_solid_mean: f64,
+    onnx_solid_floor_prob: f64,
+    onnx_solid_sky_prob: f64,
+    onnx_ceil_mean: f64,
+    onnx_ceil_roof_prob: f64,
+    classic_solid_count: usize,
+    onnx_solid_count: usize,
+    src_classic: String,
+    src_onnx: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenWind {
+    zero: (i32, f64, f64),
+    right_2_8: (i32, f64, f64),
+    left_4_8: (i32, f64, f64),
+}
+
+#[derive(Debug, Deserialize)]
+struct GoldenAnalyze {
+    dx: f64,
+    dy: f64,
+    facing: i32,
+    wind_dir: i32,
+    wind_mag: f64,
+    tiers: Vec<GoldenTier>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VisionGolden {
+    minimap: GoldenMinimap,
+    wind: GoldenWind,
+    analyze_rois: GoldenAnalyze,
+    ncc_hdr_my_bag: Option<[f64; 3]>,
+    clamp_cases: Vec<[f64; 2]>,
+    clamp_expected: Vec<[f64; 2]>,
+}
+
+fn load_golden() -> VisionGolden {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("golden")
+        .join("vision_golden.json");
+    let raw = std::fs::read_to_string(&path).expect("vision_golden.json missing");
+    serde_json::from_str(&raw).expect("vision_golden.json invalid")
+}
+
+fn make_synthetic_minimap() -> RgbF32 {
+    let mut mm = RgbF32::filled(198, 320, [0.45, 0.72, 0.90]);
+    let fill_rect = |img: &mut RgbF32, y0: usize, y1: usize, x0: usize, x1: usize, rgb: [f32; 3]| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.set_pixel(y, x, rgb);
+            }
+        }
+    };
+    fill_rect(&mut mm, 0, 198, 0, 8, [0.06, 0.08, 0.11]);
+    fill_rect(&mut mm, 0, 198, 312, 320, [0.06, 0.08, 0.11]);
+    fill_rect(&mut mm, 0, 4, 0, 320, [0.06, 0.08, 0.11]);
+    fill_rect(&mut mm, 194, 198, 0, 320, [0.06, 0.08, 0.11]);
+
+    fill_rect(&mut mm, 140, 192, 10, 310, [0.38, 0.27, 0.16]);
+    fill_rect(&mut mm, 139, 142, 10, 310, [0.04, 0.04, 0.04]);
+
+    fill_rect(&mut mm, 98, 142, 148, 172, [0.32, 0.24, 0.18]);
+    fill_rect(&mut mm, 97, 100, 147, 173, [0.04, 0.04, 0.04]);
+    fill_rect(&mut mm, 97, 142, 147, 150, [0.04, 0.04, 0.04]);
+    fill_rect(&mut mm, 97, 142, 170, 173, [0.04, 0.04, 0.04]);
+
+    fill_rect(&mut mm, 6, 64, 80, 240, [0.26, 0.16, 0.11]);
+    fill_rect(&mut mm, 62, 66, 80, 240, [0.04, 0.04, 0.04]);
+    fill_rect(&mut mm, 6, 66, 79, 82, [0.04, 0.04, 0.04]);
+    fill_rect(&mut mm, 6, 66, 238, 241, [0.04, 0.04, 0.04]);
+
+    let box_col = [0.12, 0.96, 0.22];
+    fill_rect(&mut mm, 72, 74, 36, 177, box_col);
+    fill_rect(&mut mm, 153, 155, 36, 177, box_col);
+    fill_rect(&mut mm, 72, 155, 36, 38, box_col);
+    fill_rect(&mut mm, 72, 155, 175, 177, box_col);
+
+    let draw_dot = |img: &mut RgbF32, cx: f64, cy: f64, col: [f32; 3]| {
+        for y in 0..198 {
+            for x in 0..320 {
+                let d = (x as f64 - cx).hypot(y as f64 - cy);
+                if (3.2..=5.2).contains(&d) {
+                    img.set_pixel(y, x, [0.03, 0.03, 0.03]);
+                } else if d < 3.2 {
+                    img.set_pixel(y, x, col);
+                }
+            }
+        }
+    };
+    draw_dot(&mut mm, 74.0, 134.0, [0.16, 0.68, 0.98]);
+    draw_dot(&mut mm, 248.0, 134.0, [0.96, 0.16, 0.16]);
+    mm
+}
+
+fn make_synthetic_wind_roi(direction: i32, digits: &str) -> RgbF32 {
+    let h = 96usize;
+    let w = 220usize;
+    let mut img = RgbF32::filled(h, w, [0.24, 0.50, 0.80]);
+    if direction == 0 {
+        return img;
+    }
+    let yel = [0.98f32, 0.86, 0.12];
+    let ax1 = 52usize;
+    let ax2 = 168usize;
+    let cy = 34isize;
+    for x in ax1..=ax2 {
+        let half_h: isize = if direction > 0 {
+            if x < 136 {
+                13
+            } else {
+                let t = (x - 136) as f64 / (ax2 - 136).max(1) as f64;
+                (21.0 * (1.0 - t)).round() as isize
+            }
+        } else if x > 84 {
+            13
+        } else {
+            let t = (84 - x) as f64 / (84 - ax1).max(1) as f64;
+            (21.0 * (1.0 - t)).round() as isize
+        };
+        if half_h >= 1 {
+            for y in (cy - half_h)..=(cy + half_h) {
+                img.set_pixel(y as usize, x, yel);
+            }
+        }
+    }
+
+    let mut cx_cursor = if direction > 0 { 72usize } else { 96usize };
+    let y_top = (cy - 9) as usize;
+    for ch in digits.chars() {
+        if ch == '.' {
+            for y in (y_top + 15)..(y_top + 18) {
+                for x in cx_cursor..(cx_cursor + 3) {
+                    img.set_pixel(y, x, [0.98, 0.98, 0.98]);
+                }
+            }
+            cx_cursor += 6;
+            continue;
+        }
+        let s = ch.to_string();
+        let (_, bm) = WIND_DIGIT_BITMAPS
+            .iter()
+            .find(|(k, _)| *k == s)
+            .expect("digit bitmap");
+        let bh = bm.len();
+        let bw = bm[0].len();
+        for (r, line) in bm.iter().enumerate() {
+            for (c, cch) in line.chars().enumerate() {
+                if cch == '#' {
+                    let yy = y_top + (r as f64 * 1.5).round() as usize;
+                    let xx = cx_cursor + (c as f64 * 1.5).round() as usize;
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            img.set_pixel(yy + dy, xx + dx, [0.98, 0.98, 0.98]);
+                        }
+                    }
+                }
+            }
+        }
+        cx_cursor += (bw as f64 * 1.5).round() as usize + 5;
+        let _ = bh;
+    }
+    img
+}
+
+#[test]
+fn test_minimap_box_bounds_dots_and_onnx_parity() {
+    let golden = load_golden();
+    let mm = make_synthetic_minimap();
+
+    let (bnds, bezel_q) = detect_minimap_bounds_ex(&mm, None);
+    assert_eq!(
+        [bnds.0, bnds.1, bnds.2, bnds.3],
+        golden.minimap.bounds,
+        "minimap bounds mismatch"
+    );
+    assert!(
+        (bezel_q - golden.minimap.bezel_quality).abs() < 0.02,
+        "bezel quality mismatch: rust={bezel_q} py={}",
+        golden.minimap.bezel_quality
+    );
+
+    let (box_rect, box_color) = detect_viewport_box(&mm, None);
+    assert_eq!(box_color, golden.minimap.box_color);
+    let br = box_rect.expect("viewport box must be detected");
+    let gbr = golden.minimap.box_rect.unwrap();
+    for k in 0..4 {
+        assert!(
+            (br[k] - gbr[k]).abs() < 1.0,
+            "box_rect[{k}] mismatch: rust={} py={}",
+            br[k],
+            gbr[k]
+        );
+    }
+
+    let (blues, reds) = detect_minimap_dots(&mm, br[2] - br[0], Some(bnds), None);
+    assert_eq!(blues.len(), golden.minimap.blue_dots.len());
+    assert_eq!(reds.len(), golden.minimap.red_dots.len());
+    assert!((blues[0].x - golden.minimap.blue_dots[0].x).abs() < 0.5);
+    assert!((blues[0].y - golden.minimap.blue_dots[0].y).abs() < 0.5);
+    assert!((blues[0].score - golden.minimap.blue_dots[0].score).abs() < 0.25);
+    assert!((blues[0].ring_ratio - golden.minimap.blue_dots[0].ring).abs() < 0.1);
+    assert!((reds[0].x - golden.minimap.red_dots[0].x).abs() < 0.5);
+    assert!((reds[0].y - golden.minimap.red_dots[0].y).abs() < 0.5);
+    assert!((reds[0].score - golden.minimap.red_dots[0].score).abs() < 0.25);
+    assert!((reds[0].ring_ratio - golden.minimap.red_dots[0].ring).abs() < 0.1);
+
+    // 6-ch ONNX preprocessing exact parity
+    let crop = mm.crop(bnds.0, bnds.1, bnds.2, bnds.3);
+    let x_in = build_6ch_input_f32(&crop);
+    let plane = 192 * 320;
+    let ch5 = &x_in[5 * plane..6 * plane];
+    let ch5_mean = ch5.iter().map(|&v| v as f64).sum::<f64>() / plane as f64;
+    let ch5_max = ch5.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    assert!(
+        (ch5_mean - golden.minimap.onnx_input_ch5_mean).abs() < 1e-4,
+        "ch5_mean mismatch: rust={ch5_mean} py={}",
+        golden.minimap.onnx_input_ch5_mean
+    );
+    assert!(
+        (ch5_max - golden.minimap.onnx_input_ch5_max).abs() < 1e-4,
+        "ch5_max mismatch: rust={ch5_max} py={}",
+        golden.minimap.onnx_input_ch5_max
+    );
+
+    // Real ONNX Runtime inference via dynamic onnxruntime.dll
+    reset_session_for_tests();
+    assert!(
+        is_onnx_seg_available(),
+        "ONNX minimap model + onnxruntime.dll must load cleanly"
+    );
+    let (solid_p, ceil_p) = predict_minimap_probs(&mm, bnds).expect("ONNX inference failed");
+    let solid_mean = solid_p.data.iter().map(|&v| v as f64).sum::<f64>() / solid_p.data.len() as f64;
+    let ceil_mean = ceil_p.data.iter().map(|&v| v as f64).sum::<f64>() / ceil_p.data.len() as f64;
+    assert!(
+        (solid_mean - golden.minimap.onnx_solid_mean).abs() < 2e-3,
+        "onnx solid_mean mismatch: rust={solid_mean} py={}",
+        golden.minimap.onnx_solid_mean
+    );
+    assert!(
+        (ceil_mean - golden.minimap.onnx_ceil_mean).abs() < 2e-3,
+        "onnx ceil_mean mismatch: rust={ceil_mean} py={}",
+        golden.minimap.onnx_ceil_mean
+    );
+    assert!(
+        (solid_p.get(160, 100) as f64 - golden.minimap.onnx_solid_floor_prob).abs() < 5e-3
+    );
+    assert!(
+        (solid_p.get(40, 40) as f64 - golden.minimap.onnx_solid_sky_prob).abs() < 5e-3
+    );
+    assert!(
+        (ceil_p.get(30, 160) as f64 - golden.minimap.onnx_ceil_roof_prob).abs() < 5e-3
+    );
+
+    let (solid_cl, _, _, src_cl) =
+        build_terrain_and_ceiling_masks(&mm, box_rect, &blues, &reds, Some(bnds), false);
+    assert_eq!(src_cl, golden.minimap.src_classic);
+    let cl_diff = solid_cl.count().abs_diff(golden.minimap.classic_solid_count);
+    assert!(
+        cl_diff < 250,
+        "classic solid count mismatch: rust={} py={}",
+        solid_cl.count(),
+        golden.minimap.classic_solid_count
+    );
+
+    let (solid_ox, _, _, src_ox) =
+        build_terrain_and_ceiling_masks(&mm, box_rect, &blues, &reds, Some(bnds), true);
+    assert_eq!(src_ox, golden.minimap.src_onnx);
+    let ox_diff = solid_ox.count().abs_diff(golden.minimap.onnx_solid_count);
+    assert!(
+        ox_diff < 300,
+        "onnx solid count mismatch: rust={} py={}",
+        solid_ox.count(),
+        golden.minimap.onnx_solid_count
+    );
+}
+
+#[test]
+fn test_wind_ocr_and_full_analyze_rois_parity() {
+    let golden = load_golden();
+    let w0 = detect_wind(&make_synthetic_wind_roi(0, "0.0"));
+    assert_eq!(w0.direction, golden.wind.zero.0);
+    assert!((w0.magnitude - golden.wind.zero.1).abs() < 0.05);
+
+    let wr_img = make_synthetic_wind_roi(1, "2.8");
+    let wr = detect_wind(&wr_img);
+    assert_eq!(wr.direction, golden.wind.right_2_8.0);
+    assert!(
+        (wr.magnitude - golden.wind.right_2_8.1).abs() < 0.05,
+        "right wind mismatch: rust={} py={}",
+        wr.magnitude,
+        golden.wind.right_2_8.1
+    );
+
+    let wl = detect_wind(&make_synthetic_wind_roi(-1, "4.8"));
+    assert_eq!(wl.direction, golden.wind.left_4_8.0);
+    assert!(
+        (wl.magnitude - golden.wind.left_4_8.1).abs() < 0.05,
+        "left wind mismatch: rust={} py={}",
+        wl.magnitude,
+        golden.wind.left_4_8.1
+    );
+
+    let mm = make_synthetic_minimap();
+    let det = analyze_rois(&mm, &wr_img, &AnalyzeRoisOptions::default());
+    assert_eq!(det.facing, Some(golden.analyze_rois.facing));
+    assert!((det.dx.unwrap() - golden.analyze_rois.dx).abs() < 0.15);
+    assert!((det.dy.unwrap() - golden.analyze_rois.dy).abs() < 0.15);
+    assert_eq!(det.wind_dir, Some(golden.analyze_rois.wind_dir));
+    assert!((det.wind_mag.unwrap() - golden.analyze_rois.wind_mag).abs() < 0.05);
+
+    let params = PhysicsParams::default();
+    let wind_eff = det.wind_dir.unwrap() as f64 * det.wind_mag.unwrap() * det.facing.unwrap() as f64;
+    let tiers = recommend_tiered_shots(
+        det.dx.unwrap(),
+        det.dy.unwrap(),
+        wind_eff,
+        20.0,
+        80.0,
+        &params,
+        Some(&det),
+        None,
+        None,
+    );
+    assert_eq!(tiers.len(), golden.analyze_rois.tiers.len());
+    for (rt, gt) in tiers.iter().zip(&golden.analyze_rois.tiers) {
+        assert_eq!(rt.tier_name, gt.tier_name);
+        assert!(
+            (rt.solution.angle_deg - gt.angle).abs() <= 2.0,
+            "tier {} angle mismatch: rust={} py={}",
+            rt.tier_name,
+            rt.solution.angle_deg,
+            gt.angle
+        );
+        assert!(
+            (rt.solution.force - gt.force).abs() <= 2.5,
+            "tier {} force mismatch: rust={} py={}",
+            rt.tier_name,
+            rt.solution.force,
+            gt.force
+        );
+        assert_eq!(rt.obstruction.blocked, gt.blocked);
+        assert_eq!(rt.obstruction.ceiling_blocked, gt.ceiling_blocked);
+        assert_eq!(rt.is_dig_fallback, gt.is_dig_fallback);
+    }
+
+    // Timing check & terrain cache hit verification
+    let cache = MinimapTerrainCache::default();
+    let t0 = Instant::now();
+    let _ = analyze_rois(
+        &mm,
+        &wr_img,
+        &AnalyzeRoisOptions {
+            terrain_cache: Some(&cache),
+            ..Default::default()
+        },
+    );
+    let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let t1 = Instant::now();
+    let _ = analyze_rois(
+        &mm,
+        &wr_img,
+        &AnalyzeRoisOptions {
+            terrain_cache: Some(&cache),
+            ..Default::default()
+        },
+    );
+    let cached_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let (hits, misses) = cache.stats();
+    assert_eq!((hits, misses), (1, 1));
+    eprintln!("tnt-vision analyze_rois: cold_onnx={cold_ms:.2}ms cached={cached_ms:.2}ms");
+}
+
+#[test]
+fn test_fft_template_ncc_and_hud_helpers() {
+    let golden = load_golden();
+    let hdr_tpl = load_template_rgb("assets/templates/common/hdr_my_bag.png")
+        .expect("hdr_my_bag.png template must resolve");
+    let mut canvas = RgbFrame::filled(1920, 1080, [24, 24, 24]);
+    for ty in 0..hdr_tpl.height {
+        for tx in 0..hdr_tpl.width {
+            let src = ((ty * hdr_tpl.width + tx) * 3) as usize;
+            let dst = (((52 + ty) * 1920 + (320 + tx)) * 3) as usize;
+            canvas.data[dst..dst + 3].copy_from_slice(&hdr_tpl.data[src..src + 3]);
+        }
+    }
+    let hit = match_template_ncc(&canvas, &hdr_tpl, Some([0.13, 0.03, 0.32, 0.12]), 1080)
+        .expect("NCC hit expected");
+    let ghit = golden.ncc_hdr_my_bag.expect("golden ncc expected");
+    assert!((hit.0 - ghit[0]).abs() < 0.002);
+    assert!((hit.1 - ghit[1]).abs() < 0.002);
+    assert!((hit.2 - ghit[2]).abs() < 0.005);
+
+    for (inp, exp) in golden.clamp_cases.iter().zip(&golden.clamp_expected) {
+        let got = clamp_safe_target_xy(inp[0], inp[1]);
+        assert!((got.0 - exp[0]).abs() < 1e-4 && (got.1 - exp[1]).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn test_overhead_ceiling_and_temporal_smoother() {
+    let mut tmask = Mask2D::zeros(198, 320);
+    for y in 145..190 {
+        for x in 20..300 {
+            tmask.set(y, x, true);
+        }
+    }
+    let mut cmask = Mask2D::zeros(198, 320);
+    for y in 6..76 {
+        for x in 100..220 {
+            cmask.set(y, x, true);
+            tmask.set(y, x, true);
+        }
+    }
+    let det = FrameDetection {
+        self_dot: Some(DotCandidate {
+            x: 245.0,
+            y: 140.0,
+            score: 9.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: Some(DotCandidate {
+            x: 75.0,
+            y: 140.0,
+            score: 9.0,
+            ring_ratio: 1.0,
+        }),
+        minimap_bounds: Some((10, 2, 310, 194)),
+        terrain_mask: Some(tmask),
+        ceiling_mask: Some(cmask),
+        terrain_source: "onnx_hybrid".to_string(),
+        terrain_scale: 1.0,
+        ..Default::default()
+    };
+    let (has_c, bot_y, cov) = detect_overhead_ceiling(&det);
+    assert!(has_c, "expected overhead ceiling detection");
+    assert!(bot_y >= 70.0 && cov >= 0.50);
+
+    // TemporalSmoother rejects 1-frame wind glitch, accepts 2 agreeing reversal frames
+    let mut sm = TemporalSmoother::new();
+    let make_f = |wdir: i32, wmag: f64, conf: f64| FrameDetection {
+        box_rect: Some([0.0, 0.0, 120.0, 70.0]),
+        box_width: Some(120.0),
+        dx: Some(14.0),
+        dy: Some(-0.5),
+        wind_dir: Some(wdir),
+        wind_mag: Some(wmag),
+        wind_conf: conf,
+        ..Default::default()
+    };
+    let d1 = sm.update(make_f(1, 2.8, 0.5), 12.0);
+    assert_eq!((d1.wind_dir, d1.wind_mag), (Some(1), Some(2.8)));
+    let d2 = sm.update(make_f(-1, 9.9, 0.4), 12.0);
+    assert_eq!((d2.wind_dir, d2.wind_mag), (Some(1), Some(2.8)));
+    let _ = sm.update(make_f(-1, 4.8, 0.5), 12.0);
+    let d4 = sm.update(make_f(-1, 4.8, 0.5), 12.0);
+    assert_eq!((d4.wind_dir, d4.wind_mag), (Some(-1), Some(4.8)));
+}

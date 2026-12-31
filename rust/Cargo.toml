@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/tnt-core",
     "crates/tnt-platform",
+    "crates/tnt-vision",
 ]
 
 [workspace.package]

@@ -1,0 +1,170 @@
+{
+  "python_bench_ms": {
+    "onnx_predict_ms": 20.154,
+    "analyze_rois_onnx_ms": 77.65
+  },
+  "minimap": {
+    "bounds": [
+      9,
+      1,
+      312,
+      196
+    ],
+    "bezel_quality": 0.955,
+    "box_rect": [
+      36.535,
+      72.521,
+      175.465,
+      153.479
+    ],
+    "box_color": "green",
+    "blue_dots": [
+      {
+        "x": 74.0,
+        "y": 134.0,
+        "score": 11.42,
+        "ring": 1.0
+      }
+    ],
+    "red_dots": [
+      {
+        "x": 248.0,
+        "y": 134.0,
+        "score": 11.472,
+        "ring": 1.0
+      }
+    ],
+    "onnx_input_ch5_mean": -0.35591,
+    "onnx_input_ch5_max": 1.5,
+    "onnx_solid_mean": 0.151174,
+    "onnx_solid_floor_prob": 0.000207,
+    "onnx_solid_sky_prob": 0.003856,
+    "onnx_ceil_mean": 0.046947,
+    "onnx_ceil_roof_prob": 0.00108,
+    "classic_solid_count": 14813,
+    "onnx_solid_count": 10323,
+    "onnx_ceil_count": 0,
+    "src_classic": "classic",
+    "src_onnx": "onnx_hybrid",
+    "overhead_ceiling": [
+      false,
+      0.0,
+      0.0
+    ]
+  },
+  "wind": {
+    "zero": [
+      0,
+      0.0,
+      0.9
+    ],
+    "right_2_8": [
+      1,
+      2.8,
+      0.885
+    ],
+    "left_4_8": [
+      -1,
+      4.8,
+      0.865
+    ]
+  },
+  "analyze_rois": {
+    "dx": 15.0292,
+    "dy": 0.0,
+    "facing": 1,
+    "wind_dir": 1,
+    "wind_mag": 2.8,
+    "tiers": [
+      {
+        "tier_name": "高抛",
+        "angle": 66.0,
+        "force": 70.943,
+        "blocked": true,
+        "ceiling_blocked": false,
+        "is_dig_fallback": false
+      },
+      {
+        "tier_name": "半抛",
+        "angle": 51.0,
+        "force": 58.338,
+        "blocked": false,
+        "ceiling_blocked": false,
+        "is_dig_fallback": false
+      },
+      {
+        "tier_name": "低抛",
+        "angle": 41.0,
+        "force": 56.416,
+        "blocked": false,
+        "ceiling_blocked": false,
+        "is_dig_fallback": false
+      }
+    ]
+  },
+  "ncc_hdr_my_bag": [
+    0.2193,
+    0.069,
+    1.0
+  ],
+  "clamp_cases": [
+    [
+      0.02,
+      0.5
+    ],
+    [
+      0.1,
+      0.38
+    ],
+    [
+      0.2,
+      0.65
+    ],
+    [
+      0.5,
+      0.8
+    ],
+    [
+      0.82,
+      0.65
+    ],
+    [
+      0.88,
+      0.63
+    ],
+    [
+      0.88,
+      0.68
+    ]
+  ],
+  "clamp_expected": [
+    [
+      0.06,
+      0.5
+    ],
+    [
+      0.1,
+      0.456
+    ],
+    [
+      0.2,
+      0.592
+    ],
+    [
+      0.5,
+      0.69
+    ],
+    [
+      0.82,
+      0.598
+    ],
+    [
+      0.88,
+      0.598
+    ],
+    [
+      0.88,
+      0.73
+    ]
+  ]
+}
