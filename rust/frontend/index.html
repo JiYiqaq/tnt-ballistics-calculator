@@ -13,7 +13,7 @@
       <div class="brand">
         <div class="brand-mark">TNT</div>
         <span class="brand-title">TNT 弹道计算器</span>
-        <span id="lbl-version" class="brand-ver">v0.1.6</span>
+        <span id="lbl-version" class="brand-ver">v0.1.7</span>
       </div>
 
       <nav class="mode-tabs" role="tablist">
@@ -50,6 +50,8 @@
             <option value="red">阵营: 红队</option>
           </select>
           <button id="btn-cycle-enemy" class="btn" title="多人局切换锁定敌方目标 (F6)">切敌 (F6)</button>
+          <button id="btn-inline-map" class="btn active" title="显示或隐藏实时识别时的内嵌小地图预览">小图</button>
+          <button id="btn-avoid-obstacle" class="btn btn-avoid" style="display:none;" title="当前所选档位路径有遮挡，点击一键切换至无遮挡推荐角度">⚠ 挡路 · 切无障角</button>
           <div class="top-spacer"></div>
           <span id="lbl-live-status" class="status-pill">未启动 · 可下方手动验算</span>
           <span id="lbl-frame-ms" class="status-pill" style="font-variant-numeric: tabular-nums;">-- ms</span>
@@ -93,9 +95,18 @@
         <!-- Main Split: Trajectory Canvas + Manual Solver -->
         <div class="split-main">
           <div class="card col-flex">
-            <div class="section-title">实时弹道预览与战况遥测</div>
+            <div class="canvas-toolbar">
+              <div class="section-title" style="margin:0;">实时弹道预览与战况遥测</div>
+              <div class="top-spacer"></div>
+              <button id="btn-paste-img" class="btn btn-xs" title="粘贴剪贴板中的游戏截图作为测距底图 (Ctrl+V)">粘贴截图 (Ctrl+V)</button>
+              <button id="btn-import-img" class="btn btn-xs" title="从本地选择一张游戏截图作为测距底图">导入图片</button>
+              <button id="btn-canvas-ruler" class="btn btn-xs" title="在已导入的截图上拖动标定 1 屏像素宽度">图上拉1屏尺</button>
+              <button id="btn-clear-bg" class="btn btn-xs" title="清空截图底图，返回纯坐标网格模式">清空底图</button>
+              <input id="file-import-img" type="file" accept="image/*" hidden />
+            </div>
             <div class="canvas-wrap">
               <canvas id="traj-canvas"></canvas>
+              <div id="canvas-hint" class="canvas-hint">可拖动红点测距，或按 Ctrl+V 粘贴游戏截图</div>
             </div>
             <div class="telemetry-strip">
               <span class="tele-item">场景: <strong id="tele-scene">手动验算</strong></span>
@@ -582,6 +593,11 @@
             <label class="chk"><input id="sv-eq-handheld" type="checkbox" checked /> 手持类武器（神枪手技能前置）</label>
             <label class="chk"><input id="sv-eq-monocle" type="checkbox" checked /> 探索镜片（结算给物品）</label>
             <label class="chk"><input id="sv-eq-azure" type="checkbox" /> 蔚蓝之星（Q7等服专属掉落装）</label>
+          </div>
+          <div class="custom-eq-row">
+            <div id="sv-custom-eq-wrap" class="custom-eq-list">附加新服专属装备模板：无</div>
+            <button id="btn-sv-import-png" class="btn btn-sm">＋ 导入新服专属装备图标 (PNG)</button>
+            <input id="file-sv-equip-png" type="file" accept=".png,image/png" hidden />
           </div>
         </div>
       </div>

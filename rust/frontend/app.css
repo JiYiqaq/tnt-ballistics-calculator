@@ -269,6 +269,29 @@ body {
   font-size: 12px;
 }
 
+.btn-xs {
+  padding: 3px 7px;
+  font-size: 11.5px;
+}
+
+.btn.active {
+  background: #eff6ff;
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.btn-avoid {
+  background: #ffe4e6;
+  border-color: #f43f5e;
+  color: #be123c;
+}
+
+.btn-avoid:hover:not(:disabled) {
+  background: #e11d48;
+  border-color: #be123c;
+  color: #ffffff;
+}
+
 .chip-btn {
   border: 1px solid var(--border);
   background: var(--surface-alt);
@@ -565,6 +588,13 @@ label.chk input[type="checkbox"] {
 }
 
 /* ==================== Tab 1: Canvas, Telemetry & Manual Panel ==================== */
+.canvas-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
 .canvas-wrap {
   position: relative;
   background: #0b1220;
@@ -572,7 +602,71 @@ label.chk input[type="checkbox"] {
   overflow: hidden;
   border: 1px solid #1e293b;
   flex: 1;
-  min-height: 220px;
+  min-height: 210px;
+}
+
+.canvas-wrap.ruler-mode {
+  cursor: crosshair;
+  border-color: #f59e0b;
+}
+
+.canvas-hint {
+  position: absolute;
+  left: 8px;
+  bottom: 7px;
+  background: rgba(15, 23, 42, 0.78);
+  color: #cbd5e1;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  pointer-events: none;
+}
+
+.canvas-hint.ruler {
+  background: rgba(180, 83, 9, 0.92);
+  color: #fef3c7;
+  font-weight: 600;
+}
+
+.custom-eq-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.custom-eq-list {
+  flex: 1;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.custom-eq-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+}
+
+.custom-eq-chip button {
+  border: none;
+  background: transparent;
+  color: #1d4ed8;
+  cursor: pointer;
+  font-weight: 700;
+  line-height: 1;
 }
 
 #traj-canvas {

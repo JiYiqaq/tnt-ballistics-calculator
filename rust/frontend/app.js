@@ -15,19 +15,32 @@
     selectedAccountId: "",
     selectedServerCustomRules: [],
 
-    // Tab 1 manual calculator state
+    // Tab 1 manual calculator & interactive canvas state
     selectedTierIdx: 0,
     facing: 1, // +1 right, -1 left
     windDir: 0, // -1 left, 0 calm, +1 right
     windMag: 0.0,
     customAngle: 65.0,
     liveDialAngle: null,
+    inlineMapVisible: true,
+    lastMinimapUrl: null,
     lastTiers: [],
     lastStrategies: [],
     lastCustomPoints: [],
     lastDx: 10.0,
     lastDy: 0.0,
     lastWindEff: 0.0,
+
+    // Interactive screenshot backdrop & ruler state
+    bgImage: null,
+    bgSelfPx: null,
+    bgEnemyPx: null,
+    bgPxPerScreen: 800.0,
+    canvasMode: "auto", // "auto" | "ruler"
+    canvasDragging: null, // null | "self" | "enemy" | "ruler" | "grid-enemy"
+    rulerP1: null,
+    rulerP2: null,
+    lastGridMap: null,
 
     // Running states
     liveRunning: false,
@@ -99,7 +112,106 @@
     b.textContent = state.hudVisible ? "关闭浮窗" : "浮窗 HUD";
   }
 
-  // ==================== Trajectory HiDPI Canvas ====================
+  // ==================== Trajectory HiDPI Canvas (Grid + Screenshot Backdrop + Ruler) ====================
+  function currentUnitsPerScreen() {
+    const prof = activeProfile();
+    return Math.max(1.0, prof ? prof.params.units_per_screen : 12.0);
+  }
+
+  function bgImageDrawRect(W, H) {
+    if (!state.bgImage) return { x: 0, y: 0, w: W, h: H };
+    const pad = 8;
+    const availW = Math.max(20, W - pad * 2);
+    const availH = Math.max(20, H - pad * 2);
+    const iw = state.bgImage.naturalWidth || state.bgImage.width || 1;
+    const ih = state.bgImage.naturalHeight || state.bgImage.height || 1;
+    const scale = Math.min(availW / iw, availH / ih);
+    const dw = iw * scale;
+    const dh = ih * scale;
+    return { x: (W - dw) * 0.5, y: (H - dh) * 0.5, w: dw, h: dh, iw, ih, scale };
+  }
+
+  function imgToCanvas(pt, rect) {
+    return {
+      x: rect.x + (pt.x / Math.max(1, rect.iw)) * rect.w,
+      y: rect.y + (pt.y / Math.max(1, rect.ih)) * rect.h,
+    };
+  }
+
+  function canvasToImg(cx, cy, rect) {
+    return {
+      x: Math.max(0, Math.min(rect.iw, ((cx - rect.x) / Math.max(1, rect.w)) * rect.iw)),
+      y: Math.max(0, Math.min(rect.ih, ((cy - rect.y) / Math.max(1, rect.h)) * rect.ih)),
+    };
+  }
+
+  function updateCanvasHint() {
+    const hint = $("canvas-hint");
+    const wrap = $("traj-canvas")?.parentElement;
+    const btnRuler = $("btn-canvas-ruler");
+    if (!hint || !wrap) return;
+    const isRuler = state.canvasMode === "ruler";
+    wrap.classList.toggle("ruler-mode", isRuler);
+    if (btnRuler) btnRuler.classList.toggle("active", isRuler);
+    hint.classList.toggle("ruler", isRuler);
+    if (isRuler) {
+      hint.textContent = "在截图上按住左键拖动 1 屏水平宽度后松手完成标定（Esc 取消）";
+    } else if (state.bgImage) {
+      hint.textContent = `底图测距：左键我方/拖点 · 右键敌方 · 1屏=${Math.round(state.bgPxPerScreen)}px`;
+    } else {
+      hint.textContent = "可拖动红点测距，或按 Ctrl+V 粘贴游戏截图";
+    }
+  }
+
+  function syncGeometryFromBackdrop() {
+    if (!state.bgImage || !state.bgSelfPx || !state.bgEnemyPx) return;
+    const ppu = Math.max(1.0, state.bgPxPerScreen / currentUnitsPerScreen());
+    const dxSigned = (state.bgEnemyPx.x - state.bgSelfPx.x) / ppu;
+    const dy = (state.bgSelfPx.y - state.bgEnemyPx.y) / ppu;
+    const dxAbs = Math.max(0.1, Math.min(45, Math.abs(dxSigned)));
+    const dyClamped = Math.max(-25, Math.min(25, dy));
+    state.facing = dxSigned >= 0 ? 1 : -1;
+    $("num-dx").value = dxAbs.toFixed(2);
+    $("num-dy").value = dyClamped.toFixed(2);
+    scheduleManual();
+  }
+
+  function loadBackdropDataUrl(dataUrl, toastLabel) {
+    const img = new Image();
+    img.onload = () => {
+      state.bgImage = img;
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      const savedPx = state.config?.calibrated_screen_px || 0;
+      state.bgPxPerScreen = savedPx >= 60 ? savedPx : Math.max(120, w * 0.72);
+      state.bgSelfPx = { x: w * 0.25, y: h * 0.65 };
+      state.bgEnemyPx = { x: w * 0.75, y: h * 0.65 };
+      state.canvasMode = "auto";
+      state.rulerP1 = null;
+      state.rulerP2 = null;
+      updateCanvasHint();
+      syncGeometryFromBackdrop();
+      drawTrajectoryCanvas();
+      showToast(toastLabel || `已载入截图 (${w}×${h})，左键拖我方、右键点敌方`);
+    };
+    img.onerror = () => showToast("图片载入失败，请确认文件格式有效");
+    img.src = dataUrl;
+  }
+
+  function updateAvoidanceButton() {
+    const btn = $("btn-avoid-obstacle");
+    if (!btn) return;
+    const tiers = state.lastTiers || [];
+    const cur = tiers[state.selectedTierIdx];
+    const clearTier = tiers.find((t) => !t.blocked && !t.out_of_sector);
+    if (cur && cur.blocked && clearTier) {
+      btn.style.display = "inline-block";
+      btn.textContent = `⚠ 挡路 · 切${clearTier.tier_name} ${Math.round(clearTier.angle_deg)}°`;
+    } else {
+      btn.style.display = "none";
+    }
+  }
+
   function drawTrajectoryCanvas() {
     const canvas = $("traj-canvas");
     if (!canvas) return;
@@ -120,62 +232,80 @@
     const dx = Math.max(0.5, state.lastDx);
     const dy = state.lastDy;
     const tiers = state.lastTiers || [];
+    const colors = ["#c084fc", "#34d399", "#38bdf8"];
 
-    let maxX = dx * 1.15;
-    let minY = Math.min(0, dy) - 1.2;
-    let maxY = Math.max(2.0, dy) + 1.5;
-    for (const t of tiers) {
-      for (const [px, py] of t.points || []) {
+    let toX;
+    let toY;
+    let imgRect = null;
+
+    if (state.bgImage && state.bgSelfPx && state.bgEnemyPx) {
+      state.lastGridMap = null;
+      imgRect = bgImageDrawRect(W, H);
+      ctx.drawImage(state.bgImage, imgRect.x, imgRect.y, imgRect.w, imgRect.h);
+      ctx.fillStyle = "rgba(11, 18, 32, 0.22)";
+      ctx.fillRect(imgRect.x, imgRect.y, imgRect.w, imgRect.h);
+
+      const ppu = Math.max(1.0, state.bgPxPerScreen / currentUnitsPerScreen());
+      const sxImg = state.bgSelfPx.x;
+      const syImg = state.bgSelfPx.y;
+      const f = state.bgEnemyPx.x >= state.bgSelfPx.x ? 1 : -1;
+      toX = (wx) => imgRect.x + ((sxImg + f * wx * ppu) / Math.max(1, imgRect.iw)) * imgRect.w;
+      toY = (wy) => imgRect.y + ((syImg - wy * ppu) / Math.max(1, imgRect.ih)) * imgRect.h;
+    } else {
+      let maxX = dx * 1.15;
+      let minY = Math.min(0, dy) - 1.2;
+      let maxY = Math.max(2.0, dy) + 1.5;
+      for (const t of tiers) {
+        for (const [px, py] of t.points || []) {
+          if (px > maxX) maxX = px * 1.06;
+          if (py > maxY) maxY = py * 1.14;
+          if (py < minY) minY = py - 0.8;
+        }
+      }
+      for (const [px, py] of state.lastCustomPoints || []) {
         if (px > maxX) maxX = px * 1.06;
         if (py > maxY) maxY = py * 1.14;
         if (py < minY) minY = py - 0.8;
       }
-    }
-    for (const [px, py] of state.lastCustomPoints || []) {
-      if (px > maxX) maxX = px * 1.06;
-      if (py > maxY) maxY = py * 1.14;
-      if (py < minY) minY = py - 0.8;
-    }
 
-    const padL = 40, padR = 24, padT = 26, padB = 26;
-    const plotW = Math.max(40, W - padL - padR);
-    const plotH = Math.max(40, H - padT - padB);
-    const toX = (x) => padL + (x / Math.max(0.5, maxX)) * plotW;
-    const toY = (y) => padT + ((maxY - y) / Math.max(0.5, maxY - minY)) * plotH;
+      const padL = 40, padR = 24, padT = 26, padB = 28;
+      const plotW = Math.max(40, W - padL - padR);
+      const plotH = Math.max(40, H - padT - padB);
+      toX = (x) => padL + (x / Math.max(0.5, maxX)) * plotW;
+      toY = (y) => padT + ((maxY - y) / Math.max(0.5, maxY - minY)) * plotH;
+      state.lastGridMap = { padL, padT, plotW, plotH, maxX, minY, maxY };
 
-    // Grid
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
-    ctx.lineWidth = 1;
-    const xStep = maxX > 16 ? 4 : 2;
-    for (let gx = 0; gx <= maxX; gx += xStep) {
-      const sx = toX(gx);
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.lineWidth = 1;
+      const xStep = maxX > 16 ? 4 : 2;
+      for (let gx = 0; gx <= maxX; gx += xStep) {
+        const sx = toX(gx);
+        ctx.beginPath();
+        ctx.moveTo(sx, padT);
+        ctx.lineTo(sx, H - padB);
+        ctx.stroke();
+        ctx.fillStyle = "#64748b";
+        ctx.font = "11px 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif";
+        ctx.fillText(gx.toFixed(0), sx - 4, H - 10);
+      }
+
+      const y0 = toY(0);
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
+      ctx.setLineDash([4, 4]);
       ctx.beginPath();
-      ctx.moveTo(sx, padT);
-      ctx.lineTo(sx, H - padB);
+      ctx.moveTo(padL, y0);
+      ctx.lineTo(W - padR, y0);
       ctx.stroke();
-      ctx.fillStyle = "#64748b";
-      ctx.font = "11px 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif";
-      ctx.fillText(gx.toFixed(0), sx - 4, H - 9);
+      ctx.setLineDash([]);
     }
 
-    // Zero elevation line
-    const y0 = toY(0);
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.35)";
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(padL, y0);
-    ctx.lineTo(W - padR, y0);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    // 3 Tier Curves (高抛 purple-blue, 半抛 emerald, 低抛 sky)
-    const colors = ["#c084fc", "#34d399", "#38bdf8"];
+    // 3 Tier Curves
     tiers.forEach((t, i) => {
       const pts = t.points || [];
       if (pts.length < 2) return;
       const isSel = i === state.selectedTierIdx;
       ctx.strokeStyle = colors[i % colors.length];
-      ctx.globalAlpha = isSel ? 1.0 : 0.38;
+      ctx.globalAlpha = isSel ? 1.0 : 0.42;
       ctx.lineWidth = isSel ? 2.8 : 1.5;
       ctx.setLineDash(t.blocked ? [6, 4] : []);
 
@@ -199,8 +329,8 @@
         ctx.font = "600 12px 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif";
         ctx.fillText(
           `${t.tier_name} ${Math.round(t.angle_deg)}° / 力度 ${t.force.toFixed(1)} (${t.badge_text})`,
-          Math.min(W - 196, Math.max(padL + 6, toX(apexPt[0]) - 65)),
-          Math.max(18, toY(apexPt[1]) - 8)
+          Math.min(W - 210, Math.max(12, toX(apexPt[0]) - 65)),
+          Math.max(18, Math.min(H - 36, toY(apexPt[1]) - 8))
         );
       }
     });
@@ -223,15 +353,47 @@
       ctx.setLineDash([]);
     }
 
-    // Launcher & Target dots
-    ctx.fillStyle = "#3b82f6";
+    // Launcher (我) & Target (敌) dots
+    const selfC = state.bgImage && state.bgSelfPx ? imgToCanvas(state.bgSelfPx, imgRect) : { x: toX(0), y: toY(0) };
+    const enemyC = state.bgImage && state.bgEnemyPx ? imgToCanvas(state.bgEnemyPx, imgRect) : { x: toX(dx), y: toY(dy) };
+
+    ctx.fillStyle = "#2563eb";
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.arc(toX(0), toY(0), 5.5, 0, Math.PI * 2);
+    ctx.arc(selfC.x, selfC.y, 7, 0, Math.PI * 2);
     ctx.fill();
+    ctx.stroke();
+
     ctx.fillStyle = "#ef4444";
     ctx.beginPath();
-    ctx.arc(toX(dx), toY(dy), 6, 0, Math.PI * 2);
+    ctx.arc(enemyC.x, enemyC.y, 7, 0, Math.PI * 2);
     ctx.fill();
+    ctx.stroke();
+
+    if (state.bgImage) {
+      ctx.font = "700 11px 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif";
+      ctx.fillStyle = "#93c5fd";
+      ctx.fillText("我", selfC.x - 5, selfC.y - 11);
+      ctx.fillStyle = "#fca5a5";
+      ctx.fillText("敌", enemyC.x - 5, enemyC.y - 11);
+    }
+
+    // Active 1-screen ruler overlay
+    if (state.bgImage && state.rulerP1 && state.rulerP2 && imgRect) {
+      const c1 = imgToCanvas(state.rulerP1, imgRect);
+      const c2 = imgToCanvas(state.rulerP2, imgRect);
+      const distPx = Math.hypot(state.rulerP2.x - state.rulerP1.x, state.rulerP2.y - state.rulerP1.y);
+      ctx.strokeStyle = "#f59e0b";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(c1.x, c1.y);
+      ctx.lineTo(c2.x, c2.y);
+      ctx.stroke();
+      ctx.fillStyle = "#fef3c7";
+      ctx.font = "700 12px 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif";
+      ctx.fillText(`1屏 ≈ ${Math.round(distPx)} px`, (c1.x + c2.x) * 0.5 - 38, Math.min(c1.y, c2.y) - 8);
+    }
 
     // Wind badge top-right
     const w = state.lastWindEff || 0;
@@ -273,6 +435,7 @@
       pwrEl.textContent = t.force.toFixed(1);
       metaEl.innerHTML = `<span>滞空 ${t.flight_time.toFixed(2)}s</span><span>顶点 ${t.apex_y.toFixed(1)}</span><span>±0.5风 ${t.wind_drift_per_05 >= 0 ? "+" : ""}${t.wind_drift_per_05.toFixed(2)}</span>`;
     });
+    updateAvoidanceButton();
     drawTrajectoryCanvas();
   }
 
@@ -429,8 +592,9 @@
     }
 
     if (p.minimap_preview_url) {
-      $("live-minimap-row").style.display = "flex";
+      state.lastMinimapUrl = p.minimap_preview_url;
       $("img-live-mm").src = p.minimap_preview_url;
+      $("live-minimap-row").style.display = state.inlineMapVisible ? "flex" : "none";
     }
 
     if (p.dx != null && p.dy != null) {
@@ -822,6 +986,26 @@
     $("sv-eq-azure").checked = eqKeys.has("azure_star");
     const std = new Set(["forbidden_blood_chalice", "handheld_weapon", "monocle_lens", "azure_star"]);
     state.selectedServerCustomRules = (srv.required_equipments || []).filter((r) => !std.has(r.key));
+    renderCustomEquipChips();
+  }
+
+  function renderCustomEquipChips() {
+    const wrap = $("sv-custom-eq-wrap");
+    if (!wrap) return;
+    if (!state.selectedServerCustomRules || state.selectedServerCustomRules.length === 0) {
+      wrap.textContent = "附加新服专属装备模板：无";
+      return;
+    }
+    wrap.innerHTML = `<span>附加新服专属装备模板：</span>` +
+      state.selectedServerCustomRules.map((r, idx) =>
+        `<span class="custom-eq-chip">${escHtml(r.label)} <button data-rm-ceq="${idx}" title="移除该模板">×</button></span>`
+      ).join("");
+    wrap.querySelectorAll("button[data-rm-ceq]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.selectedServerCustomRules.splice(parseInt(b.dataset.rmCeq, 10), 1);
+        renderCustomEquipChips();
+      });
+    });
   }
 
   function openServersModal(initialServerId) {
@@ -1096,6 +1280,214 @@
     showToast(`已切换锁定敌方序号 #${idx + 1}`);
   });
 
+  $("btn-inline-map").addEventListener("click", () => {
+    state.inlineMapVisible = !state.inlineMapVisible;
+    $("btn-inline-map").classList.toggle("active", state.inlineMapVisible);
+    if (state.liveRunning && state.lastMinimapUrl) {
+      $("live-minimap-row").style.display = state.inlineMapVisible ? "flex" : "none";
+    }
+  });
+
+  $("btn-avoid-obstacle").addEventListener("click", () => {
+    const idx = (state.lastTiers || []).findIndex((t) => !t.blocked && !t.out_of_sector);
+    if (idx < 0) return;
+    state.selectedTierIdx = idx;
+    const t = state.lastTiers[idx];
+    setCustomAngle(t.angle_deg, false);
+    renderTierCards(state.lastTiers);
+    showToast(`已避障切换至 ${t.tier_name} ${Math.round(t.angle_deg)}° (力度 ${t.force.toFixed(1)})`);
+  });
+
+  // Canvas offline screenshot paste / import / 1-screen ruler / clear / drag
+  function loadFileAsBackdrop(file, label) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => loadBackdropDataUrl(String(reader.result || ""), label);
+    reader.readAsDataURL(file);
+  }
+
+  $("btn-paste-img").addEventListener("click", async () => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.read) {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith("image/"));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            loadFileAsBackdrop(blob, "已粘贴剪贴板截图，左键拖我方、右键点敌方");
+            return;
+          }
+        }
+        showToast("剪贴板中未检测到图片，请先截图后再粘贴");
+        return;
+      }
+    } catch (_) {}
+    showToast("请直接按 Ctrl+V 粘贴截图，或点击右侧【导入图片】");
+  });
+
+  window.addEventListener("paste", (ev) => {
+    if (state.activeTab !== "assist") return;
+    const items = ev.clipboardData?.items;
+    if (!items) return;
+    for (const it of items) {
+      if (it.type && it.type.startsWith("image/")) {
+        const f = it.getAsFile();
+        if (f) {
+          ev.preventDefault();
+          loadFileAsBackdrop(f, "已通过 Ctrl+V 载入截图，左键拖我方、右键点敌方");
+        }
+        return;
+      }
+    }
+  });
+
+  $("btn-import-img").addEventListener("click", () => $("file-import-img").click());
+  $("file-import-img").addEventListener("change", (ev) => {
+    const f = ev.target.files?.[0];
+    if (f) loadFileAsBackdrop(f, `已导入截图 ${f.name}`);
+    ev.target.value = "";
+  });
+
+  $("btn-canvas-ruler").addEventListener("click", () => {
+    if (!state.bgImage) {
+      showToast("请先粘贴或导入一张游戏截图，再在图上拉 1 屏标尺");
+      return;
+    }
+    state.canvasMode = state.canvasMode === "ruler" ? "auto" : "ruler";
+    state.rulerP1 = null;
+    state.rulerP2 = null;
+    updateCanvasHint();
+    drawTrajectoryCanvas();
+  });
+
+  $("btn-clear-bg").addEventListener("click", () => {
+    state.bgImage = null;
+    state.bgSelfPx = null;
+    state.bgEnemyPx = null;
+    state.canvasMode = "auto";
+    state.rulerP1 = null;
+    state.rulerP2 = null;
+    updateCanvasHint();
+    drawTrajectoryCanvas();
+    showToast("已清空底图，恢复坐标网格视图");
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.canvasMode === "ruler") {
+      state.canvasMode = "auto";
+      state.rulerP1 = null;
+      state.rulerP2 = null;
+      updateCanvasHint();
+      drawTrajectoryCanvas();
+    }
+  });
+
+  const trajCanvas = $("traj-canvas");
+  trajCanvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  trajCanvas.addEventListener("mousedown", (ev) => {
+    const r = trajCanvas.getBoundingClientRect();
+    const cx = ev.clientX - r.left;
+    const cy = ev.clientY - r.top;
+
+    if (state.bgImage && state.bgSelfPx && state.bgEnemyPx) {
+      const imgRect = bgImageDrawRect(r.width, r.height);
+      const imgPt = canvasToImg(cx, cy, imgRect);
+      if (state.canvasMode === "ruler" && ev.button === 0) {
+        state.canvasDragging = "ruler";
+        state.rulerP1 = imgPt;
+        state.rulerP2 = imgPt;
+        drawTrajectoryCanvas();
+        return;
+      }
+      if (ev.button === 2) {
+        state.bgEnemyPx = imgPt;
+        state.canvasDragging = "enemy";
+        syncGeometryFromBackdrop();
+        drawTrajectoryCanvas();
+        return;
+      }
+      if (ev.button === 0) {
+        const sc = imgToCanvas(state.bgSelfPx, imgRect);
+        const ec = imgToCanvas(state.bgEnemyPx, imgRect);
+        if (Math.hypot(cx - ec.x, cy - ec.y) <= 18) {
+          state.canvasDragging = "enemy";
+        } else if (Math.hypot(cx - sc.x, cy - sc.y) <= 18) {
+          state.canvasDragging = "self";
+        } else {
+          state.bgSelfPx = imgPt;
+          state.canvasDragging = "self";
+          syncGeometryFromBackdrop();
+        }
+        drawTrajectoryCanvas();
+      }
+      return;
+    }
+
+    // Coordinate grid mode: drag red enemy dot directly
+    if (ev.button === 0 && !state.liveRunning && state.lastGridMap) {
+      const gm = state.lastGridMap;
+      const ex = gm.padL + (state.lastDx / Math.max(0.5, gm.maxX)) * gm.plotW;
+      const ey = gm.padT + ((gm.maxY - state.lastDy) / Math.max(0.5, gm.maxY - gm.minY)) * gm.plotH;
+      if (Math.hypot(cx - ex, cy - ey) <= 22) {
+        state.canvasDragging = "grid-enemy";
+      }
+    }
+  });
+
+  window.addEventListener("mousemove", (ev) => {
+    if (!state.canvasDragging) return;
+    const r = trajCanvas.getBoundingClientRect();
+    const cx = ev.clientX - r.left;
+    const cy = ev.clientY - r.top;
+
+    if (state.bgImage && state.bgSelfPx && state.bgEnemyPx) {
+      const imgRect = bgImageDrawRect(r.width, r.height);
+      const imgPt = canvasToImg(cx, cy, imgRect);
+      if (state.canvasDragging === "ruler") {
+        state.rulerP2 = imgPt;
+      } else if (state.canvasDragging === "self") {
+        state.bgSelfPx = imgPt;
+        syncGeometryFromBackdrop();
+      } else if (state.canvasDragging === "enemy") {
+        state.bgEnemyPx = imgPt;
+        syncGeometryFromBackdrop();
+      }
+      drawTrajectoryCanvas();
+      return;
+    }
+
+    if (state.canvasDragging === "grid-enemy" && state.lastGridMap) {
+      const gm = state.lastGridMap;
+      const wx = Math.max(0.5, Math.min(35, ((cx - gm.padL) / Math.max(1, gm.plotW)) * gm.maxX));
+      const wy = Math.max(-15, Math.min(15, gm.maxY - ((cy - gm.padT) / Math.max(1, gm.plotH)) * (gm.maxY - gm.minY)));
+      $("num-dx").value = wx.toFixed(1);
+      $("num-dy").value = wy.toFixed(1);
+      scheduleManual();
+    }
+  });
+
+  window.addEventListener("mouseup", async () => {
+    if (!state.canvasDragging) return;
+    const mode = state.canvasDragging;
+    state.canvasDragging = null;
+    if (mode === "ruler" && state.rulerP1 && state.rulerP2) {
+      const pxDist = Math.hypot(state.rulerP2.x - state.rulerP1.x, state.rulerP2.y - state.rulerP1.y);
+      state.canvasMode = "auto";
+      state.rulerP1 = null;
+      state.rulerP2 = null;
+      if (pxDist >= 40) {
+        state.bgPxPerScreen = pxDist;
+        await savePartialConfig((c) => { c.calibrated_screen_px = Math.round(pxDist); });
+        syncGeometryFromBackdrop();
+        showToast(`1 屏像素尺已标定为 ${Math.round(pxDist)} px`);
+      } else {
+        showToast("拉尺过短（需 ≥ 40px），已取消标定");
+      }
+      updateCanvasHint();
+      drawTrajectoryCanvas();
+    }
+  });
+
   // Modal 1: Settings bindings
   $("set-capture-mode").addEventListener("change", updateSettingsScaleInfo);
   $("set-profile").addEventListener("change", () => {
@@ -1212,7 +1604,34 @@
     $("sv-eq-monocle").checked = true;
     $("sv-eq-azure").checked = false;
     state.selectedServerCustomRules = [];
+    renderCustomEquipChips();
     $("btn-sv-del").disabled = true;
+  });
+
+  $("btn-sv-import-png").addEventListener("click", () => $("file-sv-equip-png").click());
+  $("file-sv-equip-png").addEventListener("change", (ev) => {
+    const f = ev.target.files?.[0];
+    ev.target.value = "";
+    if (!f) return;
+    const sid = $("sv-id").value.trim() || "custom";
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const rule = await invoke("import_server_equip_template", {
+          serverId: sid,
+          filename: f.name,
+          pngBase64: String(reader.result || ""),
+        });
+        const idx = state.selectedServerCustomRules.findIndex((r) => r.key === rule.key);
+        if (idx >= 0) state.selectedServerCustomRules[idx] = rule;
+        else state.selectedServerCustomRules.push(rule);
+        renderCustomEquipChips();
+        showToast(`已导入装备图标模板「${rule.label}」，请点击【保存私服配置】生效`);
+      } catch (err) {
+        showToast(String(err), 3800);
+      }
+    };
+    reader.readAsDataURL(f);
   });
 
   $("btn-sv-fill-unreg").addEventListener("click", () => {
@@ -1568,6 +1987,7 @@
     }).catch(() => {});
 
     applyLivePayload(boot.live_snapshot);
+    updateCanvasHint();
     setCustomAngle(65.0, false);
     await recalcManual();
   }

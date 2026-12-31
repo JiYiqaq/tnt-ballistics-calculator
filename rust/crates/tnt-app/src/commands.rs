@@ -2,8 +2,12 @@
 //! calibration, and privacy-safe feedback bundle export.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State, WebviewUrl, WebviewWindowBuilder};
@@ -14,7 +18,7 @@ use tnt_core::calibration::{
 };
 use tnt_core::physics::{recommend_shots, sample_trajectory, PhysicsParams, ShotSolution};
 use tnt_core::profiles::{get_rust_user_data_dir, AppConfig, ServerProfile};
-use tnt_core::server_registry::ServerManifest;
+use tnt_core::server_registry::{EquipmentRule, ServerManifest};
 use tnt_core::version::{APP_DISPLAY_NAME, APP_VERSION, PYTHON_PARITY_BASELINE};
 use tnt_platform::adb_driver::{discover_adb_executable, AdbDriver};
 use tnt_platform::emulator_manager::EmulatorManager;
@@ -1100,6 +1104,72 @@ pub fn delete_server(
     Ok(reg.list_servers().to_vec())
 }
 
+fn sanitize_template_token(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || ('\u{4e00}'..='\u{9fff}').contains(c))
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn save_custom_equip_png_to_dir(
+    data_dir: &Path,
+    server_id: &str,
+    filename: &str,
+    png_base64: &str,
+) -> Result<EquipmentRule, String> {
+    let b64_payload = png_base64
+        .trim()
+        .split_once(',')
+        .map_or(png_base64.trim(), |(_, rhs)| rhs.trim());
+    let bytes = B64
+        .decode(b64_payload)
+        .map_err(|e| format!("PNG Base64 解码失败: {e}"))?;
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 8 || &bytes[..8] != PNG_SIG {
+        return Err("仅支持标准 PNG 图像文件".to_string());
+    }
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err("装备图标 PNG 过大（请控制在 4 MB 以内）".to_string());
+    }
+
+    let safe_sid = sanitize_template_token(server_id, "custom");
+    let raw_stem = Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("equip");
+    let safe_stem = sanitize_template_token(raw_stem, "equip");
+
+    let dst_dir = data_dir.join("automation_templates").join(&safe_sid);
+    fs::create_dir_all(&dst_dir).map_err(|e| format!("创建模板目录失败: {e}"))?;
+    let dst_file = dst_dir.join(format!("{safe_stem}.png"));
+    fs::write(&dst_file, &bytes).map_err(|e| format!("保存 PNG 模板失败: {e}"))?;
+
+    let rel = format!("automation_templates/{safe_sid}/{safe_stem}.png");
+    Ok(EquipmentRule {
+        key: format!("custom_{safe_stem}"),
+        label: safe_stem,
+        slot_category: "equipment".to_string(),
+        enabled: true,
+        template_relpath: rel,
+    })
+}
+
+#[tauri::command]
+pub fn import_server_equip_template(
+    server_id: String,
+    filename: String,
+    png_base64: String,
+) -> Result<EquipmentRule, String> {
+    save_custom_equip_png_to_dir(&get_rust_user_data_dir(), &server_id, &filename, &png_base64)
+}
+
 #[tauri::command]
 pub fn list_accounts(
     state: State<'_, AppState>,
@@ -1318,5 +1388,29 @@ mod tests {
         assert!(resp.tiers[0].points.len() >= 10);
         assert!(!resp.strategies.is_empty());
         assert!(!resp.custom_points.is_empty());
+    }
+
+    #[test]
+    fn custom_equip_png_import_validates_and_saves_isolated() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tnt_rust_equip_tpl_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        // Reject non-PNG payload
+        assert!(save_custom_equip_png_to_dir(&tmp, "srv1", "bad.png", "aGVsbG8=").is_err());
+        // Accept minimal PNG header payload
+        let fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let b64 = format!("data:image/png;base64,{}", B64.encode(fake_png));
+        let rule = save_custom_equip_png_to_dir(&tmp, "srv_test", "寒冰之星.png", &b64)
+            .expect("valid PNG header should save");
+        assert_eq!(rule.key, "custom_寒冰之星");
+        assert_eq!(rule.label, "寒冰之星");
+        assert_eq!(
+            rule.template_relpath,
+            "automation_templates/srv_test/寒冰之星.png"
+        );
+        assert!(tmp.join(&rule.template_relpath).is_file());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

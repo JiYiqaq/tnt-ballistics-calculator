@@ -113,6 +113,7 @@ fn main() {
             commands::list_servers,
             commands::upsert_server,
             commands::delete_server,
+            commands::import_server_equip_template,
             commands::list_accounts,
             commands::upsert_account,
             commands::delete_account,
