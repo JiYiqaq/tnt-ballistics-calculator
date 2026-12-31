@@ -114,6 +114,8 @@ pub struct LiveAssistPayload {
     pub dial_angle_deg: Option<f64>,
     pub dial_sector_min: Option<f64>,
     pub dial_sector_max: Option<f64>,
+    pub live_dial_force: Option<f64>,
+    pub live_dial_blocked: bool,
     pub power_fill: f64,
     pub power_mark: Option<f64>,
     pub inworld_fusion_source: String,

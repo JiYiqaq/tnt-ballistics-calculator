@@ -47,6 +47,7 @@ pub struct BootstrapPayload {
     pub afk_running: bool,
     pub hud_visible: bool,
     pub live_snapshot: LiveAssistPayload,
+    pub installed_servers_by_instance: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -161,8 +162,10 @@ pub struct StartBattleAiReq {
     pub use_props: bool,
     pub use_ult: bool,
     pub ult_pierces_terrain: bool,
-    pub power_ms_per_force: f64,
-    pub power_offset_ms: f64,
+    #[serde(default)]
+    pub power_ms_per_force: Option<f64>,
+    #[serde(default)]
+    pub power_offset_ms: Option<f64>,
     pub quick_flip: bool,
     pub auto_popups: bool,
 }
@@ -174,7 +177,8 @@ pub struct StartAfkReq {
     pub auto_launch_and_login: bool,
     pub auto_daily_signin: bool,
     pub verify_and_equip_loadout: bool,
-    pub stop_if_loadout_missing: bool,
+    #[serde(default)]
+    pub stop_if_loadout_missing: Option<bool>,
     pub auto_enter_hall_create_room: bool,
     pub watchdog_auto_heal: bool,
     pub respect_daily_quota: bool,
@@ -188,7 +192,8 @@ pub struct StartAfkReq {
     pub manual_max_matches: u32,
     pub auto_dismiss_popups: bool,
     pub quick_flip_card: bool,
-    pub fallback_team: String,
+    #[serde(default)]
+    pub fallback_team: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -219,6 +224,19 @@ pub fn get_bootstrap_state(app: AppHandle, state: State<'_, AppState>) -> Bootst
         .get_webview_window("live-hud")
         .and_then(|w| w.is_visible().ok())
         .unwrap_or(false);
+    let installed_servers_by_instance = {
+        let reg = state.registry.lock().unwrap();
+        let mut map = BTreeMap::new();
+        for inst_key in reg.scanned_packages.keys() {
+            let ids: Vec<String> = reg
+                .installed_servers_for_instance(inst_key)
+                .into_iter()
+                .map(|s| s.server_id.clone())
+                .collect();
+            map.insert(inst_key.clone(), ids);
+        }
+        map
+    };
     BootstrapPayload {
         app_name: APP_DISPLAY_NAME.to_string(),
         app_version: APP_VERSION.to_string(),
@@ -231,6 +249,7 @@ pub fn get_bootstrap_state(app: AppHandle, state: State<'_, AppState>) -> Bootst
         afk_running: state.is_afk_running(),
         hud_visible,
         live_snapshot: live_snap,
+        installed_servers_by_instance,
     }
 }
 
@@ -751,7 +770,7 @@ pub fn start_battle_ai(
         return Err("请先停止【挂机一条龙】再启动对战 AI，避免争抢模拟器控制权".to_string());
     }
 
-    let (adb_path, params, save_dbg) = {
+    let (adb_path, params, save_dbg, eff_ms_per_force, eff_offset_ms, fallback_team) = {
         let mut cfg = state.config.lock().unwrap();
         cfg.pvp_emulator_index = req.emulator_index as i32;
         cfg.pvp_server_id = req.server_id.clone();
@@ -769,8 +788,12 @@ pub fn start_battle_ai(
         cfg.pvp_use_props = req.use_props;
         cfg.pvp_use_ult = req.use_ult;
         cfg.pvp_ult_pierces_terrain = req.ult_pierces_terrain;
-        cfg.pvp_power_ms_per_force = req.power_ms_per_force;
-        cfg.pvp_power_offset_ms = req.power_offset_ms;
+        if let Some(v) = req.power_ms_per_force {
+            cfg.pvp_power_ms_per_force = v;
+        }
+        if let Some(v) = req.power_offset_ms {
+            cfg.pvp_power_offset_ms = v;
+        }
         cfg.pvp_quick_flip = req.quick_flip;
         cfg.pvp_auto_popups = req.auto_popups;
         cfg.normalize();
@@ -779,6 +802,9 @@ pub fn start_battle_ai(
             cfg.farm_adb_path.clone(),
             cfg.get_profile(&cfg.active_profile).params,
             cfg.record_matches,
+            cfg.pvp_power_ms_per_force,
+            cfg.pvp_power_offset_ms,
+            cfg.self_team.clone(),
         )
     };
 
@@ -804,13 +830,14 @@ pub fn start_battle_ai(
         ballistic_use_ultimate: req.use_ult,
         ballistic_ult_pierces_terrain: req.ult_pierces_terrain,
         auto_start_in_room: req.auto_start_room,
-        power_ms_per_force: req.power_ms_per_force,
-        power_offset_ms: req.power_offset_ms,
+        power_ms_per_force: eff_ms_per_force,
+        power_offset_ms: eff_offset_ms,
         physics_params: Some(params),
         manual_max_matches: req.max_matches,
         auto_dismiss_popups: req.auto_popups,
         quick_flip_card: req.quick_flip,
         save_debug_screens: save_dbg,
+        fallback_team,
         ..Default::default()
     };
 
@@ -898,7 +925,7 @@ pub fn start_afk_orchestrator(
         return Err("请至少配置 1 个挂机任务（模拟器 + 游戏服）".to_string());
     }
 
-    let (adb_path, params, save_dbg) = {
+    let (adb_path, params, save_dbg, stop_missing, fallback_team) = {
         let mut cfg = state.config.lock().unwrap();
         if let Some(first) = req.jobs.first() {
             cfg.auto_emulator_index = first.emulator_index as i32;
@@ -909,7 +936,9 @@ pub fn start_afk_orchestrator(
         cfg.auto_launch_login = req.auto_launch_and_login;
         cfg.auto_daily_signin = req.auto_daily_signin;
         cfg.auto_verify_loadout = req.verify_and_equip_loadout;
-        cfg.auto_stop_missing_loadout = req.stop_if_loadout_missing;
+        if let Some(sm) = req.stop_if_loadout_missing {
+            cfg.auto_stop_missing_loadout = sm;
+        }
         cfg.auto_enter_room = req.auto_enter_hall_create_room;
         cfg.auto_watchdog = req.watchdog_auto_heal;
         cfg.auto_respect_quota = req.respect_daily_quota;
@@ -929,6 +958,10 @@ pub fn start_afk_orchestrator(
             cfg.farm_adb_path.clone(),
             cfg.get_profile(&cfg.active_profile).params,
             cfg.record_matches,
+            cfg.auto_stop_missing_loadout,
+            req.fallback_team
+                .filter(|s| s == "red" || s == "blue")
+                .unwrap_or_else(|| cfg.self_team.clone()),
         )
     };
 
@@ -937,7 +970,7 @@ pub fn start_afk_orchestrator(
         auto_launch_and_login: req.auto_launch_and_login,
         auto_daily_signin: req.auto_daily_signin,
         verify_and_equip_loadout: req.verify_and_equip_loadout,
-        stop_if_loadout_missing: req.stop_if_loadout_missing,
+        stop_if_loadout_missing: stop_missing,
         auto_enter_hall_create_room: req.auto_enter_hall_create_room,
         run_sniper_farm: true,
         watchdog_auto_heal: req.watchdog_auto_heal,
@@ -956,7 +989,7 @@ pub fn start_afk_orchestrator(
         auto_dismiss_popups: req.auto_dismiss_popups,
         quick_flip_card: req.quick_flip_card,
         save_debug_screens: save_dbg,
-        fallback_team: req.fallback_team,
+        fallback_team,
         ..Default::default()
     };
 
@@ -1035,12 +1068,20 @@ pub fn list_servers(state: State<'_, AppState>) -> Vec<ServerManifest> {
 #[tauri::command]
 pub fn upsert_server(
     state: State<'_, AppState>,
-    manifest: ServerManifest,
+    mut manifest: ServerManifest,
 ) -> Result<Vec<ServerManifest>, String> {
     if manifest.server_id.trim().is_empty() || manifest.package_name.trim().is_empty() {
         return Err("私服 ID 与 Android 包名均不能为空".to_string());
     }
     let mut reg = state.registry.lock().unwrap();
+    if let Some(existing) = reg.get_server(&manifest.server_id).cloned() {
+        manifest.builtin = existing.builtin;
+        manifest.login_layout = existing.login_layout;
+        manifest.nav_layout = existing.nav_layout;
+        if manifest.physics_profile.trim().is_empty() {
+            manifest.physics_profile = existing.physics_profile;
+        }
+    }
     reg.upsert_server(manifest);
     reg.save().map_err(|e| e.to_string())?;
     Ok(reg.list_servers().to_vec())

@@ -8,18 +8,18 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Bar -->
+    <!-- Top Header -->
     <header class="top-bar">
       <div class="brand">
         <div class="brand-mark">TNT</div>
         <span class="brand-title">TNT 弹道计算器</span>
-        <span id="lbl-version" class="brand-ver">v2.17.2-rust</span>
+        <span id="lbl-version" class="brand-ver">v0.1.5</span>
       </div>
 
       <nav class="mode-tabs" role="tablist">
         <button class="tab-btn active" data-tab="assist">🎯 实时辅助</button>
         <button class="tab-btn" data-tab="pvp">⚔ 对战 AI</button>
-        <button class="tab-btn" data-tab="afk">🤖 挂机一条龙</button>
+        <button class="tab-btn" data-tab="afk">🤖 挂机</button>
       </nav>
 
       <div class="top-spacer"></div>
@@ -27,9 +27,9 @@
       <div class="top-tools">
         <span id="lbl-onnx" class="onnx-pill" title="ONNX 地形语义分割引擎状态">ONNX 检测中...</span>
         <button id="btn-hud" class="tool-btn" title="切换 Win32 不抢焦点迷你浮窗">浮窗 HUD</button>
-        <button id="btn-vault" class="tool-btn">🔐 账号 / 私服</button>
-        <button id="btn-settings" class="tool-btn">⚙ 设置 / 标定</button>
-        <button id="btn-feedback" class="tool-btn" title="一键生成脱敏诊断反馈 ZIP">📦 反馈包</button>
+        <button id="btn-feedback" class="tool-btn" title="一键生成脱敏诊断反馈压缩包（绝不含账号密码）">📦 反馈</button>
+        <button id="btn-settings" class="tool-btn">⚙ 设置</button>
+        <button id="btn-ontop" class="tool-btn active" title="切换主窗口始终置顶">📌 置顶</button>
       </div>
     </header>
 
@@ -37,20 +37,19 @@
       <!-- ==================== TAB 1: 实时辅助 ==================== -->
       <section id="tab-assist" class="tab-pane active">
         <div class="card action-strip">
-          <button id="btn-live-toggle" class="btn btn-primary">▶ 开启实时识别 (F2)</button>
+          <button id="btn-live-toggle" class="btn btn-primary">▶ 开始实时识别 (F2)</button>
+          <button id="btn-pick-region" class="btn">手动框选 (F3)</button>
           <select id="sel-capture-mode" title="画面采集来源">
             <option value="auto">自动寻窗（推荐）</option>
             <option value="adb">ADB 原生帧缓冲（只读）</option>
             <option value="manual">手动框选 (F3)</option>
           </select>
-          <button id="btn-pick-region" class="btn">框选区域 (F3)</button>
           <select id="sel-live-team" title="我方阵营">
             <option value="auto">阵营: 自动识别</option>
             <option value="blue">阵营: 蓝队</option>
             <option value="red">阵营: 红队</option>
           </select>
-          <button id="btn-cycle-enemy" class="btn">切换敌人 (F6)</button>
-          <label class="chk"><input id="chk-ontop" type="checkbox" checked /> 窗口置顶</label>
+          <button id="btn-cycle-enemy" class="btn" title="多人局切换锁定敌方目标 (F6)">切敌 (F6)</button>
           <div class="top-spacer"></div>
           <span id="lbl-live-status" class="status-pill">未启动 · 可下方手动验算</span>
           <span id="lbl-frame-ms" class="status-pill" style="font-variant-numeric: tabular-nums;">-- ms</span>
@@ -75,6 +74,13 @@
           </div>
         </div>
 
+        <!-- Live Current-Angle Direct Force Strip (auto-visible when dial angle detected) -->
+        <div id="live-dial-bar" class="live-dial-bar">
+          <span id="lbl-live-dial-text">现角 --° → -- 力</span>
+          <div class="top-spacer"></div>
+          <button id="btn-sync-dial" class="btn btn-sm">同步现角</button>
+        </div>
+
         <!-- Main Split: Trajectory Canvas + Manual Solver -->
         <div class="split-main">
           <div class="card col-flex">
@@ -83,9 +89,9 @@
               <canvas id="traj-canvas"></canvas>
             </div>
             <div class="telemetry-strip">
-              <span class="tele-item">场景: <strong id="tele-scene">手动模式</strong></span>
+              <span class="tele-item">场景: <strong id="tele-scene">手动验算</strong></span>
               <span class="tele-item">距 dx: <strong id="tele-dx">10.00</strong></span>
-              <span class="tele-item">高差 dy: <strong id="tele-dy">0.00</strong></span>
+              <span class="tele-item">高差 dy: <strong id="tele-dy">+0.00</strong></span>
               <span class="tele-item">风速: <strong id="tele-wind">0.0</strong></span>
               <span class="tele-item">角度盘: <strong id="tele-dial">--</strong></span>
               <span class="tele-item">力度标: <strong id="tele-pwr">--</strong></span>
@@ -96,51 +102,57 @@
               <img id="img-live-mm" class="minimap-thumb" alt="小地图实时画面" />
               <div style="font-size:11.5px; color:var(--text-muted);">
                 <div>融合源: <strong id="tele-fusion">--</strong> · 敌方目标: <strong id="tele-enemy">0/0</strong></div>
-                <div style="margin-top:3px;">提示：按 <strong>F2</strong> 一键开关实时识别并联动不抢焦点浮窗，按 <strong>F6</strong> 切换锁定敌人。</div>
+                <div style="margin-top:3px;">按 <strong>F2</strong> 开关实时识别并联动不抢焦点浮窗，按 <strong>F6</strong> 切换锁定敌人。</div>
               </div>
             </div>
           </div>
 
           <div class="card col-flex">
-            <div class="section-title">手动微调与全打法速查表</div>
-            <div class="manual-grid">
-              <div class="field-row">
-                <label>水平距离 dx (屏距)</label>
-                <div class="field-inline">
-                  <input id="rng-dx" type="range" min="0.5" max="24" step="0.1" value="10.0" />
-                  <input id="num-dx" type="number" min="0.1" max="40" step="0.1" value="10.0" />
-                </div>
+            <div class="section-title">手动微调与常用打法速查</div>
+            <div>
+              <div class="calc-row">
+                <span class="calc-lbl">距</span>
+                <input id="num-dx" type="number" min="0.1" max="45" step="0.5" value="10.0" style="flex:1; font-variant-numeric:tabular-nums;" title="水平屏距" />
+                <span class="calc-lbl">高</span>
+                <input id="num-dy" type="number" min="-25" max="25" step="0.5" value="0.0" style="flex:1; font-variant-numeric:tabular-nums;" title="高度差：正数=敌高，负数=敌低" />
+                <button id="btn-facing" class="btn btn-sm" style="min-width:68px;" title="敌方相对方向（点击切换左/右）">向右 →</button>
               </div>
-              <div class="field-row">
-                <label>高度差 dy (+敌高 / -敌低)</label>
-                <div class="field-inline">
-                  <input id="rng-dy" type="range" min="-10" max="10" step="0.1" value="0.0" />
-                  <input id="num-dy" type="number" min="-20" max="20" step="0.1" value="0.0" />
-                </div>
+
+              <div class="calc-row">
+                <span class="calc-lbl">风</span>
+                <button id="btn-w-left" class="chip-btn" style="width:32px;" title="向左风">←</button>
+                <button id="btn-w-zero" class="chip-btn active" style="width:32px;" title="无风">0</button>
+                <button id="btn-w-right" class="chip-btn" style="width:32px;" title="向右风">→</button>
+                <input id="num-wind-mag" type="number" min="0" max="12" step="0.1" value="0.0" style="width:68px; font-variant-numeric:tabular-nums;" title="风力大小" />
+                <span id="lbl-wind-badge" class="wind-badge">无风</span>
               </div>
-              <div class="field-row">
-                <label>有效风速 (+顺风 / -逆风)</label>
-                <div class="field-inline">
-                  <input id="rng-wind" type="range" min="-8" max="8" step="0.1" value="0.0" />
-                  <input id="num-wind" type="number" min="-15" max="15" step="0.1" value="0.0" />
-                </div>
+
+              <div class="calc-row">
+                <span class="calc-lbl">角度</span>
+                <input id="rng-angle" type="range" min="1" max="88" step="0.5" value="65" style="flex:1;" />
+                <input id="num-angle" type="number" min="1" max="88" step="0.5" value="65.0" style="width:68px; font-variant-numeric:tabular-nums;" />
+                <span class="calc-lbl">°</span>
               </div>
-              <div class="field-row">
-                <label>自定义角度 (°，留空不启用)</label>
-                <div class="field-inline">
-                  <input id="num-custom-ang" type="number" min="1" max="89" step="1" placeholder="如 65" style="width:100%;" />
-                </div>
+
+              <div class="quick-chips">
+                <button class="chip-btn quick-ang" data-angle="20">20°</button>
+                <button class="chip-btn quick-ang" data-angle="37">37°</button>
+                <button class="chip-btn quick-ang" data-angle="50">50°</button>
+                <button class="chip-btn quick-ang active" data-angle="65">65°</button>
+                <button class="chip-btn" id="btn-quick-high">高抛</button>
+              </div>
+
+              <div class="calc-row" style="margin-top:8px;">
+                <span class="calc-lbl">物理档位</span>
+                <select id="sel-quick-profile" style="flex:1;"></select>
               </div>
             </div>
-            <div class="field-inline" style="margin-top:2px;">
-              <span style="font-size:11.5px; color:var(--text-muted); font-weight:600;">物理档位:</span>
-              <select id="sel-quick-profile" style="flex:1;"></select>
-            </div>
-            <div class="table-wrap">
+
+            <div class="table-wrap" style="margin-top:2px;">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>打法</th>
+                    <th>常用打法（点击切换）</th>
                     <th>角度</th>
                     <th>力度</th>
                     <th>滞空</th>
@@ -158,11 +170,14 @@
       <!-- ==================== TAB 2: 对战 AI ==================== -->
       <section id="tab-pvp" class="tab-pane">
         <div class="card action-strip">
-          <span style="font-weight:600; color:var(--text-muted);">连战局数</span>
-          <input id="pvp-max-matches" type="number" min="0" max="999" value="1" style="width:74px;" title="0 表示持续连战" />
-          <label class="chk"><input id="pvp-auto-start" type="checkbox" checked /> 房间自动点【开始游戏】</label>
+          <span class="calc-lbl">连战局数</span>
+          <div class="unit-input" style="flex:0 0 108px;">
+            <input id="pvp-max-matches" type="number" min="0" max="999" value="1" title="默认 1 局（打完自动停止）；设为 0 持续连战" />
+            <span id="pvp-max-unit">局</span>
+          </div>
+          <label class="chk bold"><input id="pvp-auto-start" type="checkbox" checked /> 在房间自动点【开始游戏】</label>
           <div class="top-spacer"></div>
-          <button id="btn-pvp-toggle" class="btn btn-danger">⚔ 一键全自动 AI 对战 (F4)</button>
+          <button id="btn-pvp-toggle" class="btn btn-danger btn-lg">⚔ 一键全自动 AI 对战 (F4)</button>
         </div>
 
         <div class="split-auto">
@@ -176,85 +191,74 @@
 
                 <span class="lbl">游戏服</span>
                 <select id="pvp-srv"></select>
-                <button id="btn-pvp-scan" class="btn btn-sm">扫描包名</button>
+                <div class="btn-pair">
+                  <button id="btn-pvp-scan" class="btn btn-sm" title="扫描模拟器内已安装的私服客户端">扫描</button>
+                  <button id="btn-pvp-manage-srv" class="btn btn-sm" title="查看或新增私服客户端配置（与挂机页共享）">新服/规则</button>
+                </div>
 
-                <span class="lbl">账号</span>
+                <span class="lbl">登录号</span>
                 <select id="pvp-acc"></select>
-                <button class="btn btn-sm open-vault-trigger">账号库</button>
+                <button id="btn-pvp-manage-acc" class="btn btn-sm" title="管理各私服的加密账号密码（与挂机页共享）">账号密码库</button>
               </div>
             </div>
 
             <div class="card">
-              <div class="section-title pvp">全生命周期自动化流程</div>
+              <div class="section-title pvp">零启动全自动进房流程（不查背包、保留当前装备）</div>
               <div class="chk-grid">
-                <label class="chk"><input id="pvp-auto-boot" type="checkbox" checked /> 模拟器未开机自动冷启动</label>
-                <label class="chk"><input id="pvp-auto-login" type="checkbox" checked /> 自动拉起客户端并登录</label>
-                <label class="chk"><input id="pvp-auto-room" type="checkbox" checked /> 自动进大厅建 1v1 竞技房</label>
-                <label class="chk"><input id="pvp-watchdog" type="checkbox" checked /> 掉线 / 闪退看门狗自愈</label>
-                <label class="chk"><input id="pvp-quick-flip" type="checkbox" checked /> 赛后自动翻牌加速</label>
-                <label class="chk"><input id="pvp-auto-popups" type="checkbox" checked /> 自动关闭活动/异常弹窗</label>
+                <label class="chk"><input id="pvp-auto-boot" type="checkbox" checked /> 自动冷启动模拟器</label>
+                <label class="chk"><input id="pvp-auto-login" type="checkbox" checked /> 自动拉起并填号登录</label>
+                <label class="chk"><input id="pvp-auto-room" type="checkbox" checked /> 自动进大厅建 1v1 房</label>
+                <label class="chk"><input id="pvp-watchdog" type="checkbox" checked /> 闪退 / 断线自愈续战</label>
               </div>
-              <div class="field-inline" style="margin-top:8px;">
-                <span style="font-size:12px; color:var(--text-muted); font-weight:600;">达标结束后:</span>
+              <div class="field-inline" style="margin-top:9px;">
+                <span class="lbl">收工动作</span>
                 <select id="pvp-post-action" style="flex:1;">
-                  <option value="none">停留在当前房间</option>
-                  <option value="close_app">关闭游戏客户端</option>
-                  <option value="quit_emulator">退出模拟器实例</option>
+                  <option value="none">打完后：留在当前房间待机</option>
+                  <option value="close_app">打完后：自动关闭游戏客户端</option>
+                  <option value="quit_emulator">打完后：自动关闭模拟器（释放内存与显卡）</option>
                 </select>
               </div>
             </div>
 
-            <div class="card">
-              <div class="section-title pvp">真弹道对战战术与蓄力标定</div>
-              <div class="field-inline" style="margin-bottom:8px;">
-                <span style="font-size:12px; color:var(--text-muted); font-weight:600;">主战术:</span>
+            <div class="card" style="flex:1;">
+              <div class="section-title pvp">武器角度、斜坡走位与大招/体力连招策略</div>
+              <div class="field-inline" style="margin-bottom:9px;">
+                <span class="lbl">弹道策略</span>
                 <select id="pvp-tactic" style="flex:1;">
-                  <option value="smart_siege">智能越障 + 破障连招（推荐）</option>
-                  <option value="high_lob">高抛压制优先</option>
+                  <option value="smart_siege">智能越障 + 破掩体（优先武器允许角越障，厚障双+2强穿）</option>
+                  <option value="high_lob">高抛吊射优先（武器扇区内高仰角灌顶 + 满体力连招）</option>
                 </select>
               </div>
-              <div class="chk-grid">
-                <label class="chk"><input id="pvp-slope-walk" type="checkbox" checked /> 地形受阻自动微步走位</label>
-                <label class="chk"><input id="pvp-flight" type="checkbox" checked /> 深坑/不可毁地形纸飞机脱困</label>
-                <label class="chk"><input id="pvp-props" type="checkbox" checked /> 启用三叉 / +2 / 增伤道具</label>
-                <label class="chk"><input id="pvp-ult" type="checkbox" checked /> 满怒自动释放必杀技</label>
-                <label class="chk"><input id="pvp-ult-pierce" type="checkbox" /> 必杀可穿墙（无视地形遮挡）</label>
+              <div class="chk-stack">
+                <label class="chk bold"><input id="pvp-slope-walk" type="checkbox" checked /> 武器允许角度受限或被挡时，自动左右走位找斜坡拓展角度</label>
+                <label class="chk bold"><input id="pvp-flight" type="checkbox" checked /> 遇不可破坏障碍/死角卡位时，自动用【飞行】安全换位（1回合冷却）</label>
+                <label class="chk bold"><input id="pvp-props" type="checkbox" checked /> 直击优先双 +43% 增伤，被掩体挡住自动切换 +2 / 双 +2 破掩体</label>
+                <label class="chk bold"><input id="pvp-ult" type="checkbox" checked /> 怒气满自动释放大招（有障碍物先用 22 打通，无障再放）</label>
+                <label class="chk"><input id="pvp-ult-pierce" type="checkbox" /> 当前武器大招可穿墙/无视地形（怒气满遇障碍也直接放大招）</label>
               </div>
-              <div class="manual-grid" style="margin-top:8px;">
-                <div class="field-row">
-                  <label>蓄力斜率 (ms / 力度)</label>
-                  <input id="pvp-ms-per-force" type="number" step="0.25" min="42" max="60" value="51.25" />
-                </div>
-                <div class="field-row">
-                  <label>启动偏置 (offset ms)</label>
-                  <input id="pvp-offset-ms" type="number" step="10" min="-150" max="450" value="160" />
-                </div>
+              <div class="misc-row">
+                <label class="chk"><input id="pvp-auto-popups" type="checkbox" checked /> 自动关结算弹窗</label>
+                <label class="chk"><input id="pvp-quick-flip" type="checkbox" checked /> 赛后翻牌加速</label>
               </div>
             </div>
           </div>
 
           <div class="col-flex">
-            <div class="card">
-              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                <span id="pvp-state-label" class="status-pill">待命 · 未启动</span>
-                <span id="pvp-detail" style="font-size:12px; color:var(--text-muted);">目标纯赢 PvP，绝不换低战装备</span>
+            <div class="card monitor-card">
+              <div class="monitor-head">
+                <span id="pvp-state-label" class="monitor-state">● 待命中</span>
+                <span id="pvp-m-time" class="elapsed-badge">00:00</span>
               </div>
-              <div class="metric-grid" style="margin-bottom:9px;">
-                <div class="metric-box"><div class="k">完成对局</div><div class="v" id="pvp-m-matches">0</div></div>
-                <div class="metric-box"><div class="k">弹道开火</div><div class="v" id="pvp-m-shots">0</div></div>
-                <div class="metric-box"><div class="k">命中 / 评估</div><div class="v" id="pvp-m-hits">0/0</div></div>
-                <div class="metric-box"><div class="k">纸飞机脱困</div><div class="v" id="pvp-m-flight">0</div></div>
-                <div class="metric-box"><div class="k">上次实发力</div><div class="v" id="pvp-m-pwr">--</div></div>
-                <div class="metric-box"><div class="k">运行时长</div><div class="v" id="pvp-m-time">00:00</div></div>
-              </div>
+              <div id="pvp-detail" class="monitor-detail">未启动模拟器也可直接按 F4 或点右上角【一键全自动 AI 对战】，自动开机、登录、建 1v1 房并全程真弹道争胜。</div>
+              <div id="pvp-counters" class="counter-strip pvp">已完成 0 局 · 真弹道强攻 0 次 · 关弹窗 0 · 最近实测红标力度 --</div>
               <div class="preview-box" id="pvp-preview-box">
-                <span>启动后实时显示 ADB 对战监控画面</span>
+                <span>实战画面监控（实时显示冷启动登录、建房、角度盘闭环调角与破障出招画面）</span>
               </div>
             </div>
 
-            <div class="card console-wrap">
+            <div class="card console-card">
               <div class="console-head">
-                <div class="section-title pvp" style="margin:0;">对战 AI 实时决策日志</div>
+                <div class="section-title pvp" style="margin:0;">实时弹道解算与全自动对战日志</div>
                 <button id="btn-pvp-clear-log" class="btn btn-sm">清空日志</button>
               </div>
               <div id="pvp-log" class="console-log"></div>
@@ -263,20 +267,19 @@
         </div>
       </section>
 
-      <!-- ==================== TAB 3: 挂机一条龙 ==================== -->
+      <!-- ==================== TAB 3: 挂机 ==================== -->
       <section id="tab-afk" class="tab-pane">
         <div class="card action-strip">
-          <button id="btn-afk-add-job" class="btn">+ 加入轮刷队列</button>
-          <button id="btn-afk-clear-jobs" class="btn">清空队列</button>
-          <label class="chk"><input id="afk-concurrent" type="checkbox" /> 多实例并发执行</label>
+          <button id="btn-afk-batch" class="btn" title="配置多账号顺序切号轮刷或多个模拟器实例同时并发挂机">多开 / 轮刷队列</button>
+          <span id="lbl-afk-queue-badge" class="status-pill" style="display:none;"></span>
           <div class="top-spacer"></div>
-          <button id="btn-afk-toggle" class="btn btn-primary">● 一键全自动挂机 (F4)</button>
+          <button id="btn-afk-toggle" class="btn btn-primary btn-lg">● 一键全自动挂机 (F4)</button>
         </div>
 
         <div class="split-auto">
           <div class="col-scroll">
             <div class="card">
-              <div class="section-title">目标模拟器、私服与账号（支持轮刷队列）</div>
+              <div class="section-title">目标模拟器、私服与登录账号</div>
               <div class="form-grid">
                 <span class="lbl">模拟器</span>
                 <select id="afk-emu"></select>
@@ -284,98 +287,99 @@
 
                 <span class="lbl">游戏服</span>
                 <select id="afk-srv"></select>
-                <button id="btn-afk-scan" class="btn btn-sm">扫描包名</button>
+                <div class="btn-pair">
+                  <button id="btn-afk-scan" class="btn btn-sm" title="扫描模拟器内已安装的私服客户端">扫描</button>
+                  <button id="btn-afk-manage-srv" class="btn btn-sm" title="查看分服必检装备（镜片/蔚蓝之星）或扩展新私服">新服/规则</button>
+                </div>
 
-                <span class="lbl">账号</span>
+                <span class="lbl">登录号</span>
                 <select id="afk-acc"></select>
-                <button class="btn btn-sm open-vault-trigger">账号库</button>
+                <button id="btn-afk-manage-acc" class="btn btn-sm" title="管理各私服的加密账号密码与每日已刷进度">账号密码库</button>
               </div>
-              <div id="afk-quota-note" style="margin-top:7px; font-size:11.5px; color:var(--text-muted);">
-                选择游戏服与账号后自动显示每日配额与掉落规则。
-              </div>
-              <div id="afk-queue-chips" class="queue-chips"></div>
+              <div id="afk-rule-hint" class="rule-hint-box">战前自动核对：加载中...</div>
             </div>
 
             <div class="card">
-              <div class="section-title">一条龙生命周期开关</div>
+              <div class="section-title">自动化流程模块（可自由勾选组合）</div>
               <div class="chk-grid">
                 <label class="chk"><input id="afk-auto-boot" type="checkbox" checked /> 自动冷启动模拟器</label>
-                <label class="chk"><input id="afk-auto-login" type="checkbox" checked /> 自动拉起客户端登录</label>
-                <label class="chk"><input id="afk-daily-signin" type="checkbox" checked /> 每日两阶段自动签到</label>
-                <label class="chk"><input id="afk-verify-loadout" type="checkbox" checked /> 战前背包核对与穿戴</label>
-                <label class="chk"><input id="afk-stop-missing" type="checkbox" /> 缺核心装备时终止</label>
-                <label class="chk"><input id="afk-enter-room" type="checkbox" checked /> 自动进厅创建 1v1 房</label>
-                <label class="chk"><input id="afk-watchdog" type="checkbox" checked /> 掉线 / 闪退看门狗自愈</label>
-                <label class="chk"><input id="afk-respect-quota" type="checkbox" checked /> 遵循每日配额自动切号</label>
+                <label class="chk"><input id="afk-auto-login" type="checkbox" checked /> 自动拉起并填号登录</label>
+                <label class="chk"><input id="afk-verify-loadout" type="checkbox" checked /> 战前核对并换挂机装</label>
+                <label class="chk"><input id="afk-enter-room" type="checkbox" checked /> 自动进大厅建 1v1 房</label>
+                <label class="chk"><input id="afk-watchdog" type="checkbox" checked /> 闪退 / 断线自愈续刷</label>
+                <label class="chk"><input id="afk-respect-quota" type="checkbox" checked /> 刷满每日配额自动停</label>
+                <label class="chk span-2"><input id="afk-daily-signin" type="checkbox" checked /> 签到本自动双签（登录进城一签 + 满配额回主页二签）</label>
               </div>
-              <div class="field-inline" style="margin-top:8px;">
-                <span style="font-size:12px; color:var(--text-muted); font-weight:600;">达标完成后:</span>
+              <div class="field-inline" style="margin-top:9px;">
+                <span class="lbl">收工动作</span>
                 <select id="afk-post-action" style="flex:1;">
-                  <option value="none">停留在房间</option>
-                  <option value="continue_farming">继续无限挂机</option>
-                  <option value="close_app">关闭游戏客户端</option>
-                  <option value="quit_emulator">退出模拟器实例</option>
+                  <option value="none">完成后：退回主城待机（多号则切下一账号）</option>
+                  <option value="continue_farming">完成后：回城二签后继续进房挂机（按续刷局数/无限）</option>
+                  <option value="close_app">完成后：自动关闭游戏客户端</option>
+                  <option value="quit_emulator">完成后：自动关闭模拟器（释放内存与显卡）</option>
                 </select>
               </div>
             </div>
 
-            <div class="card">
-              <div class="section-title">挂机回合策略（神枪手 + 血杯自伤）</div>
-              <div class="chk-grid" style="margin-bottom:8px;">
-                <label class="chk"><input id="afk-use-sniper" type="checkbox" checked /> 优先释放神枪手锁敌</label>
-                <label class="chk"><input id="afk-quick-flip" type="checkbox" checked /> 赛后自动点击翻牌</label>
-                <label class="chk"><input id="afk-auto-popups" type="checkbox" checked /> 自动关闭活动弹窗</label>
+            <div class="card" style="flex:1;">
+              <div class="section-title">日常挂机回合与结算策略</div>
+              <div class="field-inline" style="margin-bottom:8px;">
+                <label class="chk bold"><input id="afk-use-sniper" type="checkbox" checked /> 用神枪手</label>
+                <span class="lbl" style="margin-left:4px;">回合策略</span>
+                <select id="afk-turn-action" style="flex:1;">
+                  <option value="self_damage">增伤自杀（血杯 +43% 扣血）</option>
+                  <option value="dig_bury">2+3 技能挖坑自埋（+2 + ×3 砸脚下）</option>
+                  <option value="pass_turn">直接按 PASS 跳过回合</option>
+                </select>
               </div>
-              <div class="manual-grid">
-                <div class="field-row">
-                  <label>无神枪手回合动作</label>
-                  <select id="afk-turn-action">
-                    <option value="self_damage">禁忌血杯自伤速结（推荐）</option>
-                    <option value="dig_bury">挖坑埋人</option>
-                    <option value="pass_turn">直接 PASS 过回合</option>
-                  </select>
+
+              <div class="field-inline" style="margin-bottom:8px;">
+                <span class="lbl">增伤</span>
+                <div class="unit-input">
+                  <input id="afk-buff-taps" type="number" min="1" max="3" value="2" title="冷却回合点击第1格(+43%)增伤技能次数" />
+                  <span>次</span>
                 </div>
-                <div class="field-row">
-                  <label>手动局数上限 (0=按配额)</label>
-                  <input id="afk-max-matches" type="number" min="0" max="999" value="0" />
+                <span class="lbl">按住</span>
+                <div class="unit-input">
+                  <input id="afk-hold-ms" type="number" min="25" max="220" step="5" value="65" title="短按开火键时长（默认 65ms，力度≤5）" />
+                  <span>ms</span>
                 </div>
-                <div class="field-row">
-                  <label>自伤增益点击次数</label>
-                  <input id="afk-buff-taps" type="number" min="0" max="4" value="2" />
+                <span class="lbl">微移</span>
+                <div class="unit-input">
+                  <input id="afk-move-ms" type="number" min="0" max="800" step="20" value="240" title="自伤开火前轻按微移时长（0=关闭）" />
+                  <span>ms</span>
                 </div>
-                <div class="field-row">
-                  <label>兜底阵营</label>
-                  <select id="afk-fallback-team">
-                    <option value="red">红队</option>
-                    <option value="blue">蓝队</option>
-                  </select>
+              </div>
+
+              <div class="field-inline">
+                <span id="afk-matches-lbl" class="lbl">配额局数</span>
+                <div id="afk-quota-pill" class="quota-pill" title="已勾选【刷满每日配额自动停】，目标局数由当前私服/账号每日配额自动接管">共 15 局 (按配额)</div>
+                <div id="afk-matches-input-wrap" class="unit-input" style="display:none;">
+                  <input id="afk-max-matches" type="number" min="0" max="999" value="0" title="0 表示无限循环" />
+                  <span id="afk-max-unit">局</span>
                 </div>
+                <label class="chk" style="margin-left:4px;"><input id="afk-auto-popups" type="checkbox" checked /> 关弹窗</label>
+                <label class="chk"><input id="afk-quick-flip" type="checkbox" checked /> 翻牌加速</label>
               </div>
             </div>
           </div>
 
           <div class="col-flex">
-            <div class="card">
-              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                <span id="afk-state-label" class="status-pill">待命 · 未启动</span>
-                <span id="afk-detail" style="font-size:12px; color:var(--text-muted);">未配置队列时将自动执行左侧当前选中任务</span>
+            <div class="card monitor-card">
+              <div class="monitor-head">
+                <span id="afk-state-label" class="monitor-state">● 已停止</span>
+                <span id="afk-m-time" class="elapsed-badge">00:00</span>
               </div>
-              <div class="metric-grid" style="margin-bottom:9px;">
-                <div class="metric-box"><div class="k">完成对局</div><div class="v" id="afk-m-matches">0</div></div>
-                <div class="metric-box"><div class="k">神枪手开火</div><div class="v" id="afk-m-sniper">0</div></div>
-                <div class="metric-box"><div class="k">自伤/动作</div><div class="v" id="afk-m-self">0</div></div>
-                <div class="metric-box"><div class="k">PASS 回合</div><div class="v" id="afk-m-pass">0</div></div>
-                <div class="metric-box"><div class="k">弹窗关闭</div><div class="v" id="afk-m-popup">0</div></div>
-                <div class="metric-box"><div class="k">运行时长</div><div class="v" id="afk-m-time">00:00</div></div>
-              </div>
+              <div id="afk-detail" class="monitor-detail">选好私服与账号后，按 F4 或点右上角【一键全自动挂机】即可从零启动并完成挂机。</div>
+              <div id="afk-counters" class="counter-strip afk">已完成 0 局 · 神枪手 0 · 冷却自伤 0 · 关弹窗 0 · 自伤力度 --</div>
               <div class="preview-box" id="afk-preview-box">
-                <span>启动后实时显示 ADB 挂机监控画面</span>
+                <span>后台实时画面监控（运行中实时展示登录、背包换装与绿色锁敌准星）</span>
               </div>
             </div>
 
-            <div class="card console-wrap">
+            <div class="card console-card">
               <div class="console-head">
-                <div class="section-title" style="margin:0;">挂机一条龙实时日志</div>
+                <div class="section-title" style="margin:0;">实时执行日志</div>
                 <button id="btn-afk-clear-log" class="btn btn-sm">清空日志</button>
               </div>
               <div id="afk-log" class="console-log"></div>
@@ -386,76 +390,70 @@
     </main>
   </div>
 
-  <!-- ==================== MODAL: 设置与标定 ==================== -->
+  <!-- ==================== MODAL 1: 基础与采集设置 ==================== -->
   <div id="modal-settings" class="modal-backdrop">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>⚙ 基础设置、ADB 探测与物理弹道标定</h3>
+        <h3 id="settings-modal-title">⚙ 基础与采集设置</h3>
         <button class="btn btn-sm close-modal">关闭</button>
       </div>
       <div class="modal-body">
         <div class="card">
-          <div class="section-title">采集与快捷键设置</div>
-          <div class="manual-grid">
-            <div class="field-row">
-              <label>当前物理档位</label>
-              <select id="set-profile"></select>
+          <div class="settings-form">
+            <span class="s-lbl">当前物理档位:</span>
+            <select id="set-profile"></select>
+
+            <span class="s-lbl">一屏距离划分:</span>
+            <select id="set-ups">
+              <option value="12">12 距 / 屏（默认，腾讯 TNT 标准）</option>
+              <option value="10">10 距 / 屏（10 格习惯）</option>
+              <option value="20">20 距 / 屏（半抛细格）</option>
+            </select>
+
+            <span class="s-lbl">武器可调角度范围:</span>
+            <div class="field-inline">
+              <input id="set-ang-min" type="number" min="1" max="80" value="10" style="width:78px;" />
+              <span>° 至</span>
+              <input id="set-ang-max" type="number" min="10" max="89" value="85" style="width:78px;" />
+              <span>°</span>
             </div>
-            <div class="field-row">
-              <label>武器可调角度范围 (°)</label>
-              <div class="field-inline">
-                <input id="set-ang-min" type="number" min="1" max="80" value="10" />
-                <span>至</span>
-                <input id="set-ang-max" type="number" min="10" max="89" value="85" />
-              </div>
+
+            <span class="s-lbl">快捷键:</span>
+            <label class="chk"><input id="set-global-hk" type="checkbox" checked /> 启用全局热键（F2 开关实时识别、F3 手动框选、F4 启停/急停挂机、F6 切敌）</label>
+
+            <span class="s-lbl">迷你浮窗:</span>
+            <label class="chk"><input id="set-auto-hud" type="checkbox" checked /> 开启实时识别时自动显示迷你浮窗（仅显示角度与力度，不挡游戏画面）</label>
+
+            <span class="s-lbl">诊断与反馈:</span>
+            <div class="field-inline">
+              <label class="chk" style="flex:1;"><input id="set-record" type="checkbox" checked /> 后台完整记录最近 100 局对局与 10 次辅助会话（超限自动删最早）</label>
+              <button id="btn-set-feedback" class="btn btn-sm">导出反馈包</button>
+              <button id="btn-open-datadir" class="btn btn-sm">数据目录</button>
             </div>
-            <div class="field-row">
-              <label>ADB 路径（留空自动探测运行中模拟器）</label>
-              <input id="set-adb-path" type="text" placeholder="自动探测 ldplayer/mumu adb.exe" />
+
+            <span class="s-lbl">当前监控区:</span>
+            <span id="set-scale-info" style="font-size:12px; color:var(--text-muted); font-variant-numeric:tabular-nums;">自动寻窗 | 1屏=12距 | 风力 k_w=0.00680</span>
+
+            <span class="s-lbl">画面采集源:</span>
+            <div class="field-inline">
+              <select id="set-capture-mode" style="flex:1.4;">
+                <option value="auto">自动寻窗（推荐通用）</option>
+                <option value="adb">ADB 原生帧缓冲（只读·无按键浮层·防遮挡）</option>
+                <option value="manual">手动框选 (F3)</option>
+              </select>
+              <select id="set-adb-serial" style="flex:1.2;">
+                <option value="">自动连接首个在线模拟器</option>
+              </select>
+              <button id="btn-probe-adb" class="btn btn-sm">探测 ADB</button>
             </div>
-            <div class="field-row">
-              <label>ADB 只读抓帧设备序列号</label>
-              <div class="field-inline">
-                <select id="set-adb-serial" style="flex:1;"><option value="">自动连接首个在线模拟器</option></select>
-                <button id="btn-probe-adb" class="btn btn-sm">探测</button>
-              </div>
-            </div>
-          </div>
-          <div class="chk-grid" style="margin-top:9px;">
-            <label class="chk"><input id="set-global-hk" type="checkbox" checked /> 启用全局热键 (F2 / F3 / F4 / F6)</label>
-            <label class="chk"><input id="set-auto-hud" type="checkbox" checked /> 开启实时识别时自动显示迷你浮窗</label>
-            <label class="chk"><input id="set-record" type="checkbox" checked /> 后台记录对局诊断数据（自动限额清理）</label>
-            <label class="chk"><input id="set-wind-rel" type="checkbox" /> 风速按相对顺逆风录入（默认按屏幕左右风）</label>
-          </div>
-          <div style="margin-top:9px; display:flex; align-items:center; gap:8px; font-size:11.5px; color:var(--text-muted);">
-            <span>隔离数据目录: <code id="set-data-dir"></code></span>
-            <button id="btn-open-datadir" class="btn btn-sm">打开目录</button>
           </div>
         </div>
 
-        <div class="card">
-          <div class="section-title">300 点基准表校验与实测参数标定</div>
-          <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-            <button id="btn-eval-300" class="btn btn-sm">校验当前档位 vs 300点原版表</button>
-            <span id="lbl-eval-300" style="font-size:12px; font-variant-numeric:tabular-nums; color:var(--text-muted);">点击按钮运行全量 300 点校验</span>
-          </div>
-          <div class="manual-grid" style="margin-bottom:6px;">
-            <div class="field-row">
-              <label>录入实测落点（格式：目标距,高差,顺风,角度,力度,实落距）</label>
-              <input id="cal-sample-input" type="text" placeholder="10.0, 0.0, 2.5, 81, 95.0, 10.0" />
-            </div>
-            <div class="field-row">
-              <label>操作</label>
-              <div class="field-inline">
-                <button id="btn-cal-add" class="btn btn-sm">+ 添加样本</button>
-                <button id="btn-cal-wind" class="btn btn-sm btn-primary">拟合风系数</button>
-                <button id="btn-cal-full" class="btn btn-sm">全参拟合(≥4条)</button>
-                <button id="btn-cal-clear" class="btn btn-sm">清空</button>
-              </div>
-            </div>
-          </div>
-          <div id="cal-samples-list" style="font-family:var(--font-mono); font-size:11.5px; color:var(--text-muted);">暂无录入样本</div>
-          <div id="cal-result" style="margin-top:6px; font-size:12px; color:#059669; font-weight:600;"></div>
+        <div class="tip-box">
+          <strong>零配置实时自动计算说明：</strong><br />
+          1. 默认【自动寻窗】打开雷电/MuMu/蓝叠/夜神/逍遥等模拟器或游戏窗口后，直接按 F2 即可自动锁窗跟随。<br />
+          2. 若使用雷电/MuMu模拟器且担心按键映射浮层、DPI 缩放模糊或窗口被局部遮挡，可切换为【ADB 原生帧缓冲】——纯只读抓帧（不发送任何点击/按键），画面 1:1 零干扰。<br />
+          3. 系统会在对局中自动按战斗信息首行与顶部头像框锁定红/蓝阵营，支持主画面血条高精度近距融合、朝向转身提醒及实发力度误差反馈。
         </div>
       </div>
       <div class="modal-footer">
@@ -465,64 +463,170 @@
     </div>
   </div>
 
-  <!-- ==================== MODAL: 账号库 & 私服管理 ==================== -->
-  <div id="modal-vault" class="modal-backdrop">
+  <!-- ==================== MODAL 2: 多服账号密码库 ==================== -->
+  <div id="modal-accounts" class="modal-backdrop">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>🔐 Windows DPAPI 加密账号库 &amp; 私服注册表</h3>
+        <h3>🔐 多服账号密码库（Windows DPAPI 本机加密）</h3>
         <button class="btn btn-sm close-modal">关闭</button>
       </div>
       <div class="modal-body">
-        <div class="card">
-          <div class="section-title">新增 / 更新加密账号（密码由 Windows DPAPI CryptProtectData 加密落盘）</div>
-          <div class="manual-grid">
-            <div class="field-row"><label>所属游戏服</label><select id="va-srv"></select></div>
-            <div class="field-row"><label>登录账号</label><input id="va-user" type="text" placeholder="游戏账号" /></div>
-            <div class="field-row"><label>登录密码（留空更新时不改密）</label><input id="va-pass" type="password" placeholder="DPAPI 加密存储" /></div>
-            <div class="field-row"><label>备注 / 自定义日配额(0=默认)</label>
-              <div class="field-inline">
-                <input id="va-remark" type="text" placeholder="小号A" style="flex:1;" />
-                <input id="va-quota" type="number" min="0" max="200" value="0" style="width:68px;" />
-              </div>
-            </div>
-          </div>
-          <div style="margin-top:8px; display:flex; justify-content:flex-end;">
-            <button id="btn-va-save" class="btn btn-primary btn-sm">保存加密账号</button>
-          </div>
-          <div class="table-wrap" style="max-height:185px; margin-top:8px;">
-            <table class="data-table">
-              <thead><tr><th>游戏服</th><th>账号</th><th>备注</th><th>今日进度</th><th>签到</th><th>操作</th></tr></thead>
-              <tbody id="tbody-accounts"></tbody>
-            </table>
-          </div>
+        <div class="dpapi-tip">提示：密码采用 Windows 原生 DPAPI 绑定当前电脑用户加密存储，磁盘文件中绝不保存明文密码（与挂机/对战两页共享）。</div>
+
+        <div class="table-wrap" style="max-height:220px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:48px; text-align:center;">启用</th>
+                <th>所属私服</th>
+                <th>游戏账号</th>
+                <th>备注</th>
+                <th>密码状态</th>
+                <th>今日已刷</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-accounts"></tbody>
+          </table>
         </div>
 
         <div class="card">
-          <div class="section-title">私服客户端注册表（内置 Q7 / 这不是TNT，支持新增任意私服）</div>
-          <div class="manual-grid">
-            <div class="field-row"><label>私服 ID（唯一英文标识）</label><input id="sv-id" type="text" placeholder="my_tnt_srv" /></div>
-            <div class="field-row"><label>显示名称</label><input id="sv-name" type="text" placeholder="我的私服" /></div>
-            <div class="field-row"><label>Android 包名</label><input id="sv-pkg" type="text" placeholder="com.example.tnt" /></div>
-            <div class="field-row"><label>每日默认配额 / 掉落说明</label>
-              <div class="field-inline">
-                <input id="sv-quota" type="number" min="1" max="200" value="15" style="width:66px;" />
-                <input id="sv-drop" type="text" placeholder="每日15局奖励" style="flex:1;" />
-              </div>
+          <div class="modal-grid-2">
+            <span class="m-lbl">私服</span>
+            <select id="va-srv" class="span-3"></select>
+
+            <span class="m-lbl">账号</span>
+            <input id="va-user" type="text" placeholder="输入游戏登录账号（如 100001）" />
+            <span class="m-lbl">密码</span>
+            <input id="va-pass" type="password" placeholder="编辑已有号留空则保持原密" />
+
+            <span class="m-lbl">备注</span>
+            <input id="va-remark" type="text" placeholder="可选备注（如：Q7大号 / 小号1）" />
+            <span class="m-lbl">配额</span>
+            <div class="unit-input">
+              <input id="va-quota" type="number" min="0" max="999" value="0" title="0 表示跟随私服默认配额" />
+              <span>局/日 (0=默认)</span>
             </div>
           </div>
-          <div style="margin-top:8px; display:flex; justify-content:flex-end;">
-            <button id="btn-sv-save" class="btn btn-primary btn-sm">保存私服配置</button>
-          </div>
-          <div class="table-wrap" style="max-height:150px; margin-top:8px;">
-            <table class="data-table">
-              <thead><tr><th>ID</th><th>名称</th><th>Android 包名</th><th>配额</th><th>操作</th></tr></thead>
-              <tbody id="tbody-servers"></tbody>
-            </table>
+
+          <div class="field-inline" style="margin-top:10px;">
+            <label class="chk"><input id="va-enabled" type="checkbox" checked /> 参与批量轮刷</label>
+            <div class="top-spacer"></div>
+            <button id="btn-va-save" class="btn btn-primary btn-sm">＋ 保存 / 更新账号</button>
+            <button id="btn-va-reset" class="btn btn-sm">清零今日已刷</button>
+            <button id="btn-va-del" class="btn btn-sm">删除账号</button>
           </div>
         </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary close-modal">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 3: 私服规则与新服扩展管理 ==================== -->
+  <div id="modal-servers" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>⚙ 私服规则与新服扩展管理</h3>
+        <button class="btn btn-sm close-modal">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="field-inline">
+          <span class="lbl">选择私服</span>
+          <select id="sv-picker" style="flex:1;"></select>
+          <button id="btn-sv-new" class="btn btn-sm">＋ 新增其他私服</button>
+        </div>
+
+        <div id="sv-unreg-bar" class="field-inline" style="display:none; background:#fffbeb; border:1px solid #fde68a; border-radius:7px; padding:7px 10px;">
+          <span class="lbl" style="color:#b45309;">扫描发现新客户端:</span>
+          <select id="sv-unreg-sel" style="flex:1;"></select>
+          <button id="btn-sv-fill-unreg" class="btn btn-sm">一键填入新服包名</button>
+        </div>
+
+        <div class="card">
+          <div class="modal-grid-2">
+            <span class="m-lbl">标识ID</span>
+            <input id="sv-id" type="text" placeholder="唯一标识（如 qseven / tnt_s3）" />
+            <span class="m-lbl">服名称</span>
+            <input id="sv-name" type="text" placeholder="显示名称（如 TNT 怀旧三服）" />
+
+            <span class="m-lbl">APK包名</span>
+            <input id="sv-pkg" type="text" class="span-3" placeholder="Android 包名（如 com.xxx.tnt）" />
+
+            <span class="m-lbl">启动入口</span>
+            <input id="sv-comp" type="text" class="span-3" placeholder="启动 Activity（留空则在启动时自动解析）" />
+
+            <span class="m-lbl">每日局数</span>
+            <div class="unit-input">
+              <input id="sv-quota" type="number" min="0" max="999" value="15" />
+              <span>局/日</span>
+            </div>
+            <span class="m-lbl">产出说明</span>
+            <input id="sv-drop" type="text" placeholder="如：每日 15 镜片 + 15 蔚蓝之星" />
+          </div>
+        </div>
+
+        <div class="card">
+          <div style="font-size:12px; font-weight:700; color:var(--text); margin-bottom:8px;">战前背包必检与自动穿戴项（按服独立生效）：</div>
+          <div class="chk-grid">
+            <label class="chk"><input id="sv-eq-chalice" type="checkbox" checked /> 禁忌血杯（扣自己血宝物）</label>
+            <label class="chk"><input id="sv-eq-handheld" type="checkbox" checked /> 手持类武器（神枪手技能前置）</label>
+            <label class="chk"><input id="sv-eq-monocle" type="checkbox" checked /> 探索镜片（结算给物品）</label>
+            <label class="chk"><input id="sv-eq-azure" type="checkbox" /> 蔚蓝之星（Q7等服专属掉落装）</label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-sv-del" class="btn btn-sm" style="margin-right:auto;">删除自定义私服</button>
+        <button id="btn-sv-save" class="btn btn-primary">💾 保存私服配置</button>
+        <button class="btn close-modal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL 4: 多开并发 / 多账号轮刷任务队列 ==================== -->
+  <div id="modal-batch" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>📋 多开并发 / 多账号轮刷任务队列</h3>
+        <button class="btn btn-sm close-modal">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div style="font-size:12px; color:var(--text-muted);">
+          说明：同一模拟器实例内的多个账号会自动按顺序切号轮刷；分配到不同模拟器实例的任务可勾选【不同模拟器实例同时多开并发挂机】。
+        </div>
+
+        <div class="field-inline" style="flex-wrap:wrap;">
+          <button id="btn-batch-all-one" class="btn btn-sm">＋ 导入全部启用账号（单实例顺序轮刷）</button>
+          <button id="btn-batch-spread" class="btn btn-sm">＋ 按多开实例自动分配账号</button>
+          <button id="btn-batch-clear" class="btn btn-sm">清空队列</button>
+        </div>
+
+        <div class="table-wrap" style="max-height:220px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>模拟器实例</th>
+                <th>目标私服</th>
+                <th>登录账号</th>
+                <th>今日剩余</th>
+                <th style="width:54px;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-batch"></tbody>
+          </table>
+        </div>
+
+        <div class="field-inline">
+          <select id="batch-inst" style="width:205px;"></select>
+          <select id="batch-acc" style="flex:1;"></select>
+          <button id="btn-batch-add" class="btn btn-sm">加入队列</button>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <label class="chk" style="margin-right:auto;"><input id="batch-concurrent" type="checkbox" /> 不同模拟器实例同时多开并发挂机</label>
+        <button id="btn-batch-run" class="btn btn-primary">▶ 立即启动队列</button>
+        <button class="btn close-modal">取消</button>
       </div>
     </div>
   </div>

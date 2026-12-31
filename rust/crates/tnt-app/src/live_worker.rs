@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tnt_ai::{estimate_power_bar_state, read_angle_dial_state};
 use tnt_automation::LiveAssistRecorder;
-use tnt_core::physics::{recommend_shots, sample_trajectory};
+use tnt_core::physics::{recommend_shots, sample_trajectory, solve_force_for_angle};
 use tnt_core::profiles::get_rust_user_data_dir;
 use tnt_platform::adb_driver::AdbFrameGrabber;
 use tnt_platform::frame::RgbFrame;
@@ -22,11 +22,12 @@ use tnt_platform::window_tracker::{
     WindowRect,
 };
 use tnt_vision::{
-    analyze_rois, classify_game_scene, detect_active_turn_team_from_top_bar,
-    detect_battle_info_rows, detect_inworld_hp_bars_both, detect_settlement_or_popup,
-    recommend_tiered_shots, scene_label, summarize_battle_info_alive_counts, AnalyzeRoisOptions,
-    MinimapTerrainCache, RgbF32, SceneTracker, TemporalSmoother, MINIMAP_ROI, PASS_ROI,
-    SCENE_BATTLE, SCENE_LOADING, SCENE_ROOM, TALL_MINIMAP_ROI, WIND_ROI,
+    analyze_rois, check_trajectory_obstruction, classify_game_scene,
+    detect_active_turn_team_from_top_bar, detect_battle_info_rows, detect_inworld_hp_bars_both,
+    detect_settlement_or_popup, recommend_tiered_shots, scene_label,
+    summarize_battle_info_alive_counts, AnalyzeRoisOptions, MinimapTerrainCache, RgbF32,
+    SceneTracker, TemporalSmoother, MINIMAP_ROI, PASS_ROI, SCENE_BATTLE, SCENE_LOADING,
+    SCENE_ROOM, TALL_MINIMAP_ROI, WIND_ROI,
 };
 
 use crate::state::{
@@ -530,6 +531,24 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
                         &params,
                         det.dial_angle_deg,
                     );
+                    if let Some(d_ang) = det.dial_angle_deg.filter(|a| (1.0..=89.0).contains(a)) {
+                        if let Some(sol) = solve_force_for_angle(
+                            dx,
+                            dy,
+                            wind_eff,
+                            d_ang,
+                            &params,
+                            100.0,
+                            true,
+                            Some("现角"),
+                        ) {
+                            let obs = check_trajectory_obstruction(
+                                &det, &sol, dx, dy, wind_eff, &params, 120, 0, None,
+                            );
+                            payload.live_dial_force = Some((sol.force * 10.0).round() / 10.0);
+                            payload.live_dial_blocked = obs.blocked;
+                        }
+                    }
                 }
             }
         }
