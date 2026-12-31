@@ -1,0 +1,31 @@
+[package]
+name = "tnt-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust Tauri v2 desktop application and Win32 transparent overlay HUD for TNT Ballistics Calculator"
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+base64 = "0.22"
+chrono = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tauri = { version = "2.13.1", features = [] }
+tauri-plugin-global-shortcut = "2.4.1"
+tnt-ai = { path = "../tnt-ai" }
+tnt-automation = { path = "../tnt-automation" }
+tnt-core = { path = "../tnt-core" }
+tnt-platform = { path = "../tnt-platform" }
+tnt-vision = { path = "../tnt-vision" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+] }

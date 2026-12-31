@@ -1,0 +1,17 @@
+{
+  "identifier": "default",
+  "description": "Default capability for main, live-hud, and region-picker windows",
+  "windows": ["main", "live-hud", "region-picker"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-close",
+    "core:window:allow-set-focus",
+    "core:window:allow-outer-position",
+    "core:window:allow-set-position",
+    "core:event:default",
+    "global-shortcut:default"
+  ]
+}
