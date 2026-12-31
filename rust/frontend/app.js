@@ -674,11 +674,21 @@
     await savePartialConfig((c) => { c.always_on_top = on; });
   });
 
+  function syncHudButton(vis) {
+    state.hudVisible = !!vis;
+    const b = $("btn-hud");
+    b.classList.toggle("active", state.hudVisible);
+    b.textContent = state.hudVisible ? "关闭浮窗" : "浮窗 HUD";
+  }
+
   // Top utility buttons
   $("btn-hud").addEventListener("click", async () => {
-    const vis = await invoke("toggle_mini_hud", { show: null });
-    state.hudVisible = vis;
-    $("btn-hud").classList.toggle("active", vis);
+    try {
+      const vis = await invoke("toggle_mini_hud", { show: null });
+      syncHudButton(vis);
+    } catch (err) {
+      showToast(`浮窗切换失败: ${err}`, 3500);
+    }
   });
 
   $("btn-feedback").addEventListener("click", async () => {
@@ -963,6 +973,7 @@
 
   // ==================== Tauri Event Subscriptions & Periodic Preview Poll ====================
   listen("live-update", (ev) => applyLivePayload(ev.payload));
+  listen("hud-visibility", (ev) => syncHudButton(ev.payload));
   listen("pvp-log", (ev) => appendConsoleLine("pvp-log", ev.payload));
   listen("pvp-stats", (ev) => renderPvpStats(true, ev.payload, null));
   listen("pvp-stopped", (ev) => {
@@ -1024,8 +1035,7 @@
     }
 
     syncConfigToUi(boot.config);
-    state.hudVisible = boot.hud_visible;
-    $("btn-hud").classList.toggle("active", boot.hud_visible);
+    syncHudButton(boot.hud_visible);
 
     state.servers = await invoke("list_servers");
     state.accounts = await invoke("list_accounts", { serverId: null });

@@ -397,11 +397,11 @@ pub fn delete_profile(state: State<'_, AppState>, name: String) -> Result<AppCon
 }
 
 #[tauri::command]
-pub fn toggle_live_assist(
+pub async fn toggle_live_assist(
     app: AppHandle,
     state: State<'_, AppState>,
     enable: Option<bool>,
-) -> bool {
+) -> Result<bool, String> {
     let currently = state.is_live_running();
     let want = enable.unwrap_or(!currently);
     if want && !currently {
@@ -410,12 +410,16 @@ pub fn toggle_live_assist(
         if ok && auto_hud {
             let _ = show_or_create_mini_hud(&app, &state);
         }
-        ok
+        Ok(ok)
     } else if !want && currently {
         stop_live_worker(&app);
-        false
+        let auto_hud = state.config.lock().unwrap().auto_mini_hud;
+        if auto_hud {
+            hide_mini_hud(&app);
+        }
+        Ok(false)
     } else {
-        currently
+        Ok(currently)
     }
 }
 
@@ -464,7 +468,18 @@ pub fn discover_game_windows() -> Vec<WindowItemDto> {
         .collect()
 }
 
-/// Create or show the Win32 `WS_EX_NOACTIVATE` floating Mini HUD (`~136×332`).
+/// Hide the floating Mini HUD cleanly and notify the main window button state.
+pub fn hide_mini_hud(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("live-hud") {
+        let _ = win.hide();
+    }
+    let _ = app.emit("hud-visibility", false);
+}
+
+/// Create or show the floating Mini HUD (`144×344`) without blocking the WebView2 UI thread.
+///
+/// NOTE: Must only be called from an `async` command or spawned background task on Windows
+/// (calling `WebviewWindowBuilder::build()` from a synchronous command/event handler deadlocks WebView2).
 pub fn show_or_create_mini_hud(app: &AppHandle, state: &AppState) -> Result<bool, String> {
     if let Some(win) = app.get_webview_window("live-hud") {
         let _ = win.show();
@@ -472,6 +487,9 @@ pub fn show_or_create_mini_hud(app: &AppHandle, state: &AppState) -> Result<bool
         if let Ok(h) = win.hwnd() {
             apply_noactivate_hud_styles(h.0 as isize);
         }
+        let snap = state.live_snapshot.lock().unwrap().clone();
+        let _ = app.emit("live-update", &snap);
+        let _ = app.emit("hud-visibility", true);
         return Ok(true);
     }
 
@@ -486,6 +504,7 @@ pub fn show_or_create_mini_hud(app: &AppHandle, state: &AppState) -> Result<bool
     .resizable(false)
     .decorations(false)
     .transparent(true)
+    .shadow(false)
     .always_on_top(true)
     .skip_taskbar(true)
     .focused(false)
@@ -505,11 +524,12 @@ pub fn show_or_create_mini_hud(app: &AppHandle, state: &AppState) -> Result<bool
 
     let snap = state.live_snapshot.lock().unwrap().clone();
     let _ = app.emit("live-update", &snap);
+    let _ = app.emit("hud-visibility", true);
     Ok(true)
 }
 
 #[tauri::command]
-pub fn toggle_mini_hud(
+pub async fn toggle_mini_hud(
     app: AppHandle,
     state: State<'_, AppState>,
     show: Option<bool>,
@@ -522,9 +542,7 @@ pub fn toggle_mini_hud(
     if want {
         show_or_create_mini_hud(&app, &state)
     } else {
-        if let Some(win) = app.get_webview_window("live-hud") {
-            let _ = win.hide();
-        }
+        hide_mini_hud(&app);
         Ok(false)
     }
 }
@@ -545,9 +563,7 @@ pub fn save_hud_position(state: State<'_, AppState>, x: i32, y: i32) {
     let _ = cfg.save(None);
 }
 
-/// Capture virtual desktop and open the fullscreen Region Picker overlay (`F3`).
-#[tauri::command]
-pub fn open_region_picker(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+fn open_region_picker_inner(app: &AppHandle, state: &AppState) -> Result<bool, String> {
     let vrect = virtual_screen_rect();
     let mut cap = Win32ScreenCapturer::new();
     let frame = cap
@@ -571,7 +587,7 @@ pub fn open_region_picker(app: AppHandle, state: State<'_, AppState>) -> Result<
     }
 
     let win = WebviewWindowBuilder::new(
-        &app,
+        app,
         "region-picker",
         WebviewUrl::App("picker.html".into()),
     )
@@ -593,6 +609,15 @@ pub fn open_region_picker(app: AppHandle, state: State<'_, AppState>) -> Result<
     let _ = win.show();
     let _ = win.set_focus();
     Ok(true)
+}
+
+/// Capture virtual desktop and open the fullscreen Region Picker overlay (`F3`).
+#[tauri::command]
+pub async fn open_region_picker(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    open_region_picker_inner(&app, &state)
 }
 
 #[tauri::command]
@@ -1174,15 +1199,27 @@ pub fn dispatch_global_hotkey(app: &AppHandle, key_name: &str) {
                 let ok = start_live_worker(app.clone());
                 let auto_hud = state.config.lock().unwrap().auto_mini_hud;
                 if ok && auto_hud {
-                    let _ = show_or_create_mini_hud(app, &state);
+                    let app_c = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = app_c.state::<AppState>();
+                        let _ = show_or_create_mini_hud(&app_c, &st);
+                    });
                 }
             } else {
                 stop_live_worker(app);
+                let auto_hud = state.config.lock().unwrap().auto_mini_hud;
+                if auto_hud {
+                    hide_mini_hud(app);
+                }
             }
             let _ = app.emit("hotkey-triggered", "F2");
         }
         "F3" => {
-            let _ = open_region_picker(app.clone(), state);
+            let app_c = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let st = app_c.state::<AppState>();
+                let _ = open_region_picker_inner(&app_c, &st);
+            });
             let _ = app.emit("hotkey-triggered", "F3");
         }
         "F4" => {

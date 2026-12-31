@@ -7,7 +7,7 @@ mod live_worker;
 mod overlay_win32;
 mod state;
 
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 use tnt_platform::crash_guard::install_crash_handlers;
 
@@ -67,6 +67,12 @@ fn main() {
                     if let Some(picker) = app.get_webview_window("region-picker") {
                         let _ = picker.close();
                     }
+                }
+            } else if window.label() == "live-hud" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let _ = window.app_handle().emit("hud-visibility", false);
                 }
             }
         })

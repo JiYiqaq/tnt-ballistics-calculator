@@ -1,7 +1,6 @@
 (() => {
   const { invoke } = window.__TAURI__.core;
   const { listen } = window.__TAURI__.event;
-  const currentWin = window.__TAURI__.window.getCurrentWindow();
 
   let teamOrder = ["auto", "blue", "red"];
   let teamIdx = 0;
@@ -15,6 +14,16 @@
   const lblDy = document.getElementById("hud-dy");
   const lblWarn = document.getElementById("hud-warn");
   const tiersWrap = document.getElementById("hud-tiers");
+
+  async function closeHud() {
+    try {
+      await invoke("toggle_mini_hud", { show: false });
+    } catch (_) {
+      try {
+        await window.__TAURI__.window.getCurrentWindow().hide();
+      } catch (__) {}
+    }
+  }
 
   function renderTeamBtn(team, autoLocked) {
     btnTeam.classList.remove("blue", "red", "auto");
@@ -58,29 +67,51 @@
     }).join("");
   }
 
-  btnTeam.addEventListener("click", async () => {
+  // Prevent drag region from intercepting clicks on interactive buttons
+  [btnTeam, btnExpand, btnHide].forEach((b) => {
+    b.addEventListener("mousedown", (e) => e.stopPropagation());
+  });
+
+  btnTeam.addEventListener("click", async (e) => {
+    e.stopPropagation();
     teamIdx = (teamIdx + 1) % teamOrder.length;
     const next = teamOrder[teamIdx];
     await invoke("set_live_team", { team: next });
     renderTeamBtn(next, false);
   });
 
-  btnExpand.addEventListener("click", async () => {
+  btnExpand.addEventListener("click", async (e) => {
+    e.stopPropagation();
     await invoke("show_main_window");
   });
 
-  btnHide.addEventListener("click", async () => {
-    await invoke("toggle_mini_hud", { show: false });
+  btnHide.addEventListener("click", (e) => {
+    e.stopPropagation();
+    closeHud();
   });
 
-  // Persist HUD window position after user drags it
-  let posTimer = null;
-  currentWin.onMoved(({ payload }) => {
-    clearTimeout(posTimer);
-    posTimer = setTimeout(() => {
-      invoke("save_hud_position", { x: Math.round(payload.x), y: Math.round(payload.y) });
-    }, 350);
+  // Right-click anywhere or press Esc on HUD to close quickly
+  window.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    closeHud();
   });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeHud();
+    }
+  });
+
+  // Persist HUD window position after dragging (isolated so listener failure never breaks buttons)
+  try {
+    const currentWin = window.__TAURI__.window.getCurrentWindow();
+    let posTimer = null;
+    currentWin.onMoved(({ payload }) => {
+      clearTimeout(posTimer);
+      posTimer = setTimeout(() => {
+        invoke("save_hud_position", { x: Math.round(payload.x), y: Math.round(payload.y) });
+      }, 350);
+    });
+  } catch (_) {}
 
   listen("live-update", (ev) => renderPayload(ev.payload));
   invoke("get_live_snapshot").then(renderPayload).catch(() => {});

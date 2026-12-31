@@ -12,8 +12,9 @@ pub struct VirtualScreenRect {
     pub height: i32,
 }
 
-/// Apply Win32 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST` to a floating HUD HWND
-/// so hovering or clicking never steals game keyboard focus or clutters Alt+Tab.
+/// Apply Win32 `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` to the floating HUD HWND so it stays
+/// above game windows without appearing in Alt+Tab/taskbar, while keeping WebView2 button
+/// clicks (`×`, `展开`, `蓝/红`) and dragging 100% responsive on Windows.
 pub fn apply_noactivate_hud_styles(hwnd_raw: isize) {
     #[cfg(windows)]
     {
@@ -21,7 +22,7 @@ pub fn apply_noactivate_hud_styles(hwnd_raw: isize) {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
             SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_APPWINDOW,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         };
 
         if hwnd_raw == 0 {
@@ -31,7 +32,6 @@ pub fn apply_noactivate_hud_styles(hwnd_raw: isize) {
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let next = (ex & !(WS_EX_APPWINDOW.0 as isize))
-                | (WS_EX_NOACTIVATE.0 as isize)
                 | (WS_EX_TOOLWINDOW.0 as isize)
                 | (WS_EX_TOPMOST.0 as isize);
             let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
