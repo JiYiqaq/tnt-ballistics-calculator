@@ -88,7 +88,7 @@
     lblWind.className = "hud-wind";
     if (p.turn_around_warning) {
       lblWind.classList.add("turn-warn");
-      const turnTxt = (p.facing || 1) > 0 ? "⚠转右→" : "←转左⚠";
+      const turnTxt = (p.facing || 1) > 0 ? "转右→" : "←转左";
       lblWind.textContent = `${turnTxt} · ${wTxt}`;
     } else {
       const dirTxt = (p.facing || 1) >= 0 ? "右→" : "←左";
@@ -106,7 +106,7 @@
       const kind = t.badge_kind || "clear";
       return `<div class="hud-tier ${tierCls[idx] || ""} ${kind}">
         <div class="hud-t-head">
-          <span class="hud-t-name">${t.tier_name}</span>
+          <span class="hud-t-left"><span class="hud-dot"></span><span class="hud-t-name">${t.tier_name}</span></span>
           <span class="hud-badge ${kind}">${t.badge_text}</span>
         </div>
         <div class="hud-t-vals">

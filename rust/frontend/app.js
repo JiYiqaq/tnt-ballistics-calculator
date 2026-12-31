@@ -98,18 +98,20 @@
     return Math.max(0, serverQuota(srv, acc) - (acc.completed_today || 0));
   }
 
-  // ==================== Top Bar Always-on-Top & HUD Sync ====================
+  // ==================== Sidebar Always-on-Top & HUD Sync ====================
   function syncOntopButton(on) {
     const b = $("btn-ontop");
-    b.classList.toggle("active", !!on);
-    b.textContent = on ? "📌 已置顶" : "📌 置顶";
+    b.classList.toggle("side-tool-active", !!on);
+    const lbl = $("lbl-ontop-btn");
+    if (lbl) lbl.textContent = on ? "窗口已置顶" : "窗口置顶";
   }
 
   function syncHudButton(vis) {
     state.hudVisible = !!vis;
     const b = $("btn-hud");
-    b.classList.toggle("active", state.hudVisible);
-    b.textContent = state.hudVisible ? "关闭浮窗" : "浮窗 HUD";
+    b.classList.toggle("side-tool-active", state.hudVisible);
+    const lbl = $("lbl-hud-btn");
+    if (lbl) lbl.textContent = state.hudVisible ? "关闭浮窗" : "迷你浮窗";
   }
 
   // ==================== Trajectory HiDPI Canvas (Grid + Screenshot Backdrop + Ruler) ====================
@@ -205,8 +207,8 @@
     const cur = tiers[state.selectedTierIdx];
     const clearTier = tiers.find((t) => !t.blocked && !t.out_of_sector);
     if (cur && cur.blocked && clearTier) {
-      btn.style.display = "inline-block";
-      btn.textContent = `⚠ 挡路 · 切${clearTier.tier_name} ${Math.round(clearTier.angle_deg)}°`;
+      btn.style.display = "inline-flex";
+      btn.textContent = `挡路 · 切${clearTier.tier_name} ${Math.round(clearTier.angle_deg)}°`;
     } else {
       btn.style.display = "none";
     }
@@ -226,13 +228,13 @@
     const W = rect.width;
     const H = rect.height;
 
-    ctx.fillStyle = "#0b1220";
+    ctx.fillStyle = "#111318";
     ctx.fillRect(0, 0, W, H);
 
     const dx = Math.max(0.5, state.lastDx);
     const dy = state.lastDy;
     const tiers = state.lastTiers || [];
-    const colors = ["#c084fc", "#34d399", "#38bdf8"];
+    const colors = ["#38bdf8", "#34d399", "#f59e0b"];
 
     let toX;
     let toY;
@@ -543,12 +545,14 @@
   function applyLivePayload(p) {
     if (!p) return;
     state.liveRunning = !!p.running;
+    const dot = $("nav-dot-assist");
+    if (dot) dot.classList.toggle("on", state.liveRunning);
     const btn = $("btn-live-toggle");
     if (state.liveRunning) {
-      btn.textContent = "■ 停止实时识别 (F2)";
+      btn.innerHTML = "停止实时识别 <kbd>F2</kbd>";
       btn.className = "btn btn-danger";
     } else {
-      btn.textContent = "▶ 开始实时识别 (F2)";
+      btn.innerHTML = "开始实时识别 <kbd>F2</kbd>";
       btn.className = "btn btn-primary";
     }
 
@@ -585,7 +589,7 @@
       dialBar.style.display = "flex";
       dialBar.classList.toggle("blocked", !!p.live_dial_blocked);
       $("lbl-live-dial-text").textContent =
-        `当前角盘 ${Math.round(p.dial_angle_deg)}° → 实算 ${p.live_dial_force.toFixed(1)} 力  ${p.live_dial_blocked ? "⚠ 路径有障碍" : "✓ 路径畅通"}`;
+        `当前角盘 ${Math.round(p.dial_angle_deg)}° → 实算力度 ${p.live_dial_force.toFixed(1)} · ${p.live_dial_blocked ? "路径有障碍" : "路径畅通"}`;
     } else {
       state.liveDialAngle = null;
       dialBar.style.display = "none";
@@ -791,14 +795,16 @@
   // ==================== PvP & AFK Monitor Rendering ====================
   function renderPvpStats(running, st, previewUrl) {
     state.pvpRunning = !!running;
+    const dot = $("nav-dot-pvp");
+    if (dot) dot.classList.toggle("on", state.pvpRunning);
     setPvpControlsLocked(state.pvpRunning);
     const btn = $("btn-pvp-toggle");
-    btn.textContent = running ? "■ 急停 AI 对战 (F4)" : "⚔ 一键全自动 AI 对战 (F4)";
+    btn.innerHTML = running ? "急停 AI 对战 <kbd>F4</kbd>" : "一键全自动 AI 对战 <kbd>F4</kbd>";
     btn.className = running ? "btn btn-primary btn-lg" : "btn btn-danger btn-lg";
 
     if (st) {
       const lbl = $("pvp-state-label");
-      lbl.textContent = `● ${st.state_label || (running ? "运行中" : "待命中")}`;
+      lbl.textContent = st.state_label || (running ? "运行中" : "待命中");
       lbl.className = "monitor-state" + (st.state === "ERROR" ? " error" : (running ? " pvp-running" : ""));
       if (st.detail) $("pvp-detail").textContent = st.detail;
       $("pvp-m-time").textContent = fmtTime(st.elapsed_secs);
@@ -813,7 +819,7 @@
       $("pvp-counters").textContent =
         `已完成 ${st.matches_completed || 0} 局 · 真弹道强攻 ${st.ballistic_shots || 0} 次${hitPart}${flightPart} · 关弹窗 ${st.popups_dismissed || 0} · 最近实测红标力度 ${pwrPart}`;
     } else if (!running) {
-      $("pvp-state-label").textContent = "● 待命中";
+      $("pvp-state-label").textContent = "待命中";
       $("pvp-state-label").className = "monitor-state";
     }
     if (previewUrl) {
@@ -823,14 +829,16 @@
 
   function renderAfkStats(running, st, previewUrl) {
     state.afkRunning = !!running;
+    const dot = $("nav-dot-afk");
+    if (dot) dot.classList.toggle("on", state.afkRunning);
     setAfkControlsLocked(state.afkRunning);
     const btn = $("btn-afk-toggle");
-    btn.textContent = running ? "■ 急停挂机 (F4)" : "● 一键全自动挂机 (F4)";
+    btn.innerHTML = running ? "急停挂机 <kbd>F4</kbd>" : "一键全自动挂机 <kbd>F4</kbd>";
     btn.className = running ? "btn btn-danger btn-lg" : "btn btn-primary btn-lg";
 
     if (st) {
       const lbl = $("afk-state-label");
-      lbl.textContent = `● ${st.state_label || (running ? "运行中" : "已停止")}`;
+      lbl.textContent = st.state_label || (running ? "运行中" : "已停止");
       lbl.className = "monitor-state" + (st.state === "ERROR" ? " error" : (running ? " running" : ""));
       if (st.detail) $("afk-detail").textContent = st.detail;
       $("afk-m-time").textContent = fmtTime(st.elapsed_secs);
@@ -840,7 +848,7 @@
       $("afk-counters").textContent =
         `已完成 ${st.matches_completed || 0} 局 · 神枪手 ${st.sniper_shots || 0} · 冷却自伤 ${st.self_shots || 0}${passPart} · 关弹窗 ${st.popups_dismissed || 0} · 自伤力度 ${pwrPart}`;
     } else if (!running) {
-      $("afk-state-label").textContent = "● 已停止";
+      $("afk-state-label").textContent = "已停止";
       $("afk-state-label").className = "monitor-state";
     }
     if (previewUrl) {
@@ -924,7 +932,7 @@
         <td>${escHtml(srvName)}</td>
         <td><strong>${escHtml(a.username)}</strong></td>
         <td>${escHtml(a.remark || "")}</td>
-        <td>${a.has_password ? "🔒已存密文" : "⚠未设密码"}</td>
+        <td>${a.has_password ? "已存密文" : "未设密码"}</td>
         <td>${a.completed_today}/${quota}局 · 签${a.signin_stage_today}/2</td>
       </tr>`;
     }).join("");
@@ -1960,16 +1968,17 @@
   async function init() {
     const boot = await invoke("get_bootstrap_state");
     $("lbl-version").textContent = `v${boot.app_version}`;
-    $("settings-modal-title").textContent = `⚙ 基础与采集设置 · v${boot.app_version}`;
+    $("settings-modal-title").textContent = `基础与采集设置 · v${boot.app_version}`;
     state.installedByInstance = boot.installed_servers_by_instance || {};
 
     const onnxEl = $("lbl-onnx");
+    const onnxTxt = $("lbl-onnx-text");
     if (boot.onnx_status.available) {
-      onnxEl.textContent = "ONNX 地形分割已就绪";
+      if (onnxTxt) onnxTxt.textContent = "ONNX 地形引擎就绪";
       onnxEl.classList.add("ok");
       onnxEl.title = `${boot.onnx_status.provider}\n${boot.onnx_status.model_path || ""}`;
     } else {
-      onnxEl.textContent = "ONNX 未启用 (回退启发式)";
+      if (onnxTxt) onnxTxt.textContent = "ONNX 未启用";
       onnxEl.title = boot.onnx_status.error || "未发现 onnxruntime.dll 或模型";
     }
 
