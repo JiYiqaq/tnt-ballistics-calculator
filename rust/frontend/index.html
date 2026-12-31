@@ -53,24 +53,24 @@
           <label class="chk"><input id="chk-ontop" type="checkbox" checked /> 窗口置顶</label>
           <div class="top-spacer"></div>
           <span id="lbl-live-status" class="status-pill">未启动 · 可下方手动验算</span>
-          <span id="lbl-frame-ms" class="status-pill" style="font-family: var(--font-mono);">-- ms</span>
+          <span id="lbl-frame-ms" class="status-pill" style="font-variant-numeric: tabular-nums;">-- ms</span>
         </div>
 
         <!-- 3 Tiered Shot Cards -->
         <div class="tier-grid" id="tier-cards">
           <div class="tier-card selected" data-tier="0">
             <div class="tier-head"><span class="tier-name">高抛</span><span class="tier-badge clear">待计算</span></div>
-            <div class="tier-nums"><span class="tier-angle">--°</span><span class="tier-force">-- 力</span></div>
+            <div class="tier-nums"><span class="tier-angle">--°</span><span class="tier-force">--<span class="tier-unit">力</span></span></div>
             <div class="tier-meta"><span>滞空 --s</span><span>顶点 --</span><span>风偏 --</span></div>
           </div>
           <div class="tier-card" data-tier="1">
             <div class="tier-head"><span class="tier-name">半抛</span><span class="tier-badge clear">待计算</span></div>
-            <div class="tier-nums"><span class="tier-angle">--°</span><span class="tier-force">-- 力</span></div>
+            <div class="tier-nums"><span class="tier-angle">--°</span><span class="tier-force">--<span class="tier-unit">力</span></span></div>
             <div class="tier-meta"><span>滞空 --s</span><span>顶点 --</span><span>风偏 --</span></div>
           </div>
           <div class="tier-card" data-tier="2">
             <div class="tier-head"><span class="tier-name">低抛</span><span class="tier-badge clear">待计算</span></div>
-            <div class="tier-nums"><span class="tier-angle">--°</span><span class="tier-force">-- 力</span></div>
+            <div class="tier-nums"><span class="tier-angle">--°</span><span class="tier-force">--<span class="tier-unit">力</span></span></div>
             <div class="tier-meta"><span>滞空 --s</span><span>顶点 --</span><span>风偏 --</span></div>
           </div>
         </div>
@@ -437,7 +437,7 @@
           <div class="section-title">300 点基准表校验与实测参数标定</div>
           <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
             <button id="btn-eval-300" class="btn btn-sm">校验当前档位 vs 300点原版表</button>
-            <span id="lbl-eval-300" style="font-size:12px; font-family:var(--font-mono); color:var(--text-muted);">点击按钮运行全量 300 点校验</span>
+            <span id="lbl-eval-300" style="font-size:12px; font-variant-numeric:tabular-nums; color:var(--text-muted);">点击按钮运行全量 300 点校验</span>
           </div>
           <div class="manual-grid" style="margin-bottom:6px;">
             <div class="field-row">

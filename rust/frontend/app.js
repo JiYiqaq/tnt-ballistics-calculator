@@ -90,7 +90,7 @@
       ctx.lineTo(sx, H - padB);
       ctx.stroke();
       ctx.fillStyle = "#64748b";
-      ctx.font = "10px 'JetBrains Mono', Consolas, monospace";
+      ctx.font = "11px 'Segoe UI', 'Microsoft YaHei UI', sans-serif";
       ctx.fillText(gx.toFixed(0), sx - 4, H - 10);
     }
 
@@ -134,7 +134,7 @@
         ctx.setLineDash([]);
         ctx.globalAlpha = 1.0;
         ctx.fillStyle = colors[i % colors.length];
-        ctx.font = "bold 11.5px 'Microsoft YaHei UI', sans-serif";
+        ctx.font = "600 12px 'Segoe UI', 'Microsoft YaHei UI', sans-serif";
         ctx.fillText(
           `${t.tier_name} ${Math.round(t.angle_deg)}° / ${t.force.toFixed(1)}力 (${t.badge_text})`,
           Math.min(W - 190, Math.max(padL + 6, toX(apexPt[0]) - 60)),
@@ -181,7 +181,7 @@
     ctx.roundRect(W - 126, 8, 116, 24, 6);
     ctx.fill();
     ctx.fillStyle = Math.abs(w) < 0.05 ? "#94a3b8" : (w > 0 ? "#4ade80" : "#fb923c");
-    ctx.font = "bold 11.5px 'JetBrains Mono', Consolas, monospace";
+    ctx.font = "600 11.5px 'Segoe UI', 'Microsoft YaHei UI', sans-serif";
     ctx.fillText(wTxt, W - 118, 24);
   }
 
@@ -202,7 +202,7 @@
         badgeEl.className = "tier-badge clear";
         badgeEl.textContent = "不可达";
         angEl.textContent = "--°";
-        pwrEl.textContent = "-- 力";
+        pwrEl.innerHTML = `--<span class="tier-unit">力</span>`;
         metaEl.innerHTML = "<span>滞空 --</span><span>顶点 --</span><span>风偏 --</span>";
         return;
       }
@@ -210,7 +210,7 @@
       badgeEl.className = `tier-badge ${t.badge_kind || "clear"}`;
       badgeEl.textContent = t.badge_text || "✓通";
       angEl.textContent = `${Math.round(t.angle_deg)}°`;
-      pwrEl.textContent = `${t.force.toFixed(1)} 力`;
+      pwrEl.innerHTML = `${t.force.toFixed(1)}<span class="tier-unit">力</span>`;
       metaEl.innerHTML = `<span>滞空 ${t.flight_time.toFixed(2)}s</span><span>顶点 ${t.apex_y.toFixed(1)}</span><span>±0.5风 ${t.wind_drift_per_05 >= 0 ? "+" : ""}${t.wind_drift_per_05.toFixed(2)}</span>`;
     });
     drawTrajectoryCanvas();

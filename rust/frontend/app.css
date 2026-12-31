@@ -14,8 +14,8 @@
   --success: #059669;
   --warning: #d97706;
   --radius: 10px;
-  --font-sans: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  --font-sans: "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", "Microsoft YaHei UI", monospace;
 }
 
 * {
@@ -82,7 +82,9 @@ body {
 
 .brand-ver {
   font-size: 11px;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
   background: #1e293b;
   color: #93c5fd;
   padding: 2px 7px;
@@ -380,24 +382,36 @@ label.chk {
   display: flex;
   align-items: baseline;
   gap: 14px;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
   margin: 2px 0 4px;
 }
 
 .tier-angle {
-  font-size: 24px;
-  font-weight: 800;
+  font-size: 25px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
   color: #0f172a;
 }
 
 .tier-force {
-  font-size: 24px;
-  font-weight: 800;
+  font-size: 25px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
   color: var(--primary);
 }
 
+.tier-unit {
+  font-size: 14px;
+  font-weight: 600;
+  margin-left: 3px;
+  letter-spacing: 0;
+  opacity: 0.88;
+}
+
 .tier-meta {
-  font-size: 11px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
   color: var(--text-dim);
   display: flex;
   gap: 10px;
@@ -472,7 +486,8 @@ label.chk {
   gap: 8px;
   margin-top: 8px;
   font-size: 12px;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
   color: var(--text-muted);
 }
 
@@ -534,7 +549,8 @@ label.chk {
 
 .field-inline input[type="number"] {
   width: 72px;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Tables */
@@ -566,12 +582,8 @@ table.data-table th {
 table.data-table td {
   padding: 5px 8px;
   border-bottom: 1px solid var(--border-soft);
-  font-family: var(--font-mono);
-}
-
-table.data-table td:first-child,
-table.data-table td:last-child {
   font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
 }
 
 table.data-table tr:hover {
@@ -619,7 +631,8 @@ table.data-table tr:hover {
 .metric-box .v {
   font-size: 16px;
   font-weight: 700;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
   color: var(--text);
 }
 
