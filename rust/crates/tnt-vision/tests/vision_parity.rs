@@ -8,11 +8,12 @@ use tnt_core::physics::PhysicsParams;
 use tnt_platform::frame::RgbFrame;
 use tnt_vision::{
     analyze_rois, build_6ch_input_f32, build_terrain_and_ceiling_masks, clamp_safe_target_xy,
-    detect_minimap_bounds_ex, detect_minimap_dots, detect_overhead_ceiling, detect_viewport_box,
-    detect_wind, is_onnx_seg_available, load_template_rgb, match_template_ncc,
-    predict_minimap_probs, recommend_tiered_shots, reset_session_for_tests, AnalyzeRoisOptions,
-    DotCandidate, FrameDetection, Mask2D, MinimapTerrainCache, RgbF32, TemporalSmoother,
-    WIND_DIGIT_BITMAPS,
+    classify_game_scene, detect_minimap_bounds_ex, detect_minimap_dots, detect_overhead_ceiling,
+    detect_turn_countdown, detect_viewport_box, detect_wind, is_onnx_seg_available,
+    load_template_rgb, match_template_ncc, predict_minimap_probs, recommend_tiered_shots,
+    reset_session_for_tests, AnalyzeRoisOptions, DotCandidate, FrameDetection, Mask2D,
+    MinimapTerrainCache, RgbF32, SceneClassification, SceneTracker, TemporalSmoother, SCENE_BATTLE,
+    SCENE_LOADING, SCENE_LOBBY, SCENE_ROOM, WIND_DIGIT_BITMAPS,
 };
 
 #[derive(Debug, Deserialize)]
@@ -503,4 +504,152 @@ fn test_overhead_ceiling_and_temporal_smoother() {
     let _ = sm.update(make_f(-1, 4.8, 0.5), 12.0);
     let d4 = sm.update(make_f(-1, 4.8, 0.5), 12.0);
     assert_eq!((d4.wind_dir, d4.wind_mag), (Some(-1), Some(4.8)));
+}
+
+#[test]
+fn test_scene_tracker_resists_mid_match_splits_and_stale_turn_timestamps() {
+    let mut tracker = SceneTracker::new();
+    let battle = SceneClassification {
+        scene: SCENE_BATTLE.to_string(),
+        confidence: 0.92,
+        battle_score: 5.5,
+        battle_hits: 4,
+        room_score: 0.0,
+        loading_score: 0.0,
+        full_screen: true,
+        ..Default::default()
+    };
+    let lobby = SceneClassification {
+        scene: SCENE_LOBBY.to_string(),
+        confidence: 0.70,
+        battle_score: 1.5,
+        battle_hits: 1,
+        full_screen: true,
+        ..Default::default()
+    };
+    let room = SceneClassification {
+        scene: SCENE_ROOM.to_string(),
+        confidence: 0.90,
+        room_score: 2.5,
+        full_screen: true,
+        ..Default::default()
+    };
+
+    // Instant entry on high-confidence battle frame
+    let (sc, ib, ex) = tracker.update(&battle, 10.0);
+    assert_eq!((sc.as_str(), ib, ex), (SCENE_BATTLE, true, false));
+
+    // A 1-frame non-battle glitch even 12s after a blocking turn must NEVER exit battle!
+    let (sc, ib, ex) = tracker.update(&lobby, 22.0);
+    assert_eq!((sc.as_str(), ib, ex), (SCENE_BATTLE, true, false));
+    // Touching battle heartbeat after a turn resets grace window cleanly
+    tracker.touch_battle(22.5);
+    // A 6.5s enemy Ultimate cutscene (under 9.0s grace) must NEVER split the match
+    for step in 1..=6 {
+        let (sc, ib, ex) = tracker.update(&lobby, 22.5 + step as f64);
+        assert_eq!((sc.as_str(), ib, ex), (SCENE_BATTLE, true, false));
+    }
+    // Returning to battle refreshes cleanly
+    let (sc, ib, ex) = tracker.update(&battle, 29.0);
+    assert_eq!((sc.as_str(), ib, ex), (SCENE_BATTLE, true, false));
+
+    // Sustained lobby past NON_BATTLE_HOLD_S (9.0s) AND >=3 consecutive non-battle frames exits
+    let (_, ib1, ex1) = tracker.update(&lobby, 38.5);
+    assert!(ib1 && !ex1);
+    let (_, ib2, ex2) = tracker.update(&lobby, 38.9);
+    assert!(ib2 && !ex2);
+    let (sc3, ib3, ex3) = tracker.update(&lobby, 39.3);
+    assert_eq!((sc3.as_str(), ib3, ex3), (SCENE_LOBBY, false, true));
+
+    // Confirmed waiting room still exits rapidly in 4 frames (~1s)
+    let (_, ib, _) = tracker.update(&battle, 50.0);
+    assert!(ib);
+    for i in 1..=3 {
+        let (_, ib_r, ex_r) = tracker.update(&room, 50.0 + i as f64 * 0.3);
+        assert!(ib_r && !ex_r);
+    }
+    let (sc_r, ib_r, ex_r) = tracker.update(&room, 51.2);
+    assert_eq!((sc_r.as_str(), ib_r, ex_r), (SCENE_ROOM, false, true));
+
+    // Confirmed post-match settlement exits immediately via force_exit_battle
+    let (_, ib, _) = tracker.update(&battle, 60.0);
+    assert!(ib);
+    let (sc_f, ib_f, ex_f) = tracker.force_exit_battle(SCENE_LOADING);
+    assert_eq!((sc_f.as_str(), ib_f, ex_f), (SCENE_LOADING, false, true));
+}
+
+#[test]
+fn test_volcano_red_power_bar_wind_plume_and_countdown_plume_guard() {
+    // 1. Build a 216x384 downsampled stage representing post-Turn-1 Volcano battle HUD:
+    //    - Power bar has ONLY 1 full-width cyan border row + 6 red/cyan interior rows (55% red mark)
+    //    - Wind ROI has a yellow arrow at y=10..52 PLUS bright yellow lava glow bleeding down to y=88
+    let mut stage = RgbF32::filled(216, 384, [0.22, 0.14, 0.12]);
+    let pb_x1 = (384.0 * 0.24) as usize;
+    let pb_x2 = (384.0 * 0.76) as usize;
+    let pb_mid = pb_x1 + ((pb_x2 - pb_x1) as f64 * 0.55) as usize;
+    // Single crisp cyan top border row across the power ruler (y = 192 -> 0.889*H)
+    for x in pb_x1..pb_x2 {
+        stage.set_pixel(192, x, [0.15, 0.75, 0.92]);
+    }
+    // 6 interior power-bar rows: left 55% red charge mark, right 45% muted cyan + tick contrast
+    for y in 194..200 {
+        for x in pb_x1..pb_x2 {
+            let tick = if x % 5 == 0 { 0.30 } else { 1.0 };
+            if x < pb_mid {
+                stage.set_pixel(y, x, [0.88 * tick, 0.14 * tick, 0.12 * tick]);
+            } else {
+                stage.set_pixel(y, x, [0.16 * tick, 0.55 * tick, 0.72 * tick]);
+            }
+        }
+    }
+
+    let mm = make_synthetic_minimap();
+    let mut wind = make_synthetic_wind_roi(1, "2.8");
+    // Inject yellow lava glow blob below the wind arrow (y=68..86) that stretches naive full bbox
+    for y in 68..86 {
+        for x in 140..186 {
+            wind.set_pixel(y, x, [0.95, 0.82, 0.10]);
+        }
+    }
+
+    let cls = classify_game_scene(&stage, Some(&mm), Some(&wind), None, None, None, None, 0.0);
+    assert_eq!(cls.scene, SCENE_BATTLE, "red-filled power bar + lava wind must stay SCENE_BATTLE: {cls:?}");
+    assert!(
+        cls.battle_hits >= 3 && cls.battle_score >= 4.5,
+        "expected strong battle confidence, got hits={} score={} cues={:?}",
+        cls.battle_hits,
+        cls.battle_score,
+        cls.cues
+    );
+
+    // 2. Countdown detector accepts clean floating orange digit (`9`), rejects solid orange lava plume
+    let mut f_digit = RgbFrame::filled(1280, 720, [40, 50, 70]);
+    for y in 92..126 {
+        for x in 618..658 {
+            if x <= 626 || x >= 650 || y <= 100 || (108..=114).contains(&y) || y >= 119 {
+                let p = (y * 1280 + x) * 3;
+                f_digit.data[p] = 235;
+                f_digit.data[p + 1] = 125;
+                f_digit.data[p + 2] = 20;
+            }
+        }
+    }
+    let (cd_ok, frac_d, _, _) = detect_turn_countdown(&f_digit);
+    assert!(
+        cd_ok && (0.05..=0.25).contains(&frac_d),
+        "real digit must pass: ok={cd_ok} frac={frac_d}"
+    );
+
+    // Continuous volcano lava column bleeding from bottom edge to top edge of countdown ROI
+    let mut f_plume = RgbFrame::filled(1280, 720, [40, 30, 25]);
+    for y in 74..148 {
+        for x in 605..670 {
+            let p = (y * 1280 + x) * 3;
+            f_plume.data[p] = 235;
+            f_plume.data[p + 1] = 120;
+            f_plume.data[p + 2] = 18;
+        }
+    }
+    let (cd_plume, frac_p, _, _) = detect_turn_countdown(&f_plume);
+    assert!(!cd_plume && frac_p > 0.28, "volcano lava plume must be rejected: ok={cd_plume} frac={frac_p}");
 }

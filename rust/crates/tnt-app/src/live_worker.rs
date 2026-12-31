@@ -26,7 +26,7 @@ use tnt_vision::{
     detect_battle_info_rows, detect_inworld_hp_bars_both, detect_settlement_or_popup,
     recommend_tiered_shots, scene_label, summarize_battle_info_alive_counts, AnalyzeRoisOptions,
     MinimapTerrainCache, RgbF32, SceneTracker, TemporalSmoother, MINIMAP_ROI, PASS_ROI,
-    SCENE_BATTLE, SCENE_LOADING, TALL_MINIMAP_ROI, WIND_ROI,
+    SCENE_BATTLE, SCENE_LOADING, SCENE_ROOM, TALL_MINIMAP_ROI, WIND_ROI,
 };
 
 use crate::state::{
@@ -171,6 +171,7 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
 
     let mut auto_locked_team: Option<String> = None;
     let mut last_in_battle = false;
+    let mut settle_streak = 0u32;
     let mut tick_idx = 0u64;
     let started = Instant::now();
 
@@ -306,9 +307,36 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
         if matches!(settle_kind, "score_table" | "card_flip" | "vs_loading") {
             scene_cls.scene = SCENE_LOADING.to_string();
             scene_cls.confidence = 0.95;
+            if matches!(settle_kind, "score_table" | "card_flip") {
+                settle_streak += 1;
+            } else {
+                settle_streak = 0;
+            }
+        } else {
+            settle_streak = 0;
         }
         let now_s = started.elapsed().as_secs_f64();
-        let (stable_scene, in_battle, just_exited) = scene_tracker.update(&scene_cls, now_s);
+        let rows_cache = if scene_tracker.in_battle
+            && scene_cls.scene != SCENE_BATTLE
+            && scene_cls.scene != SCENE_ROOM
+            && settle_kind == "none"
+        {
+            let rows = detect_battle_info_rows(&frame);
+            if rows.len() >= 2 {
+                scene_tracker.touch_battle(now_s);
+            }
+            Some(rows)
+        } else {
+            None
+        };
+        let (mut stable_scene, mut in_battle, mut just_exited) =
+            scene_tracker.update(&scene_cls, now_s);
+        if in_battle && settle_streak >= 3 {
+            let (ss, ib, je) = scene_tracker.force_exit_battle(SCENE_LOADING);
+            stable_scene = ss;
+            in_battle = ib;
+            just_exited = je;
+        }
 
         if just_exited {
             auto_locked_team = None;
@@ -351,7 +379,7 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
 
         if in_battle || stable_scene == SCENE_BATTLE {
             // Auto team lock from battle info rows + top-bar active turn portrait
-            let rows = detect_battle_info_rows(&frame);
+            let rows = rows_cache.unwrap_or_else(|| detect_battle_info_rows(&frame));
             let alive_counts = summarize_battle_info_alive_counts(&rows);
             if team_pref == "auto" {
                 let has_auth = rows.len() >= 2 || (rows.len() == 1 && rows[0].ry <= 0.21);

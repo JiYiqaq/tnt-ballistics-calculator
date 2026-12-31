@@ -332,6 +332,9 @@ pub fn detect_turn_countdown(frame: &RgbFrame) -> (bool, f64, f64, Option<GridF3
     }
     let mut orange = vec![0u8; rh * rw];
     let mut cnt = 0usize;
+    let mut top_cnt = 0usize;
+    let mut bot_cnt = 0usize;
+    let edge_rows = 3usize.min(rh);
     let mut col_any = vec![false; rw];
     for ry in 0..rh {
         for rx in 0..rw {
@@ -343,10 +346,21 @@ pub fn detect_turn_countdown(frame: &RgbFrame) -> (bool, f64, f64, Option<GridF3
                 orange[ry * rw + rx] = 1;
                 col_any[rx] = true;
                 cnt += 1;
+                if ry < edge_rows {
+                    top_cnt += 1;
+                }
+                if ry + edge_rows >= rh {
+                    bot_cnt += 1;
+                }
             }
         }
     }
     let frac = cnt as f64 / (rh * rw) as f64;
+    let top_o = top_cnt as f64 / (edge_rows * rw) as f64;
+    let bot_o = bot_cnt as f64 / (edge_rows * rw) as f64;
+    // Reject continuous bright-orange map plumes (e.g. Volcano lava columns bleeding into top/bottom
+    // edges with frac > 0.28), whereas real floating countdown digits sit cleanly inside the ROI.
+    let is_bg_plume = frac > 0.28 || bot_o >= 0.25 || (top_o >= 0.08 && bot_o >= 0.15);
     let xs: Vec<usize> = col_any
         .iter()
         .enumerate()
@@ -372,7 +386,7 @@ pub fn detect_turn_countdown(frame: &RgbFrame) -> (bool, f64, f64, Option<GridF3
         ry += step_y;
     }
     (
-        frac >= 0.050,
+        frac >= 0.050 && !is_bg_plume,
         round_n(frac, 4),
         round_n(x_span, 3),
         Some(GridF32::new(sh, sw, sig)),

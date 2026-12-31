@@ -552,6 +552,7 @@ fn detect_power_bar_cue(
     let cols = x2 - x1;
     let mut max_row = 0.0f64;
     let mut n_rows = 0usize;
+    let mut n_rows_cr = 0usize;
     let mut gx_sum = 0.0f64;
     let mut gx_cnt = 0usize;
 
@@ -567,14 +568,19 @@ fn detect_power_bar_cue(
 
     for y in y1..y2 {
         let mut r_cyan = 0usize;
+        let mut r_cr = 0usize;
         let mut prev_gray = 0.0f32;
         for x in x1..x2 {
             let hv = stage_hsv.0.get(y, x);
             let sv = stage_hsv.1.get(y, x);
             let vv = stage_hsv.2.get(y, x);
             let is_c = (172.0..=232.0).contains(&hv) && sv >= 0.22 && vv >= 0.26;
+            let is_r = (hv <= 22.0 || hv >= 338.0) && sv >= 0.38 && vv >= 0.28;
             if is_c {
                 r_cyan += 1;
+            }
+            if is_c || is_r {
+                r_cr += 1;
             }
             let p = stage_rgb.pixel(y, x);
             let g = (p[0] + p[1] + p[2]) / 3.0;
@@ -595,9 +601,13 @@ fn detect_power_bar_cue(
             prev_gray = g;
         }
         let rc = r_cyan as f64 / cols as f64;
+        let rcr = r_cr as f64 / cols as f64;
         max_row = max_row.max(rc);
         if rc >= 0.42 {
             n_rows += 1;
+        }
+        if rcr >= 0.65 {
+            n_rows_cr += 1;
         }
     }
 
@@ -624,7 +634,11 @@ fn detect_power_bar_cue(
         return (0.0, cues);
     }
 
-    let score = if max_row >= 0.55 && n_rows >= 2 {
+    // After Turn 1 fires, the red last-shot power mark fills the left portion of the ruler so only
+    // 1 crisp full-width cyan border row (`max_row >= 0.72`) remains alongside >=2 red+cyan bar rows.
+    let score = if max_row >= 0.55
+        && (n_rows >= 2 || (max_row >= 0.72 && n_rows_cr >= 2 && gx_mean >= 0.018))
+    {
         2.2
     } else if max_row >= 0.40 && n_rows >= 2 && gx_mean >= 0.014 {
         1.6
@@ -679,7 +693,7 @@ fn detect_angle_dial_cue(
     let red_ratio = red_cnt as f64 / total as f64;
 
     let mut octants = 0usize;
-    if cyan_xs.len() >= 35 && (0.018..=0.42).contains(&cyan_ratio) {
+    if cyan_xs.len() >= 35 && (0.013..=0.42).contains(&cyan_ratio) {
         let cx = cyan_xs.iter().sum::<f32>() / cyan_xs.len() as f32;
         let cy = cyan_ys.iter().sum::<f32>() / cyan_ys.len() as f32;
         let mut rads = Vec::with_capacity(cyan_xs.len());
@@ -707,10 +721,18 @@ fn detect_angle_dial_cue(
         }
     }
 
-    let score = if octants >= 6 && red_ratio >= 0.010 {
+    // On bright lava/orange maps, the translucent dial ring can dip just below 0.018 (0.013..0.018);
+    // accept that band ONLY when a near-complete circular ring (>=7/8 octants) + clear red wedge exist.
+    let score = if cyan_ratio >= 0.018 {
+        if octants >= 6 && red_ratio >= 0.010 {
+            1.6
+        } else if octants >= 5 && (red_ratio >= 0.008 || cyan_ratio >= 0.045) {
+            1.1
+        } else {
+            0.0
+        }
+    } else if octants >= 7 && red_ratio >= 0.015 {
         1.6
-    } else if octants >= 5 && (red_ratio >= 0.008 || cyan_ratio >= 0.045) {
-        1.1
     } else {
         0.0
     };
@@ -1236,36 +1258,56 @@ fn quick_wind_arrow_presence(wind_rgb: &RgbF32) -> (Option<(usize, usize, usize,
     let sh = small.height;
     let sw = small.width;
     let (hh, ss, vv) = rgb_to_hsv(&small);
+    let scan_band = |y_end: usize, x_start: usize, x_end: usize| -> Option<(usize, usize, usize, usize)> {
+        let mut x1 = sw;
+        let mut x2 = 0usize;
+        let mut y1 = sh;
+        let mut y2 = 0usize;
+        let mut cnt = 0usize;
+        for y in 0..y_end {
+            for x in x_start..x_end {
+                if (32.0..=68.0).contains(&hh.get(y, x))
+                    && ss.get(y, x) >= 0.44
+                    && vv.get(y, x) >= 0.56
+                {
+                    cnt += 1;
+                    x1 = x1.min(x);
+                    x2 = x2.max(x);
+                    y1 = y1.min(y);
+                    y2 = y2.max(y);
+                }
+            }
+        }
+        let min_cnt = (25 / (step * step)).max(12);
+        if cnt < min_cnt {
+            return None;
+        }
+        Some((
+            x1 * step,
+            y1 * step,
+            (x2 * step).min(w - 1),
+            (y2 * step).min(h - 1),
+        ))
+    };
+
     let y_lim = ((sh as f64 * 0.72).round() as usize).max(8).min(sh);
     let x_lo = (sw as f64 * 0.12).round() as usize;
     let x_hi = ((sw as f64 * 0.88).round() as usize).min(sw);
-    let mut x1 = sw;
-    let mut x2 = 0usize;
-    let mut y1 = sh;
-    let mut y2 = 0usize;
-    let mut cnt = 0usize;
-    for y in 0..y_lim {
-        for x in x_lo..x_hi {
-            if (32.0..=68.0).contains(&hh.get(y, x))
-                && ss.get(y, x) >= 0.44
-                && vv.get(y, x) >= 0.56
-            {
-                cnt += 1;
-                x1 = x1.min(x);
-                x2 = x2.max(x);
-                y1 = y1.min(y);
-                y2 = y2.max(y);
-            }
+    let Some(mut rect) = scan_band(y_lim, x_lo, x_hi) else {
+        return (None, 0.0);
+    };
+    // If bright background lava/glow below the wind bar stretched the bbox past 50% ROI height,
+    // re-isolate the clean upper wind-arrow band (`y=0..46%, x=22..78%`).
+    let ah = rect.3.saturating_sub(rect.1) + 1;
+    if ah as f64 > h as f64 * 0.50 {
+        let y_top = ((sh as f64 * 0.46).round() as usize).max(6).min(sh);
+        let x_lo2 = (sw as f64 * 0.22).round() as usize;
+        let x_hi2 = ((sw as f64 * 0.78).round() as usize).min(sw);
+        if let Some(tight) = scan_band(y_top, x_lo2, x_hi2) {
+            rect = tight;
         }
     }
-    let min_cnt = (25 / (step * step)).max(12);
-    if cnt < min_cnt {
-        return (None, 0.0);
-    }
-    (
-        Some((x1 * step, y1 * step, (x2 * step).min(w - 1), (y2 * step).min(h - 1))),
-        0.55,
-    )
+    (Some(rect), 0.55)
 }
 
 /// Classify scene from minimap + wind ROIs only (fallback when full frame unavailable).
@@ -1507,6 +1549,7 @@ pub struct SceneTracker {
     pub in_battle: bool,
     battle_streak: usize,
     room_streak: usize,
+    non_battle_streak: usize,
     cand_scene: String,
     cand_streak: usize,
     last_battle_ts: f64,
@@ -1520,7 +1563,11 @@ impl Default for SceneTracker {
 
 impl SceneTracker {
     pub const ROOM_EXIT_FRAMES: usize = 4;
-    pub const NON_BATTLE_HOLD_S: f64 = 5.0;
+    /// Grace window for super-move / pet cutscenes, dark-sky follow cams, and brief lag spikes.
+    pub const NON_BATTLE_HOLD_S: f64 = 9.0;
+    /// Require at least 3 consecutive non-battle frames before timeout exit so a single frame
+    /// immediately after a long blocking turn/stall can never split a live match.
+    pub const MIN_NON_BATTLE_EXIT_FRAMES: usize = 3;
 
     pub fn new() -> Self {
         Self {
@@ -1528,6 +1575,7 @@ impl SceneTracker {
             in_battle: false,
             battle_streak: 0,
             room_streak: 0,
+            non_battle_streak: 0,
             cand_scene: SCENE_UNKNOWN.to_string(),
             cand_streak: 0,
             last_battle_ts: 0.0,
@@ -1538,12 +1586,23 @@ impl SceneTracker {
         *self = Self::new();
     }
 
+    /// Refresh the active-battle heartbeat timestamp without forcing entry (call after long
+    /// blocking turns or when authoritative in-battle HUD cues confirm the match is still live).
+    pub fn touch_battle(&mut self, now: f64) {
+        if self.in_battle {
+            self.last_battle_ts = now;
+            self.non_battle_streak = 0;
+            self.room_streak = 0;
+        }
+    }
+
     /// Advance scene state machine -> `(stable_scene, in_battle, just_exited_battle)`.
     pub fn update(&mut self, raw: &SceneClassification, now: f64) -> (String, bool, bool) {
         let was_battle = self.in_battle;
         if raw.scene == SCENE_BATTLE {
             self.battle_streak += 1;
             self.room_streak = 0;
+            self.non_battle_streak = 0;
             self.last_battle_ts = now;
             let instant_ok = (raw.full_screen
                 && raw.room_score < 1.8
@@ -1557,6 +1616,7 @@ impl SceneTracker {
         }
 
         self.battle_streak = 0;
+        self.non_battle_streak += 1;
         if raw.scene == SCENE_ROOM {
             self.room_streak += 1;
         } else {
@@ -1569,15 +1629,19 @@ impl SceneTracker {
                 self.scene = SCENE_ROOM.to_string();
                 self.cand_scene = SCENE_ROOM.to_string();
                 self.cand_streak = self.room_streak;
+                self.non_battle_streak = 0;
                 return (self.scene.clone(), false, true);
             }
-            if self.last_battle_ts > 0.0 && (now - self.last_battle_ts) < Self::NON_BATTLE_HOLD_S {
+            if self.non_battle_streak < Self::MIN_NON_BATTLE_EXIT_FRAMES
+                || (self.last_battle_ts > 0.0 && (now - self.last_battle_ts) < Self::NON_BATTLE_HOLD_S)
+            {
                 return (SCENE_BATTLE.to_string(), true, false);
             }
             self.in_battle = false;
             self.scene = raw.scene.clone();
             self.cand_scene = raw.scene.clone();
             self.cand_streak = 1;
+            self.non_battle_streak = 0;
             return (self.scene.clone(), false, was_battle);
         }
 
@@ -1603,6 +1667,7 @@ impl SceneTracker {
         self.scene = scene.to_string();
         self.battle_streak = 0;
         self.room_streak = 0;
+        self.non_battle_streak = 0;
         self.cand_scene = scene.to_string();
         self.cand_streak = 2;
         self.last_battle_ts = 0.0;

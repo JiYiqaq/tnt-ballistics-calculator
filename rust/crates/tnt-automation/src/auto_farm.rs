@@ -1165,6 +1165,7 @@ struct FarmerWorker {
     last_card_tap_ts: f64,
     card_flipped_for_match: bool,
     post_match_settle_latch: bool,
+    settle_streak: u32,
     last_popup_tap_ts: f64,
     last_exit_report_tap_ts: f64,
     unknown_since_ts: f64,
@@ -1257,6 +1258,7 @@ impl FarmerWorker {
             last_card_tap_ts: -999.0,
             card_flipped_for_match: false,
             post_match_settle_latch: false,
+            settle_streak: 0,
             last_popup_tap_ts: -999.0,
             last_exit_report_tap_ts: -999.0,
             unknown_since_ts: 0.0,
@@ -1334,6 +1336,7 @@ impl FarmerWorker {
         self.saw_pass_off_after_shot = false;
         self.pass_visible_at_shot = true;
         self.turn_banner_seen_ts = 0.0;
+        self.settle_streak = 0;
     }
 
     fn save_debug_frame(&mut self, frame: &RgbFrame, tag: &str) -> Option<PathBuf> {
@@ -2685,11 +2688,36 @@ impl FarmerWorker {
                 };
                 if matches!(pre_settle_kind, "score_table" | "card_flip") {
                     self.post_match_settle_latch = true;
+                    self.settle_streak += 1;
+                } else {
+                    self.settle_streak = 0;
                 }
+            } else {
+                self.settle_streak = 0;
             }
 
-            let (mut stable_scene, mut in_battle, just_exited) =
+            // In-battle keep-alive: if we are already inside a match and neither room nor
+            // settlement is present, authoritative BattleInfo player rows (>=2) or the mid-battle
+            // network-sync spinner confirm the match is still live (prevents bright map VFX or
+            // enemy Ultimate cutscenes from falsely splitting a match into a phantom next match).
+            if self.in_match
+                && scene_cls.scene != SCENE_BATTLE
+                && scene_cls.scene != SCENE_ROOM
+                && pre_settle_kind == "none"
+                && (detect_battle_info_rows(&frame).len() >= 2
+                    || detect_center_loading_spinner(&frame))
+            {
+                self.scene_tracker.touch_battle(now);
+            }
+
+            let (mut stable_scene, mut in_battle, mut just_exited) =
                 self.scene_tracker.update(&scene_cls, now);
+            if self.in_match && in_battle && self.settle_streak >= 3 {
+                let (ss, ib, je) = self.scene_tracker.force_exit_battle(SCENE_LOADING);
+                stable_scene = ss;
+                in_battle = ib;
+                just_exited = je;
+            }
 
             if just_exited && self.in_match {
                 self.update_stats(|s| s.matches_completed += 1);
@@ -2803,10 +2831,12 @@ impl FarmerWorker {
                             continue;
                         }
                         self.execute_ballistic_ai_turn(frame, det);
+                        self.scene_tracker.touch_battle(self.now_s());
                         continue;
                     }
                     if !self.config.use_sniper_skill {
                         self.execute_afk_turn_action(&frame, Some(&det));
+                        self.scene_tracker.touch_battle(self.now_s());
                         continue;
                     }
                     let (ready, _, _) = detect_sniper_skill_ready(&frame);
@@ -2814,6 +2844,7 @@ impl FarmerWorker {
                     if sniper_active {
                         if detect_sniper_scope(&frame).is_some() {
                             self.execute_sniper_turn(frame, true);
+                            self.scene_tracker.touch_battle(self.now_s());
                         } else {
                             self.set_state("POST_SHOT_WAIT", "等待神枪手炮弹结算", "炮弹飞行中");
                             if !self.sleep_check(0.45) {
@@ -2825,8 +2856,10 @@ impl FarmerWorker {
                         if !ok && !self.is_stopped() {
                             self.execute_afk_turn_action(&frame, Some(&det));
                         }
+                        self.scene_tracker.touch_battle(self.now_s());
                     } else {
                         self.execute_afk_turn_action(&frame, Some(&det));
+                        self.scene_tracker.touch_battle(self.now_s());
                     }
                     continue;
                 } else {
