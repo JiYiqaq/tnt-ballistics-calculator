@@ -332,10 +332,14 @@ pub fn detect_turn_countdown(frame: &RgbFrame) -> (bool, f64, f64, Option<GridF3
     }
     let mut orange = vec![0u8; rh * rw];
     let mut cnt = 0usize;
+    let mut red_cnt = 0usize;
     let mut top_cnt = 0usize;
     let mut bot_cnt = 0usize;
+    let mut red_top_cnt = 0usize;
+    let mut red_bot_cnt = 0usize;
     let edge_rows = 3usize.min(rh);
     let mut col_any = vec![false; rw];
+    let mut red_col_any = vec![false; rw];
     for ry in 0..rh {
         for rx in 0..rw {
             let i = ((y1 + ry) * w + (x1 + rx)) * 3;
@@ -352,16 +356,38 @@ pub fn detect_turn_countdown(frame: &RgbFrame) -> (bool, f64, f64, Option<GridF3
                 if ry + edge_rows >= rh {
                     bot_cnt += 1;
                 }
+            } else if r > 175 && g < 80 && b < 65 && (r - g) > 105 {
+                orange[ry * rw + rx] = 1;
+                red_col_any[rx] = true;
+                red_cnt += 1;
+                if ry < edge_rows {
+                    red_top_cnt += 1;
+                }
+                if ry + edge_rows >= rh {
+                    red_bot_cnt += 1;
+                }
             }
         }
     }
-    let frac = cnt as f64 / (rh * rw) as f64;
-    let top_o = top_cnt as f64 / (edge_rows * rw) as f64;
-    let bot_o = bot_cnt as f64 / (edge_rows * rw) as f64;
+    let tot = (rh * rw) as f64;
+    let edge_tot = (edge_rows * rw) as f64;
+    let frac = cnt as f64 / tot;
+    let top_o = top_cnt as f64 / edge_tot;
+    let bot_o = bot_cnt as f64 / edge_tot;
     // Reject continuous bright-orange map plumes (e.g. Volcano lava columns bleeding into top/bottom
     // edges with frac > 0.28), whereas real floating countdown digits sit cleanly inside the ROI.
     let is_bg_plume = frac > 0.28 || bot_o >= 0.25 || (top_o >= 0.08 && bot_o >= 0.15);
-    let xs: Vec<usize> = col_any
+    let orange_ok = frac >= 0.050 && !is_bg_plume;
+
+    let red_frac = red_cnt as f64 / tot;
+    let red_top = red_top_cnt as f64 / edge_tot;
+    let red_bot = red_bot_cnt as f64 / edge_tot;
+    let red_plume = red_frac > 0.28 || red_bot >= 0.25 || (red_top >= 0.10 && red_bot >= 0.15);
+    let red_ok = !orange_ok && red_frac >= 0.032 && !red_plume;
+    let active = orange_ok || red_ok;
+    let eff_frac = if red_ok { red_frac } else { frac };
+    let span_cols = if red_ok { &red_col_any } else { &col_any };
+    let xs: Vec<usize> = span_cols
         .iter()
         .enumerate()
         .filter_map(|(i, &v)| if v { Some(i) } else { None })
@@ -386,8 +412,8 @@ pub fn detect_turn_countdown(frame: &RgbFrame) -> (bool, f64, f64, Option<GridF3
         ry += step_y;
     }
     (
-        frac >= 0.050 && !is_bg_plume,
-        round_n(frac, 4),
+        active,
+        round_n(eff_frac, 4),
         round_n(x_span, 3),
         Some(GridF32::new(sh, sw, sig)),
     )

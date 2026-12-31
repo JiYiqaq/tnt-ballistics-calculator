@@ -457,6 +457,28 @@ pub fn read_enemy_hp_ratio_with_source(
         } else {
             blue_hp
         };
+        if hp > 0.005 {
+            return (Some(hp), "top_hud".to_string());
+        }
+        // If top-center enemy bar reads 0.0 (e.g. non-green bar color or occluded bar),
+        // cross-check top-right battle_info before trusting 0.0.
+        let enemy_team = if match_team == "red" { "blue" } else { "red" };
+        let rows = detect_battle_info_rows(frame);
+        let mut enemy_rows: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|&(i, r)| i > 0 && r.team == enemy_team)
+            .map(|(_, r)| r)
+            .collect();
+        if enemy_rows.is_empty() {
+            enemy_rows = rows.iter().filter(|r| r.team == enemy_team).collect();
+        }
+        if !enemy_rows.is_empty() {
+            let sum: f64 = enemy_rows.iter().map(|r| r.hp_green_frac.max(0.0)).sum();
+            if sum > 0.015 {
+                return (Some(round_n(sum, 4)), "battle_info".to_string());
+            }
+        }
         return (Some(hp), "top_hud".to_string());
     }
     let enemy_team = if match_team == "red" { "blue" } else { "red" };

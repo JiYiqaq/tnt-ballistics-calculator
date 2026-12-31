@@ -316,7 +316,7 @@ pub fn read_angle_dial_state(frame: &RgbFrame) -> AngleDialState {
     let wf = w as f64;
     let cx = DIAL_CENTER_XY.0 * wf;
     let cy = DIAL_CENTER_XY.1 * hf;
-    let rad_max = (0.165 * hf).ceil();
+    let rad_max = (0.174 * hf).ceil();
     let x0 = (cx - rad_max).floor().max(0.0) as usize;
     let x1 = (cx + rad_max).ceil().min(wf) as usize;
     let y0 = (cy - rad_max).floor().max(0.0) as usize;
@@ -347,9 +347,9 @@ pub fn read_angle_dial_state(frame: &RgbFrame) -> AngleDialState {
     let r_min_ray = 0.036 * hf;
     let r_max_ray = 0.154 * hf;
     let r_sec_min = 0.080 * hf;
-    let r_sec_max = 0.156 * hf;
-    let r_out_min = 0.115 * hf;
-    let r_out_max = 0.154 * hf;
+    let r_sec_max = 0.167 * hf;
+    let r_out_min = 0.118 * hf;
+    let r_out_max = 0.166 * hf;
 
     for yy in 0..sh {
         let fy = y0 + yy;
@@ -369,14 +369,16 @@ pub fn read_angle_dial_state(frame: &RgbFrame) -> AngleDialState {
             let g = frame.data[f_idx + 1] as i16;
             let b = frame.data[f_idx + 2] as i16;
 
+            let in_up = dy >= 0.120 * hf && dy <= 0.153 * hf && abs_dx <= 0.022 * hf;
+            let in_dn = dy <= -0.120 * hf && dy >= -0.153 * hf && abs_dx <= 0.022 * hf;
+            let in_lt = dx <= -0.120 * hf && dx >= -0.153 * hf && abs_dy <= 0.022 * hf;
+            let in_rt = dx >= 0.120 * hf && dx <= 0.153 * hf && abs_dy <= 0.022 * hf;
+            let in_cardinal_btn = in_up || in_dn || in_lt || in_rt;
+
             // 1. White dotted aiming ray
             if rad >= r_min_ray && rad <= r_max_ray {
-                let in_up = dy >= 0.124 * hf && dy <= 0.153 * hf && abs_dx <= 0.022 * hf;
-                let in_dn = dy <= -0.124 * hf && dy >= -0.153 * hf && abs_dx <= 0.022 * hf;
-                let in_lt = dx <= -0.124 * hf && dx >= -0.153 * hf && abs_dy <= 0.022 * hf;
-                let in_rt = dx >= 0.124 * hf && dx <= 0.153 * hf && abs_dy <= 0.022 * hf;
                 let in_ctr = abs_dx <= 0.035 * hf && abs_dy <= 0.024 * hf;
-                if !in_up && !in_dn && !in_lt && !in_rt && !in_ctr {
+                if !in_cardinal_btn && !in_ctr {
                     let mx = r.max(g).max(b);
                     let mn = r.min(g).min(b);
                     if r > 202 && g > 202 && b > 202 && (mx - mn) < 38 {
@@ -385,20 +387,25 @@ pub fn read_angle_dial_state(frame: &RgbFrame) -> AngleDialState {
                             white_r.push((rad / hf, ang));
                         } else if dx < -2.0 {
                             white_l.push((rad / hf, ang));
+                        } else if dy > 0.0 {
+                            white_r.push((rad / hf, 90.0));
+                            white_l.push((rad / hf, 90.0));
                         }
                     }
                 }
             }
 
-            // 2. Red sector flags
+            // 2. Red sector flags (excluding white cardinal arrow button pixels from outer ring denom)
             if rad >= r_sec_min && rad <= r_sec_max {
                 let rb = r > 142 && (r - g) > 52 && (r - b) > 42;
                 let rc = r > 160 && (r - g) > 78 && (r - b) > 65;
                 let rd = r > 96 && (r - g) > 32 && (r - b) > 28;
+                let is_arrow_white =
+                    in_cardinal_btn && r > 175 && g > 165 && b > 160 && (r - b) < 55;
                 red_bright_arr[p_idx] = rb;
                 red_crimson_arr[p_idx] = rc;
                 red_dim_arr[p_idx] = rd;
-                if rad >= r_out_min && rad <= r_out_max {
+                if rad >= r_out_min && rad <= r_out_max && !is_arrow_white {
                     outer_arr[p_idx] = true;
                 }
                 if dx < -2.0 {
@@ -428,7 +435,7 @@ pub fn read_angle_dial_state(frame: &RgbFrame) -> AngleDialState {
         let mut best_deg: Option<f64> = None;
         let mut inl_angs: Vec<f64> = Vec::new();
         let mut rbins_set: HashSet<i32> = HashSet::new();
-        for deg in -50..90 {
+        for deg in -50..=90 {
             let df = deg as f64;
             inl_angs.clear();
             rbins_set.clear();
@@ -494,6 +501,21 @@ pub fn read_angle_dial_state(frame: &RgbFrame) -> AngleDialState {
 
     // 1b. Cross-check white ray polar angle against exact center-digit OCR
     let dial_num = read_dial_center_number(frame);
+    let min_wedge_px = ((0.0004 * hf * wf) as usize).max(40);
+    let wedge_facing = || -> Option<String> {
+        if r_cnt_right >= min_wedge_px && (r_cnt_right as f64) > (r_cnt_left as f64) * 1.4 {
+            Some("right".to_string())
+        } else if r_cnt_left >= min_wedge_px && (r_cnt_left as f64) > (r_cnt_right as f64) * 1.4 {
+            Some("left".to_string())
+        } else if d_cnt_right >= min_wedge_px && (d_cnt_right as f64) > (d_cnt_left as f64) * 1.4 {
+            Some("right".to_string())
+        } else if d_cnt_left >= min_wedge_px && (d_cnt_left as f64) > (d_cnt_right as f64) * 1.4 {
+            Some("left".to_string())
+        } else {
+            None
+        }
+    };
+
     if let (Some(dn), Some(pr)) = (dial_num, phi_ray) {
         let dnf = dn as f64;
         let err_r = (pr - dnf).abs();
@@ -506,31 +528,37 @@ pub fn read_angle_dial_state(frame: &RgbFrame) -> AngleDialState {
         } else if err_l <= 4.5 && (err_l + 1.2 < err_r || (quad_left && err_l <= err_r + 0.4)) {
             facing = Some("left".to_string());
             angle_deg = Some(round_n(180.0 - pr, 1));
-        }
-    } else if let Some(dn) = dial_num {
-        if phi_ray.is_none() && (dn - 90).abs() <= 6 {
-            let dnf = dn as f64;
+        } else if err_r > 6.5 && err_l > 6.5 {
+            // White ray latched onto bright background clutter (e.g. bear fur at 31° when center digit reads 89):
+            // trust the crisp black-outlined center integer and infer facing from red sector.
+            let wf_fac = wedge_facing();
+            facing = wf_fac.or(facing);
             angle_deg = Some(dnf);
             phi_ray = Some(match facing.as_deref() {
                 Some("right") => dnf,
                 Some("left") => 180.0 - dnf,
-                _ => 90.0,
+                _ => dnf,
             });
+        }
+    } else if let Some(dn) = dial_num {
+        if phi_ray.is_none() {
+            let dnf = dn as f64;
+            let wf_fac = wedge_facing();
+            if wf_fac.is_some() || (dn - 90).abs() <= 6 {
+                facing = wf_fac.or(facing);
+                angle_deg = Some(dnf);
+                phi_ray = Some(match facing.as_deref() {
+                    Some("right") => dnf,
+                    Some("left") => 180.0 - dnf,
+                    _ => 90.0,
+                });
+            }
         }
     }
 
     // Fallback facing from red wedge
-    let min_wedge_px = ((0.0004 * hf * wf) as usize).max(40);
     if facing.is_none() {
-        if r_cnt_right >= min_wedge_px && (r_cnt_right as f64) > (r_cnt_left as f64) * 1.8 {
-            facing = Some("right".to_string());
-        } else if r_cnt_left >= min_wedge_px && (r_cnt_left as f64) > (r_cnt_right as f64) * 1.8 {
-            facing = Some("left".to_string());
-        } else if d_cnt_right >= min_wedge_px && (d_cnt_right as f64) > (d_cnt_left as f64) * 1.8 {
-            facing = Some("right".to_string());
-        } else if d_cnt_left >= min_wedge_px && (d_cnt_left as f64) > (d_cnt_right as f64) * 1.8 {
-            facing = Some("left".to_string());
-        }
+        facing = wedge_facing();
     }
 
     let mut sector_min: Option<f64> = None;
@@ -605,10 +633,10 @@ pub fn read_angle_dial_state(frame: &RgbFrame) -> AngleDialState {
         let expand_phi_run = |mask_1d: &[bool], seed_p: Option<f64>, max_gap: usize| -> Option<(f64, f64)> {
             if let Some(sp) = seed_p {
                 let seed_i = ((sp.round() as i32) - p_start).clamp(0, (n_d - 1) as i32) as usize;
-                let near_cardinal = (sp - 90.0).abs() <= 11.0
-                    || sp.abs() <= 11.0
-                    || (sp - 180.0).abs() <= 11.0;
-                let seed_rad = if near_cardinal { 16 } else { 5 };
+                let near_cardinal = (sp - 90.0).abs() <= 16.0
+                    || sp.abs() <= 16.0
+                    || (sp - 180.0).abs() <= 16.0;
+                let seed_rad = if near_cardinal { 18 } else { 5 };
                 let s_lo = seed_i.saturating_sub(seed_rad);
                 let s_hi = (seed_i + seed_rad + 1).min(n_d);
                 let near: Vec<usize> = (s_lo..s_hi).filter(|&k| mask_1d[k]).collect();

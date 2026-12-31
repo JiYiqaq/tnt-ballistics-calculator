@@ -55,8 +55,8 @@ fn scan_power_bar_patch(
             if r > 185 && g > 105 && (r - b) > 80 {
                 gold_cnt += 1;
             }
-            let is_crim_top = r > 100 && (r - g) > 46 && (r - b) > 32 && g < 95;
-            let is_crim_bot = r > 96 && (r - g) > 34 && (r - b) > 18 && g < 98;
+            let is_crim_top = r > 100 && (r - g) > 34 && (r - b) > 22 && g < 155;
+            let is_crim_bot = r > 94 && (r - g) > 26 && (r - b) > 14 && g < 145;
             let is_red = r > 155 && g < 68 && b < 68;
 
             if bar_h >= 6 {
@@ -219,12 +219,12 @@ fn scan_power_bar_patch(
     (power_fill, power_mark)
 }
 
-/// Passively estimate bottom power-bar `(live_charge_fill_0_100, last_shot_red_mark_0_100)`.
-pub fn estimate_power_bar_state(frame: &RgbFrame) -> (f64, Option<f64>) {
+/// Passively estimate bottom power-bar `(live_charge_fill_0_100, last_shot_red_mark_0_100, anchored_16_9)`.
+pub fn estimate_power_bar_state_ex(frame: &RgbFrame) -> (f64, Option<f64>, bool) {
     let h = frame.height as usize;
     let w = frame.width as usize;
     if h < 120 || w < 200 || frame.data.len() < h * w * 3 {
-        return (0.0, None);
+        return (0.0, None, false);
     }
 
     let ry1 = (h as f64 * REAL_POWER_BAR_ROI[1]) as usize;
@@ -290,10 +290,10 @@ pub fn estimate_power_bar_state(frame: &RgbFrame) -> (f64, Option<f64>) {
     if rx2.saturating_sub(rx1) >= 40 && ry2.saturating_sub(ry1) >= 4 {
         let (pf, pm) = scan_power_bar_patch(frame, rx1, ry1, rx2, ry2, anchored_16_9);
         if pf > 0.0 || pm.is_some() {
-            return (pf, pm);
+            return (pf, pm, anchored_16_9);
         }
         if anchored_16_9 {
-            return (0.0, None);
+            return (0.0, None, true);
         }
     }
 
@@ -302,9 +302,16 @@ pub fn estimate_power_bar_state(frame: &RgbFrame) -> (f64, Option<f64>) {
     let lx2 = ((w as f64 * POWER_BAR_ROI[2]) as usize).min(w);
     let ly2 = ((h as f64 * POWER_BAR_ROI[3]) as usize).min(h);
     if lx2.saturating_sub(lx1) >= 40 && ly2.saturating_sub(ly1) >= 4 {
-        return scan_power_bar_patch(frame, lx1, ly1, lx2, ly2, false);
+        let (pf, pm) = scan_power_bar_patch(frame, lx1, ly1, lx2, ly2, false);
+        return (pf, pm, false);
     }
-    (0.0, None)
+    (0.0, None, false)
+}
+
+/// Passively estimate bottom power-bar `(live_charge_fill_0_100, last_shot_red_mark_0_100)`.
+pub fn estimate_power_bar_state(frame: &RgbFrame) -> (f64, Option<f64>) {
+    let (pf, pm, _) = estimate_power_bar_state_ex(frame);
+    (pf, pm)
 }
 
 /// Online self-calibrating mapping from target force (`0..100`) to ADB fire-hold duration (`ms`).
@@ -319,7 +326,7 @@ pub struct PowerChargeCalibrator {
 
 impl Default for PowerChargeCalibrator {
     fn default() -> Self {
-        Self::new(51.25, 160.0, None)
+        Self::new(50.95, 152.0, None)
     }
 }
 

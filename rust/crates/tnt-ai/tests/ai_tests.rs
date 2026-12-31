@@ -6,13 +6,13 @@ use std::collections::VecDeque;
 
 use tnt_ai::{
     classify_skill_bar_slots, compute_minimap_fingerprint, detect_flight_skill_ready,
-    detect_ultimate_ready, estimate_power_bar_state, evaluate_previous_shot, fingerprint_hamming,
-    get_flight_physics_params, plan_ballistic_turn, plan_flight_escape,
-    plan_reverse_ballistic_turn, read_angle_dial_state, read_top_hud_hp_ratios,
-    resolve_reverse_world_angle_bounds, AngleDialState, BallisticTurnConfig, BallisticTurnExecutor,
-    BattleDevice, BattleMemoryStore, IndestructibleZone, MatchMemory, PlanOptions,
-    PowerChargeCalibrator, ShotOutcomeSnapshot, BTN_FIRE, BTN_FLIGHT_SKILL, BTN_ULTIMATE_RAGE,
-    DIAL_CENTER_XY, SKILL_SLOT_XYS,
+    detect_ultimate_ready, estimate_power_bar_state, estimate_power_bar_state_ex,
+    evaluate_previous_shot, fingerprint_hamming, get_flight_physics_params, plan_ballistic_turn,
+    plan_flight_escape, plan_reverse_ballistic_turn, read_angle_dial_state,
+    read_enemy_hp_ratio_with_source, read_top_hud_hp_ratios, resolve_reverse_world_angle_bounds,
+    AngleDialState, BallisticTurnConfig, BallisticTurnExecutor, BattleDevice, BattleMemoryStore,
+    IndestructibleZone, MatchMemory, PlanOptions, PowerChargeCalibrator, ShotOutcomeSnapshot,
+    BTN_FIRE, BTN_FLIGHT_SKILL, BTN_ULTIMATE_RAGE, DIAL_CENTER_XY, SKILL_SLOT_XYS,
 };
 use tnt_core::physics::PhysicsParams;
 use tnt_platform::frame::RgbFrame;
@@ -157,7 +157,7 @@ fn power_bar_estimator_and_calibrator_ols_convergence() {
     // Calibrator adaptation + stale-mark rejection
     let mut cal = PowerChargeCalibrator::default();
     let h50 = cal.hold_ms_for_force(50.0);
-    assert_eq!(h50, 2723);
+    assert_eq!(h50, 2700);
 
     // Simulate true emulator plant: ms = 195 + 50.0 * force
     for target in [25.0, 45.0, 70.0, 88.0, 35.0, 80.0] {
@@ -512,4 +512,125 @@ fn mock_executor_completes_clean_turn_and_updates_calibrator() {
     assert!(dev.holds.iter().any(|&(x, y, _)| (x - BTN_FIRE.0).abs() < 1e-3 && (y - BTN_FIRE.1).abs() < 1e-3));
     assert_eq!(cal.samples, 1, "post-shot red mark should update calibrator");
     assert!(mm.last_shot.is_some());
+}
+
+#[test]
+fn v0_2_1_regressions_ocean_foam_bar_90deg_dial_and_battle_info_hp_fallback() {
+    // 1. Ocean-foam translucent crimson power bar (e.g. Match 18 bright cyan/white wave at 74..86%)
+    let mut f_foam = blank_frame(1280, 720, [18, 26, 38]);
+    let w = f_foam.width as usize;
+    let h = f_foam.height as usize;
+    let ry1 = (0.920 * h as f64) as usize;
+    let ry2 = (0.956 * h as f64) as usize;
+    let ym = (ry1 + ry2) / 2;
+    let left_anchor = (0.256 * w as f64) as usize;
+    let right_anchor = (0.727 * w as f64) as usize;
+    fill_rect(&mut f_foam, left_anchor, ry1, left_anchor + 2, ry2, [25, 195, 235]);
+    fill_rect(&mut f_foam, right_anchor, ry1, right_anchor + 2, ry2, [225, 35, 35]);
+    let x1 = left_anchor + 2;
+    let x2 = right_anchor - 2;
+    let bw = x2 - x1;
+    fill_rect(&mut f_foam, x1, ry1, x2, ry2, [55, 155, 165]);
+    let x74 = x1 + ((bw - 1) as f64 * 0.74).round() as usize;
+    let x86 = x1 + ((bw - 1) as f64 * 0.86).round() as usize;
+    fill_rect(&mut f_foam, x1, ry1, x74, ym, [136, 70, 78]);
+    fill_rect(&mut f_foam, x1, ym, x74, ry2, [103, 56, 70]);
+    // Bright wave crest under 74..86% lifts G to 88..91 while preserving crimson delta
+    fill_rect(&mut f_foam, x74, ry1, x86, ym, [139, 88, 96]);
+    fill_rect(&mut f_foam, x74, ym, x86, ry2, [103, 69, 82]);
+
+    let (_, pm_foam, anchored_foam) = estimate_power_bar_state_ex(&f_foam);
+    assert!(anchored_foam);
+    assert!(
+        pm_foam.is_some_and(|v| (v - 86.0).abs() <= 1.2),
+        "ocean foam power mark should reach ~86.0, got {pm_foam:?}"
+    );
+
+    // Unanchored victory screen with red ribbon near x=2% must report anchored=false
+    let mut f_vic = blank_frame(1280, 720, [40, 30, 25]);
+    fill_rect(&mut f_vic, x1, ry1, x1 + 14, ry2, [210, 35, 35]);
+    let (_, _, anchored_vic) = estimate_power_bar_state_ex(&f_vic);
+    assert!(!anchored_vic, "victory screen without HUD anchors must not be anchored");
+
+    // 2. Angle dial crossing 90° (`79°..109°`) occluded by the white UP-arrow triangle at 84°..96°
+    let mut f_dial = blank_frame(1280, 720, [30, 145, 165]);
+    let cx = DIAL_CENTER_XY.0 * w as f64;
+    let cy = DIAL_CENTER_XY.1 * h as f64;
+    for y in 0..h {
+        let dy = cy - y as f64;
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let r = dx.hypot(dy);
+            if r < 0.125 * h as f64 || r > 0.165 * h as f64 {
+                continue;
+            }
+            let phi = dy.atan2(dx).to_degrees();
+            if (79.0..=109.0).contains(&phi) {
+                let p = (y * w + x) * 3;
+                f_dial.data[p] = 225;
+                f_dial.data[p + 1] = 48;
+                f_dial.data[p + 2] = 24;
+            }
+        }
+    }
+    // Paint white UP arrow triangle occluding r=0.124..0.148H across 84°..96°
+    for y in 0..h {
+        let dy = cy - y as f64;
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            if dy >= 0.126 * h as f64 && dy <= 0.148 * h as f64 && dx.abs() <= 0.018 * h as f64 {
+                let p = (y * w + x) * 3;
+                f_dial.data[p] = 236;
+                f_dial.data[p + 1] = 216;
+                f_dial.data[p + 2] = 210;
+            }
+        }
+    }
+    // Draw white dotted ray at 79°
+    let phi_rad = 79.0f64.to_radians();
+    for step in 0..15 {
+        let rr = (0.044 + step as f64 * 0.007) * h as f64;
+        let px = (cx + rr * phi_rad.cos()).round() as isize;
+        let py = (cy - rr * phi_rad.sin()).round() as isize;
+        for dyy in -1..=1 {
+            for dxx in -1..=1 {
+                let xx = (px + dxx) as usize;
+                let yy = (py + dyy) as usize;
+                let p = (yy * w + xx) * 3;
+                f_dial.data[p] = 248;
+                f_dial.data[p + 1] = 248;
+                f_dial.data[p + 2] = 248;
+            }
+        }
+    }
+    let d90 = read_angle_dial_state(&f_dial);
+    assert_eq!(d90.facing.as_deref(), Some("right"));
+    assert!(
+        d90.sector_min_deg.is_some_and(|lo| (lo - 79.0).abs() <= 2.5),
+        "90-crossing sector_min={:?}",
+        d90.sector_min_deg
+    );
+    assert!(
+        d90.sector_max_deg.is_some_and(|hi| (hi - 109.0).abs() <= 2.5),
+        "90-crossing sector_max={:?}",
+        d90.sector_max_deg
+    );
+
+    // 3. Top-HUD enemy HP=0.0 falls back to live battle_info HP when enemy is still alive
+    let mut f_hp = blank_frame(1280, 720, [138, 62, 35]);
+    draw_top_hud_hp(&mut f_hp, 0.92, 0.0);
+    // Draw cool blue-steel battle_info panel frame + blue row 0 + red row 1
+    let steel = [52u8, 86, 128];
+    fill_rect(&mut f_hp, (0.813 * w as f64) as usize, (0.108 * h as f64) as usize, (0.966 * w as f64) as usize, (0.124 * h as f64) as usize, steel);
+    fill_rect(&mut f_hp, (0.813 * w as f64) as usize, (0.108 * h as f64) as usize, (0.822 * w as f64) as usize, (0.260 * h as f64) as usize, steel);
+    fill_rect(&mut f_hp, (0.956 * w as f64) as usize, (0.108 * h as f64) as usize, (0.966 * w as f64) as usize, (0.260 * h as f64) as usize, steel);
+    let ry_b = (0.1394 * h as f64).round() as usize;
+    fill_rect(&mut f_hp, (0.826 * w as f64) as usize, ry_b - 9, (0.845 * w as f64) as usize, ry_b + 9, [42, 115, 205]);
+    fill_rect(&mut f_hp, (0.850 * w as f64) as usize, ry_b + 6, (0.942 * w as f64) as usize, ry_b + 14, [45, 210, 65]);
+    let ry_r = (0.1861 * h as f64).round() as usize;
+    fill_rect(&mut f_hp, (0.826 * w as f64) as usize, ry_r - 9, (0.845 * w as f64) as usize, ry_r + 9, [195, 42, 38]);
+    fill_rect(&mut f_hp, (0.850 * w as f64) as usize, ry_r + 6, (0.925 * w as f64) as usize, ry_r + 14, [45, 210, 65]);
+    let (ehp, esrc) = read_enemy_hp_ratio_with_source(&f_hp, "blue");
+    assert_eq!(esrc, "battle_info");
+    assert!(ehp.is_some_and(|v| v > 0.25), "ehp={ehp:?}");
 }

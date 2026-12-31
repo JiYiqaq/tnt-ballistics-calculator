@@ -29,7 +29,8 @@ pub use planner::{
     BallisticTurnConfig, PlanOptions,
 };
 pub use power_bar::{
-    estimate_power_bar_state, PowerChargeCalibrator, POWER_BAR_ROI, REAL_POWER_BAR_ROI,
+    estimate_power_bar_state, estimate_power_bar_state_ex, PowerChargeCalibrator, POWER_BAR_ROI,
+    REAL_POWER_BAR_ROI,
 };
 
 // ---- 1920x1080 Calibrated Pure-Touch Battle HUD Coordinates ----

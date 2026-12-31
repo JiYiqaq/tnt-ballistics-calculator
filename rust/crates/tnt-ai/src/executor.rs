@@ -32,7 +32,9 @@ use crate::planner::{
     plan_ballistic_turn, plan_reverse_ballistic_turn, resolve_allowed_angle_bounds,
     resolve_forward_angle_bounds, BallisticShotPlan, BallisticTurnConfig, PlanOptions,
 };
-use crate::power_bar::{estimate_power_bar_state, PowerChargeCalibrator};
+use crate::power_bar::{
+    estimate_power_bar_state, estimate_power_bar_state_ex, PowerChargeCalibrator,
+};
 use crate::{
     BTN_ANGLE_DOWN, BTN_ANGLE_UP, BTN_BATTLE_INFO_TOGGLE, BTN_CHAT_TOGGLE, BTN_FACE_LEFT,
     BTN_FACE_RIGHT, BTN_FIRE, BTN_FLIGHT_SKILL, BTN_ULTIMATE_RAGE,
@@ -734,6 +736,24 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                         break;
                     }
                 }
+                // After stacking 2 heavy props (especially double +2), verify remaining stamina
+                // before clicking a 3rd prop to avoid wasting turn time on "体力值不够" toasts.
+                let extra_cnt = props_used.iter().filter(|p| p.as_str() == "+2连发").count();
+                if props_used.len() >= 2 {
+                    if extra_cnt >= 2 {
+                        let stam_chk =
+                            read_inworld_stamina_ratio(&frame, self.last_self_hp_bar.as_ref());
+                        if stam_chk.is_none_or(|s| s < 0.28) {
+                            break;
+                        }
+                    } else if let Some(s) =
+                        read_inworld_stamina_ratio(&frame, self.last_self_hp_bar.as_ref())
+                    {
+                        if s < 0.22 {
+                            break;
+                        }
+                    }
+                }
                 let mut picked_idx: Option<usize> = None;
                 let mut picked_slot: Option<SkillSlotState> = None;
                 for (q_i, &k_cand) in remaining.iter().enumerate() {
@@ -797,8 +817,9 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
 
         let mut moved_unverified = false;
         let mut prev_err_sign = 0i32;
+        let mut stall_streak = 0usize;
 
-        for step in 0..5 {
+        for step in 0..7 {
             let err = target_deg as f64 - cur_deg;
             if err.abs() <= 0.9 {
                 break;
@@ -819,7 +840,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             };
             let dir_s = if err > 0.0 { "上调▲" } else { "下调▼" };
 
-            if err.abs() >= 3.5 && step < 4 {
+            if err.abs() >= 3.5 && step < 6 {
                 let gain = if prev_err_sign != 0 && err_sign != prev_err_sign {
                     0.78
                 } else if err.abs() >= 12.0 && step == 0 {
@@ -828,8 +849,9 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     0.96
                 };
                 prev_err_sign = err_sign;
+                let max_hold_ms = if err.abs() >= 18.0 { 1850.0 } else { 1350.0 };
                 let hold_ms = (err.abs() * self.ms_per_deg * gain)
-                    .clamp(70.0, 1350.0)
+                    .clamp(70.0, max_hold_ms)
                     .round() as i32;
                 self.set_state(
                     "BALLISTIC_ANGLE",
@@ -856,6 +878,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 }
                 if let Some(na) = d_new.angle_deg {
                     let moved = (na - prev_deg).abs();
+                    let moved_toward = (na - prev_deg) * err_sign as f64;
                     let unrestricted = match (d_new.sector_min_deg, d_new.sector_max_deg) {
                         (Some(s_min), Some(s_max)) => na > s_min + 1.0 && na < s_max - 1.0,
                         _ => true,
@@ -867,6 +890,15 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     }
                     cur_deg = na;
                     moved_unverified = false;
+                    // Early exit on hard weapon sector stop so we don't burn turn time hammering the limit.
+                    if hold_ms >= 240 && moved_toward < 0.9 {
+                        stall_streak += 1;
+                        if (hold_ms >= 350 && moved_toward < 0.6) || stall_streak >= 2 {
+                            break;
+                        }
+                    } else {
+                        stall_streak = 0;
+                    }
                 } else {
                     moved_unverified = true;
                     break;
@@ -971,7 +1003,15 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             return None;
         }
 
-        let (a_lo, a_hi) = resolve_forward_angle_bounds(&dial, self.observed_weapon_span_deg)?;
+        let (a_lo, a_hi) = resolve_forward_angle_bounds(&dial, self.observed_weapon_span_deg)
+            .or_else(|| {
+                // If steep slope pushed the entire forward sector past 90° (e.g. [101°..130°]),
+                // mirror to equivalent launch angles so Flight Escape can still jump out of the pit.
+                crate::planner::resolve_reverse_world_angle_bounds(
+                    &dial,
+                    self.observed_weapon_span_deg,
+                )
+            })?;
         let span_est = self
             .observed_weapon_span_deg
             .unwrap_or(((a_hi - a_lo) as f64).max(20.0))
@@ -1612,6 +1652,21 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         let (f_rescued, det_rescued) = self.rescue_missing_enemy_geometry(frame, det, match_team);
         frame = f_rescued;
         det = det_rescued;
+        // Retry once if wind OCR returned low confidence (e.g. transient bright map glow / VFX).
+        if det.wind_conf < 0.30
+            && self.analyze_fn.is_some()
+            && self.sleep_check((self.cfg.step_delay_s * 0.9).clamp(0.01, 0.16))
+        {
+            if let Some(f_w) = self.grab(None) {
+                let raw_w = (self.analyze_fn.as_mut().unwrap())(&f_w);
+                if raw_w.wind_conf > det.wind_conf + 0.15 {
+                    det.wind_dir = raw_w.wind_dir;
+                    det.wind_mag = raw_w.wind_mag;
+                    det.wind_conf = raw_w.wind_conf;
+                    frame = f_w;
+                }
+            }
+        }
         rep.start_frame = Some(frame.clone());
 
         // 0c. Zero-latency previous-shot outcome evaluation
@@ -2333,6 +2388,19 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                             }
                         }
                     }
+                } else if fa <= 88.5 {
+                    // Clamped barrel angle exceeds 99 force for exact landing; solve closest-landing
+                    // force strictly for the actual achieved angle rather than firing stale angle's force.
+                    let fa_i = fa.round() as i32;
+                    if let Some((_, best_f)) =
+                        best_range_angle_in_sector(dx, dy, wind_eff, fa_i, fa_i, &self.params, 98.5)
+                    {
+                        fire_force = round_n(best_f, 1);
+                        rep.planned_force = Some(fire_force);
+                        self.log(&format!(
+                            "📐 实测角 {fa:.1}° 超出满力直达，按实际角度重算最接近落点力度 {fire_force:.1}"
+                        ));
+                    }
                 }
             }
         }
@@ -2477,7 +2545,9 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         // 6. Post-shot crimson marker readout & online calibrator update
         if self.sleep_check((self.cfg.step_delay_s * 1.4).max(0.32)) {
             if let Some(f_after) = self.grab(det.inworld_enemy_norm) {
-                let (_, pm) = estimate_power_bar_state(&f_after);
+                let (_, pm_raw, anchored) = estimate_power_bar_state_ex(&f_after);
+                // Ignore unanchored reads (e.g. instant-kill Victory screen replacing HUD power bar).
+                let pm = if anchored { pm_raw } else { None };
                 rep.post_shot_frame = Some(f_after);
                 rep.actual_power_mark = pm;
                 self.calibrator

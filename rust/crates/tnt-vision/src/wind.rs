@@ -266,7 +266,9 @@ pub fn detect_wind(wind_rgb: &RgbF32) -> WindDetection {
 
     let mut yel = Mask2D::zeros(h, w);
     let mut bright_y = Mask2D::zeros(h, w);
+    let mut pure_y = Mask2D::zeros(h, w);
     let mut yel_cnt = 0usize;
+    let mut bright_cnt = 0usize;
 
     for y in 1..y_bot {
         for x in x_lo..x_hi.min(w) {
@@ -277,6 +279,10 @@ pub fn detect_wind(wind_rgb: &RgbF32) -> WindDetection {
             }
             if r > 0.84 && g > 0.58 && (r - b) > 0.34 && (g - b) > 0.18 {
                 bright_y.set(y, x, true);
+                bright_cnt += 1;
+            }
+            if r > 0.80 && g > 0.58 && (r - b) > 0.55 && b < 0.42 {
+                pure_y.set(y, x, true);
             }
         }
     }
@@ -326,10 +332,25 @@ pub fn detect_wind(wind_rgb: &RgbF32) -> WindDetection {
         best_c
     };
 
-    let best_c = pick_arrow(&bright_y, false)
-        .or_else(|| pick_arrow(&bright_y, true))
-        .or_else(|| pick_arrow(&yel, false))
-        .or_else(|| pick_arrow(&yel, true));
+    let scan_area = (y_bot.saturating_sub(1) * x_hi.min(w).saturating_sub(x_lo)).max(1);
+    let golden_bg = (bright_cnt as f64 / scan_area as f64) > 0.24;
+    let mut used_pure_y = false;
+    let best_c = if golden_bg {
+        if let Some(pc) = pick_arrow(&pure_y, false) {
+            used_pure_y = true;
+            Some(pc)
+        } else {
+            pick_arrow(&bright_y, false)
+                .or_else(|| pick_arrow(&bright_y, true))
+                .or_else(|| pick_arrow(&yel, false))
+                .or_else(|| pick_arrow(&yel, true))
+        }
+    } else {
+        pick_arrow(&bright_y, false)
+            .or_else(|| pick_arrow(&bright_y, true))
+            .or_else(|| pick_arrow(&yel, false))
+            .or_else(|| pick_arrow(&yel, true))
+    };
 
     let Some(best_c) = best_c else {
         return WindDetection {
@@ -429,7 +450,11 @@ pub fn detect_wind(wind_rgb: &RgbF32) -> WindDetection {
         m
     };
 
-    let mut sub_y = crop_mask(&bright_y, x1, y1, bw, bh);
+    let mut sub_y = if used_pure_y {
+        crop_mask(&pure_y, x1, y1, bw, bh)
+    } else {
+        crop_mask(&bright_y, x1, y1, bw, bh)
+    };
     if sub_y.count() < 60 {
         sub_y = crop_mask(&yel, x1, y1, bw, bh);
     } else {
@@ -877,6 +902,15 @@ pub fn detect_wind(wind_rgb: &RgbF32) -> WindDetection {
             arrow_rect: Some((x1, y1, x2, y2)),
         };
     };
+
+    if min_conf < 0.22 {
+        return WindDetection {
+            direction: 0,
+            magnitude: 0.0,
+            confidence: 0.0,
+            arrow_rect: Some((x1, y1, x2, y2)),
+        };
+    }
 
     if val < 0.05 {
         direction = 0;

@@ -116,8 +116,8 @@ impl Default for AutoFarmConfig {
             ballistic_all_in_props: true,
             ballistic_use_ultimate: true,
             ballistic_ult_pierces_terrain: false,
-            power_ms_per_force: 51.25,
-            power_offset_ms: 160.0,
+            power_ms_per_force: 50.95,
+            power_offset_ms: 152.0,
             auto_start_in_room: true,
             physics_params: None,
             use_sniper_skill: true,
@@ -1719,18 +1719,39 @@ impl FarmerWorker {
         cd_active: bool,
         cd_span: f64,
     ) -> bool {
-        if !cd_active {
+        let rows = detect_battle_info_rows(frame);
+        let has_auth_queue = rows.len() >= 2 || (rows.len() == 1 && rows[0].ry <= 0.21);
+        let top_team = detect_active_turn_team_from_top_bar(frame);
+
+        if det.pass_visible == Some(true) {
+            if cd_active {
+                return true;
+            }
+            // On warm orange/gold maps (e.g. Golden Clock / Fireplace), the background can trigger
+            // `is_bg_plume` on the countdown ROI even while our own-turn PASS pill is clearly visible.
+            // Cross-check with BattleInfo queue, top active-turn badge, or lit skill bar so we never
+            // stall for whole turns waiting for orange fraction to drop.
+            if self.match_team_locked {
+                if has_auth_queue && rows[0].team == self.match_team {
+                    return true;
+                }
+                if top_team == Some(self.match_team.as_str()) {
+                    return true;
+                }
+            } else if (has_auth_queue
+                && top_team.is_some_and(|tt| (tt == "blue" || tt == "red") && tt == rows[0].team))
+                || Self::is_ballistic_turn_actionable(frame)
+            {
+                return true;
+            }
             return false;
         }
-        if det.pass_visible == Some(true) {
-            return true;
+        if !cd_active {
+            return false;
         }
         if !(0.08..=0.78).contains(&cd_span) {
             return false;
         }
-        let rows = detect_battle_info_rows(frame);
-        let has_auth_queue = rows.len() >= 2 || (rows.len() == 1 && rows[0].ry <= 0.21);
-        let top_team = detect_active_turn_team_from_top_bar(frame);
         if self.match_team_locked {
             if has_auth_queue {
                 return rows[0].team == self.match_team;

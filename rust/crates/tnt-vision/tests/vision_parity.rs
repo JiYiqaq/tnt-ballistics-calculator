@@ -652,4 +652,37 @@ fn test_volcano_red_power_bar_wind_plume_and_countdown_plume_guard() {
     }
     let (cd_plume, frac_p, _, _) = detect_turn_countdown(&f_plume);
     assert!(!cd_plume && frac_p > 0.28, "volcano lava plume must be rejected: ok={cd_plume} frac={frac_p}");
+
+    // 3. Urgent red countdown digit (<=3s) is also recognized as active countdown
+    let mut f_red_digit = RgbFrame::filled(1280, 720, [40, 50, 70]);
+    for y in 92..126 {
+        for x in 620..656 {
+            if y <= 98 || (107..=112).contains(&y) || y >= 120 || (y <= 112 && x >= 648) || (y >= 110 && x <= 628) {
+                let p = (y * 1280 + x) * 3;
+                f_red_digit.data[p] = 225;
+                f_red_digit.data[p + 1] = 40;
+                f_red_digit.data[p + 2] = 32;
+            }
+        }
+    }
+    let (cd_red, frac_r, _, _) = detect_turn_countdown(&f_red_digit);
+    assert!(cd_red && frac_r >= 0.032, "urgent red countdown digit must be detected: ok={cd_red} frac={frac_r}");
+
+    // 4. Wind OCR isolates saturated yellow arrow (`<- 5.5`) even over bright pastel-gold background
+    let mut w_gold = make_synthetic_wind_roi(-1, "5.5");
+    for y in 0..w_gold.height {
+        for x in 0..w_gold.width {
+            let p = w_gold.pixel(y, x);
+            // Replace blue sky with Golden Clock pastel yellow (R=0.99, G=0.99, B=0.56)
+            if p[2] > 0.65 && p[0] < 0.40 {
+                w_gold.set_pixel(y, x, [0.99, 0.99, 0.56]);
+            }
+        }
+    }
+    let wg = detect_wind(&w_gold);
+    assert_eq!(wg.direction, -1, "golden clock wind direction mismatch: {wg:?}");
+    assert!(
+        (wg.magnitude - 5.5).abs() <= 0.15 && wg.confidence >= 0.22,
+        "golden clock wind magnitude mismatch: {wg:?}"
+    );
 }
