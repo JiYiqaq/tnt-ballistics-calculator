@@ -12,7 +12,7 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
 use tnt_ai::{
-    classify_skill_bar_slots, detect_ultimate_ready, estimate_power_bar_state,
+    classify_skill_bar_slots, detect_ultimate_ready, estimate_power_bar_state_ex,
     BallisticTurnConfig, BallisticTurnExecutor, BattleMemoryStore, MatchMemory,
     PowerChargeCalibrator,
 };
@@ -775,10 +775,200 @@ pub fn detect_sniper_scope(frame: &RgbFrame) -> Option<(f64, f64, i32)> {
     Some((round_n(rx, 4), round_n(ry, 4), best_score))
 }
 
+/// Fallback minimap dot locator when an extreme-edge enemy dot merges with the viewport box border.
+///
+/// Strips the 2px viewport-box border lines and scores candidate team-color cores inside a narrow
+/// edge band of `box_rect` by requiring a crisp partial black outline ring.
+fn find_border_merged_enemy_dot(
+    frame: &RgbFrame,
+    box_rect: [f64; 4],
+    enemy_team: &str,
+) -> Option<(f64, f64)> {
+    if enemy_team != "red" && enemy_team != "blue" {
+        return None;
+    }
+    let h = frame.height as usize;
+    let w = frame.width as usize;
+    if h < 120 || w < 200 || frame.data.len() < h * w * 3 {
+        return None;
+    }
+    let mm_y0 = (h as f64 * TALL_MINIMAP_ROI[1]) as usize;
+    let mm_y1 = ((h as f64 * TALL_MINIMAP_ROI[3]) as usize).min(h);
+    let mm_x0 = (w as f64 * TALL_MINIMAP_ROI[0]) as usize;
+    let mm_x1 = ((w as f64 * TALL_MINIMAP_ROI[2]) as usize).min(w);
+    let mh = mm_y1.saturating_sub(mm_y0);
+    let mw = mm_x1.saturating_sub(mm_x0);
+    let [bx1, by1, bx2, by2] = box_rect;
+    let bw = bx2 - bx1;
+    let bh = by2 - by1;
+    if bw < 20.0 || bh < 12.0 || mh < 12 || mw < 12 {
+        return None;
+    }
+
+    let scale = (h as f64 / 900.0).max(0.55);
+    let pad = (4.0 * scale).round().max(4.0) as isize;
+    let x1 = ((bx1 as isize) - pad).max(0) as usize;
+    let x2 = (((bx2 as isize) + pad + 1).min(mw as isize)).max(x1 as isize) as usize;
+    let y1 = ((by1 as isize) - pad).max(0) as usize;
+    let y2 = (((by2 as isize) + pad + 1).min(mh as isize)).max(y1 as isize) as usize;
+    let ch = y2.saturating_sub(y1);
+    let cw = x2.saturating_sub(x1);
+    if ch < 12 || cw < 12 {
+        return None;
+    }
+
+    let b_tol = 1.6 * scale;
+    let edge_band_x = (9.5 * scale).max(8.5);
+    let edge_band_y = (6.8 * scale).max(6.0);
+
+    let mut team_m = vec![false; ch * cw];
+    let mut dark_m = vec![false; ch * cw];
+    let mut on_border = vec![false; ch * cw];
+    let mut core_m = vec![false; ch * cw];
+    let mut cand_pts: Vec<(usize, usize)> = Vec::new();
+
+    for ry in 0..ch {
+        let gy = (y1 + ry) as f64;
+        let fy = mm_y0 + y1 + ry;
+        let on_y_border = (gy - by1).abs() <= b_tol || (gy - by2).abs() <= b_tol;
+        let near_y_border = (gy - by1).abs() <= edge_band_y;
+        for rx in 0..cw {
+            let gx = (x1 + rx) as f64;
+            let fx = mm_x0 + x1 + rx;
+            let p = (fy * w + fx) * 3;
+            let r = frame.data[p] as i16;
+            let g = frame.data[p + 1] as i16;
+            let b = frame.data[p + 2] as i16;
+            let is_team = if enemy_team == "red" {
+                r > 145 && (r - g) > 55 && (r - b) > 55
+            } else {
+                b > 130 && (b - r) > 45 && g > 70
+            };
+            let is_dark = r < 62 && g < 62 && b < 62;
+            let ob = on_y_border || (gx - bx1).abs() <= b_tol || (gx - bx2).abs() <= b_tol;
+            let nb = near_y_border
+                || (gx - bx1).abs() <= edge_band_x
+                || (gx - bx2).abs() <= edge_band_x;
+            let idx = ry * cw + rx;
+            team_m[idx] = is_team;
+            dark_m[idx] = is_dark;
+            on_border[idx] = ob;
+            if is_team && !ob {
+                core_m[idx] = true;
+                if nb {
+                    cand_pts.push((ry, rx));
+                }
+            }
+        }
+    }
+    if cand_pts.len() < 6 {
+        return None;
+    }
+
+    let r1 = 4.8 * scale;
+    let r2 = 5.6 * scale;
+    let r_out = 8.4 * scale;
+    let mut rdx1 = [0isize; 16];
+    let mut rdy1 = [0isize; 16];
+    let mut rdx2 = [0isize; 16];
+    let mut rdy2 = [0isize; 16];
+    let mut odx = [0isize; 16];
+    let mut ody = [0isize; 16];
+    for k in 0..16 {
+        let ang = (k as f64) * (std::f64::consts::TAU / 16.0);
+        let (sa, ca) = ang.sin_cos();
+        rdx1[k] = (r1 * ca).round() as isize;
+        rdy1[k] = (r1 * sa).round() as isize;
+        rdx2[k] = (r2 * ca).round() as isize;
+        rdy2[k] = (r2 * sa).round() as isize;
+        odx[k] = (r_out * ca).round() as isize;
+        ody[k] = (r_out * sa).round() as isize;
+    }
+    let cr = (2.0 * scale).round().max(1.0) as usize;
+    let margin = (4.0 * scale).round().max(3.0) as usize;
+
+    let mut best_score = 0.0f64;
+    let mut best_pt: Option<(f64, f64)> = None;
+    for (cy, cx) in cand_pts {
+        if cy < margin || cy + margin >= ch || cx < margin || cx + margin >= cw {
+            continue;
+        }
+        let mut c_on = 0usize;
+        let mut c_tot = 0usize;
+        for py in (cy - cr)..=(cy + cr) {
+            for px in (cx - cr)..=(cx + cr) {
+                c_tot += 1;
+                if core_m[py * cw + px] {
+                    c_on += 1;
+                }
+            }
+        }
+        let core_fill = if c_tot > 0 {
+            c_on as f64 / c_tot as f64
+        } else {
+            0.0
+        };
+        if core_fill < 0.48 {
+            continue;
+        }
+        let mut dark_hits = 0usize;
+        let mut outer_team_hits = 0usize;
+        for k in 0..16 {
+            let nx1 = cx as isize + rdx1[k];
+            let ny1 = cy as isize + rdy1[k];
+            let nx2 = cx as isize + rdx2[k];
+            let ny2 = cy as isize + rdy2[k];
+            let h1 = nx1 >= 0
+                && ny1 >= 0
+                && (nx1 as usize) < cw
+                && (ny1 as usize) < ch
+                && dark_m[(ny1 as usize) * cw + (nx1 as usize)];
+            let h2 = nx2 >= 0
+                && ny2 >= 0
+                && (nx2 as usize) < cw
+                && (ny2 as usize) < ch
+                && dark_m[(ny2 as usize) * cw + (nx2 as usize)];
+            if h1 || h2 {
+                dark_hits += 1;
+            }
+            let ox = cx as isize + odx[k];
+            let oy = cy as isize + ody[k];
+            if ox >= 0 && oy >= 0 && (ox as usize) < cw && (oy as usize) < ch {
+                let oi = (oy as usize) * cw + (ox as usize);
+                if team_m[oi] && !on_border[oi] {
+                    outer_team_hits += 1;
+                }
+            }
+        }
+        if dark_hits < 6 || (outer_team_hits > 9 && dark_hits < 12) {
+            continue;
+        }
+        let score = core_fill * 1.2 + (dark_hits as f64 / 16.0) * 2.0;
+        if score > best_score {
+            best_score = score;
+            best_pt = Some(((x1 + cx) as f64, (y1 + cy) as f64));
+        }
+    }
+
+    let (px, py) = best_pt?;
+    if best_score < 1.35 {
+        return None;
+    }
+    let u = (px - bx1) / bw;
+    let v = (py - by1) / bh;
+    if !((-0.05..=1.05).contains(&u) && (-0.05..=1.05).contains(&v)) {
+        return None;
+    }
+    let (sx1, sx2) = detect_active_stage_x_norm(frame);
+    let rx = sx1 + (sx2 - sx1) * u;
+    Some(clamp_safe_target_xy(rx, v - 0.044))
+}
+
 /// Project enemy minimap dot inside the active 1-screen viewport box into normalized screen coords.
 pub fn project_enemy_from_minimap(
     det: &FrameDetection,
     frame: Option<&RgbFrame>,
+    enemy_team: Option<&str>,
 ) -> Option<(f64, f64)> {
     let [bx1, by1, bx2, by2] = det.box_rect?;
     let bw = bx2 - bx1;
@@ -793,6 +983,20 @@ pub fn project_enemy_from_minimap(
             let (sx1, sx2) = frame.map(detect_active_stage_x_norm).unwrap_or((0.0, 1.0));
             let rx = sx1 + (sx2 - sx1) * u;
             return Some(clamp_safe_target_xy(rx, v - 0.044));
+        }
+        // High-confidence sole enemy dot cleanly outside viewport box (camera still mid-pan):
+        // never hallucinate a border-merged dot inside the unsettled box.
+        if det.enemy_count <= 1
+            && ed.score >= 7.2
+            && ed.ring_ratio >= 0.90
+            && (!(-0.08..=1.08).contains(&u) || !(-0.08..=1.08).contains(&v))
+        {
+            return None;
+        }
+    }
+    if let (Some(fr), Some(team)) = (frame, enemy_team) {
+        if team == "red" || team == "blue" {
+            return find_border_merged_enemy_dot(fr, [bx1, by1, bx2, by2], team);
         }
     }
     None
@@ -1856,7 +2060,7 @@ impl FarmerWorker {
 
         for (i, f) in eval_slice.iter().enumerate() {
             let (_, det) = self.analyze_battle_frame(f);
-            if let Some(hint) = project_enemy_from_minimap(&det, Some(f)) {
+            if let Some(hint) = project_enemy_from_minimap(&det, Some(f), Some(enemy_team)) {
                 minimap_hint = Some(hint);
             }
             if let Some(bar) =
@@ -2159,7 +2363,7 @@ impl FarmerWorker {
         }
 
         let (_, mut det_post) = self.analyze_battle_frame(&latest_frame);
-        let post_hint = project_enemy_from_minimap(&det_post, Some(&latest_frame));
+        let post_hint = project_enemy_from_minimap(&det_post, Some(&latest_frame), Some(enemy_team));
         let eff_hint = post_hint.or(minimap_hint);
         let bar_post =
             detect_inworld_character_hp_bar_raw(&latest_frame, enemy_team, eff_hint, false, false);
@@ -2181,7 +2385,23 @@ impl FarmerWorker {
             }
         } else if let (Some(cur_t), Some(ph)) = (target_xy, post_hint) {
             let gap_post = (cur_t.0 - ph.0).hypot(cur_t.1 - ph.1);
-            if gap_post > 0.024 {
+            if src_desc.starts_with("敌方血条") {
+                if minimap_hint.is_none()
+                    && (cur_t.1 - ph.1).abs() <= 0.090
+                    && (cur_t.0 - ph.0).abs() > 0.018
+                {
+                    target_xy = Some(clamp_safe_target_xy(ph.0, cur_t.1));
+                    src_desc = format!("{src_desc}+施放后横向修正");
+                } else if gap_post > 0.024 {
+                    if let (Some(hxy), Some(ref bp)) = (hp_post_xy, &bar_post) {
+                        target_xy = Some(hxy);
+                        src_desc = format!("施放后纠偏血条({:.2})", bp.score);
+                    } else {
+                        target_xy = Some(ph);
+                        src_desc = "施放后小地图纠偏".to_string();
+                    }
+                }
+            } else if gap_post > 0.022 {
                 if let (Some(hxy), Some(ref bp)) = (hp_post_xy, &bar_post) {
                     target_xy = Some(hxy);
                     src_desc = format!("施放后稳态血条({:.2})", bp.score);
@@ -2189,6 +2409,16 @@ impl FarmerWorker {
                     target_xy = Some(ph);
                     src_desc = "施放后稳态小地图".to_string();
                 }
+            }
+        } else if let (Some(cur_t), Some(hxy), Some(ref bp)) = (target_xy, hp_post_xy, &bar_post) {
+            let in_center_label =
+                (0.39..=0.61).contains(&bp.bar_rx) && (0.54..=0.65).contains(&bp.bar_ry);
+            if (0.82..=1.16).contains(&bp.span_ratio)
+                && !in_center_label
+                && (cur_t.0 - hxy.0).hypot(cur_t.1 - hxy.1) > 0.020
+            {
+                target_xy = Some(hxy);
+                src_desc = format!("施放后稳态血条({:.2})", bp.score);
             }
         }
 
@@ -2219,11 +2449,26 @@ impl FarmerWorker {
 
         let mut minimap_hidden = false;
         let mut battle_info_hidden = false;
-        if final_xy.0 <= 0.258 && final_xy.1 <= 0.335
-            && self.tap_norm_logged(BTN_MINIMAP_TOGGLE, "临时隐藏小地图")
-        {
-            minimap_hidden = true;
-            let _ = self.sleep_check(0.32);
+        let restore_hud = |this: &mut Self, mm_h: bool, bi_h: bool| {
+            if mm_h {
+                let _ = this.tap_norm_logged(BTN_MINIMAP_TOGGLE, "恢复显示小地图");
+                let _ = this.sleep_check(0.25);
+            }
+            if bi_h {
+                let _ = this.tap_norm_logged(BTN_BATTLE_INFO_TOGGLE, "恢复展开战斗信息");
+                let _ = this.sleep_check(0.25);
+            }
+        };
+
+        if final_xy.0 <= 0.258 && final_xy.1 <= 0.335 {
+            self.log("目标位于左上小地图下方，临时收起小地图后再锁敌");
+            if self.tap_norm_logged(BTN_MINIMAP_TOGGLE, "临时隐藏小地图") {
+                minimap_hidden = true;
+                if !self.sleep_check(0.32) {
+                    restore_hud(self, minimap_hidden, battle_info_hidden);
+                    return true;
+                }
+            }
         }
         let panel_rows = detect_battle_info_rows(&latest_frame);
         let panel_bot = panel_rows
@@ -2234,10 +2479,15 @@ impl FarmerWorker {
         if !panel_rows.is_empty()
             && final_xy.0 >= 0.800
             && final_xy.1 <= panel_bot.max(0.285)
-            && self.tap_norm_logged(BTN_BATTLE_INFO_TOGGLE, "临时收起战斗信息")
         {
-            battle_info_hidden = true;
-            let _ = self.sleep_check(0.32);
+            self.log("目标位于右上战斗信息面板下方，临时收起战斗信息面板后再锁敌");
+            if self.tap_norm_logged(BTN_BATTLE_INFO_TOGGLE, "临时收起战斗信息") {
+                battle_info_hidden = true;
+                if !self.sleep_check(0.32) {
+                    restore_hud(self, minimap_hidden, battle_info_hidden);
+                    return true;
+                }
+            }
         }
         if minimap_hidden || battle_info_hidden {
             if let Some(f_un) = self.driver.capture_frame() {
@@ -2249,9 +2499,36 @@ impl FarmerWorker {
                     minimap_hidden,
                     battle_info_hidden,
                 ) {
-                    let cand_xy = clamp_safe_target_xy(bar_un.body_rx, bar_un.body_ry);
+                    let mut cand_xy = clamp_safe_target_xy(bar_un.body_rx, bar_un.body_ry);
+                    if bar_un.span_ratio < 0.72
+                        && (cand_xy.1 - final_xy.1).abs() <= 0.085
+                        && (cand_xy.0 - final_xy.0).abs() > 0.038
+                    {
+                        cand_xy = clamp_safe_target_xy(final_xy.0, cand_xy.1);
+                    }
                     if (cand_xy.0 - final_xy.0).hypot(cand_xy.1 - final_xy.1) <= 0.25 {
                         final_xy = cand_xy;
+                        src_desc = format!("收起HUD后血条精修({:.2})", bar_un.score);
+                        self.update_stats(|s| s.last_target_norm = Some(final_xy));
+                        self.emit_frame(&latest_frame, Some(final_xy));
+                        self.log(&format!(
+                            "收起遮挡面板后精修敌人坐标 ({:.3}, {:.3}) [{src_desc}]",
+                            final_xy.0, final_xy.1
+                        ));
+                    }
+                }
+                if battle_info_hidden {
+                    let still_rows = detect_battle_info_rows(&latest_frame);
+                    if !still_rows.is_empty() && final_xy.0 >= 0.800 {
+                        let still_bot = still_rows
+                            .iter()
+                            .map(|r| r.ry)
+                            .fold(0.0f64, f64::max)
+                            + 0.042;
+                        if final_xy.1 <= still_bot {
+                            final_xy = (0.792, final_xy.1);
+                            self.update_stats(|s| s.last_target_norm = Some(final_xy));
+                        }
                     }
                 }
             }
@@ -2262,21 +2539,56 @@ impl FarmerWorker {
             "瞄准镜锁定敌人",
             &format!("点击 ({:.3}, {:.3})", final_xy.0, final_xy.1),
         );
-        let _ = self.tap_norm_logged(final_xy, "点击敌人身体");
-        if self.sleep_check(0.45) {
-            if let Some(f_locked) = self.driver.capture_frame() {
-                latest_frame = f_locked;
-                self.emit_frame(&latest_frame, Some(final_xy));
-                if let Some(sc_after) = detect_sniper_scope(&latest_frame) {
-                    let d_ctr = (sc_after.0 - 0.50).hypot(sc_after.1 - 0.50);
-                    let t_ctr = (final_xy.0 - 0.50).hypot(final_xy.1 - 0.50);
-                    if d_ctr < 0.06 && t_ctr > 0.08 {
-                        let retry_xy = clamp_safe_target_xy(final_xy.0, (final_xy.1 - 0.048).max(0.20));
-                        let _ = self.tap_norm_logged(retry_xy, "补点敌人身体");
-                        let _ = self.sleep_check(0.40);
+        if !self.tap_norm_logged(final_xy, "点击敌人身体") || !self.sleep_check(0.45) {
+            restore_hud(self, minimap_hidden, battle_info_hidden);
+            return true;
+        }
+        if let Some(f_locked) = self.driver.capture_frame() {
+            latest_frame = f_locked;
+            self.emit_frame(&latest_frame, Some(final_xy));
+            if let Some(sc_after) = detect_sniper_scope(&latest_frame) {
+                let d_ctr = (sc_after.0 - 0.50).hypot(sc_after.1 - 0.50);
+                let t_ctr = (final_xy.0 - 0.50).hypot(final_xy.1 - 0.50);
+                if d_ctr < 0.06 && t_ctr > 0.08 {
+                    let retry_candidates: [(f64, f64); 2] =
+                        if final_xy.0 >= 0.845 && final_xy.1 >= 0.715 {
+                            [(final_xy.0, 0.598), (0.835, 0.685)]
+                        } else if final_xy.0 <= 0.258 && final_xy.1 <= 0.468 {
+                            [(final_xy.0, 0.482), ((final_xy.0 + 0.045).max(0.225), 0.465)]
+                        } else {
+                            [
+                                clamp_safe_target_xy(final_xy.0, (final_xy.1 - 0.048).max(0.20)),
+                                clamp_safe_target_xy(
+                                    final_xy.0 + if final_xy.0 < 0.50 { 0.045 } else { -0.045 },
+                                    (final_xy.1 - 0.055).max(0.20),
+                                ),
+                            ]
+                        };
+                    for (r_idx, retry_xy) in retry_candidates.into_iter().enumerate() {
+                        self.log(&format!(
+                            "瞄准镜仍在中心，避让 HUD 补点#{} ({:.3}, {:.3})",
+                            r_idx + 1,
+                            retry_xy.0,
+                            retry_xy.1
+                        ));
+                        let _ = self.tap_norm_logged(
+                            retry_xy,
+                            &format!("补点敌人身体#{}", r_idx + 1),
+                        );
+                        if !self.sleep_check(0.40) {
+                            restore_hud(self, minimap_hidden, battle_info_hidden);
+                            return true;
+                        }
                         if let Some(f_re) = self.driver.capture_frame() {
                             latest_frame = f_re;
                             final_xy = retry_xy;
+                            self.update_stats(|s| s.last_target_norm = Some(final_xy));
+                            self.emit_frame(&latest_frame, Some(final_xy));
+                            if let Some(sc_re) = detect_sniper_scope(&latest_frame) {
+                                if (sc_re.0 - 0.50).hypot(sc_re.1 - 0.50) >= 0.06 {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -2284,7 +2596,10 @@ impl FarmerWorker {
         }
 
         self.set_state("SNIPER_FIRE", "发射神枪手技能", "触控开火键");
-        let _ = self.hold_norm_logged(BTN_FIRE, self.config.sniper_fire_hold_ms, "神枪手发射");
+        if !self.hold_norm_logged(BTN_FIRE, self.config.sniper_fire_hold_ms, "神枪手发射") {
+            restore_hud(self, minimap_hidden, battle_info_hidden);
+            return true;
+        }
         self.update_stats(|s| s.sniper_shots += 1);
         let shots_tot = self.shared_stats.lock().unwrap().sniper_shots;
         self.log(&format!(
@@ -2307,6 +2622,7 @@ impl FarmerWorker {
             &json!({
                 "match_team": self.match_team,
                 "target_xy": [round_n(final_xy.0, 4), round_n(final_xy.1, 4)],
+                "minimap_hint": minimap_hint.map(|(hx, hy)| [round_n(hx, 4), round_n(hy, 4)]),
                 "source": src_desc,
                 "sniper_shots_total": shots_tot,
             }),
@@ -2314,14 +2630,7 @@ impl FarmerWorker {
             f_post.as_ref(),
         );
 
-        if minimap_hidden {
-            let _ = self.tap_norm_logged(BTN_MINIMAP_TOGGLE, "恢复显示小地图");
-            let _ = self.sleep_check(0.25);
-        }
-        if battle_info_hidden {
-            let _ = self.tap_norm_logged(BTN_BATTLE_INFO_TOGGLE, "恢复展开战斗信息");
-            let _ = self.sleep_check(0.25);
-        }
+        restore_hud(self, minimap_hidden, battle_info_hidden);
         true
     }
 
@@ -2389,8 +2698,8 @@ impl FarmerWorker {
         }
         let f_after = self.driver.capture_frame();
         if let Some(ref fa) = f_after {
-            let (_, pm) = estimate_power_bar_state(fa);
-            if pm.is_some() {
+            let (_, pm, anchored) = estimate_power_bar_state_ex(fa);
+            if anchored && pm.is_some() {
                 self.update_stats(|s| s.last_power_mark = pm);
             }
             self.emit_frame(fa, None);
@@ -2404,16 +2713,41 @@ impl FarmerWorker {
                 "match_team": self.match_team,
                 "buff_taps": taps,
                 "move_ms": move_ms,
+                "move_dir": if move_ms > 0 { self.last_self_move_dir.clone() } else { None },
                 "hold_ms": hold_ms,
+                "actual_power_mark": self.shared_stats.lock().unwrap().last_power_mark,
             }),
             Some(frame),
             f_after.as_ref(),
         );
+        let (self_tot, last_pm) = {
+            let g = self.shared_stats.lock().unwrap();
+            (g.self_shots, g.last_power_mark)
+        };
+        let pm_txt = last_pm
+            .map(|p| format!("（实测力度标度≈{p:.1}）"))
+            .unwrap_or_default();
+        let mv_txt = if move_ms > 0 {
+            format!(
+                "，微移{} {move_ms}ms",
+                if self.last_self_move_dir.as_deref() == Some("left") {
+                    "左"
+                } else {
+                    "右"
+                }
+            )
+        } else {
+            String::new()
+        };
+        self.log(&format!(
+            "✓ 冷却回合增伤自伤已发射（累计第 {self_tot} 次{mv_txt}，按住 {hold_ms}ms）{pm_txt}"
+        ));
         true
     }
 
     fn execute_dig_bury_turn(&mut self, frame: &RgbFrame) -> bool {
         if detect_sniper_active_badge(frame).0 {
+            self.log("检测到神枪手技能已激活，跳过 2+3 技能避免道具互斥");
             return false;
         }
         self.set_state("SELF_DIG", "挂机回合 · 2+3 技能挖坑自埋", "点击第2格+第3格");
@@ -2434,16 +2768,36 @@ impl FarmerWorker {
         }
         let f_after = self.driver.capture_frame();
         if let Some(ref fa) = f_after {
+            let (_, pm, anchored) = estimate_power_bar_state_ex(fa);
+            if anchored && pm.is_some() {
+                self.update_stats(|s| s.last_power_mark = pm);
+            }
+            self.emit_frame(fa, None);
             self.arm_post_shot_wait(fa, 3.2, None);
         } else {
             self.arm_post_shot_wait(frame, 3.2, None);
         }
+        let (self_tot, last_pm) = {
+            let g = self.shared_stats.lock().unwrap();
+            (g.self_shots, g.last_power_mark)
+        };
         self.match_recorder.record_afk_turn(
             "dig_bury",
-            &json!({"match_team": self.match_team, "hold_ms": hold_ms}),
+            &json!({
+                "match_team": self.match_team,
+                "skills": ["+2连发", "×3三叉"],
+                "hold_ms": hold_ms,
+                "actual_power_mark": last_pm,
+            }),
             Some(frame),
             f_after.as_ref(),
         );
+        let pm_txt = last_pm
+            .map(|p| format!("（实测力度标度≈{p:.1}）"))
+            .unwrap_or_default();
+        self.log(&format!(
+            "✓ 2+3 技能挖坑自埋已发射（累计第 {self_tot} 次，按住 {hold_ms}ms）{pm_txt}"
+        ));
         true
     }
 
@@ -2458,17 +2812,28 @@ impl FarmerWorker {
         }
         let f_after = self.driver.capture_frame();
         if let Some(ref fa) = f_after {
+            self.emit_frame(fa, None);
             self.arm_post_shot_wait(fa, 2.0, None);
         } else {
             self.arm_post_shot_wait(frame, 2.0, None);
         }
+        let pass_tot = self.shared_stats.lock().unwrap().pass_turns;
         self.match_recorder.record_afk_turn(
             "pass_turn",
-            &json!({"match_team": self.match_team}),
+            &json!({"match_team": self.match_team, "pass_turns_total": pass_tot}),
             Some(frame),
             f_after.as_ref(),
         );
+        self.log(&format!("✓ 已点击 PASS 跳过本回合（累计第 {pass_tot} 次）"));
         true
+    }
+
+    fn afk_action_label(&self) -> &'static str {
+        match self.config.afk_turn_action.as_str() {
+            "dig_bury" => "2+3挖坑自埋",
+            "pass_turn" => "直接PASS跳过",
+            _ => "增伤自杀",
+        }
     }
 
     fn execute_afk_turn_action(&mut self, frame: &RgbFrame, det: Option<&FrameDetection>) -> bool {
@@ -2856,14 +3221,20 @@ impl FarmerWorker {
                         continue;
                     }
                     if !self.config.use_sniper_skill {
+                        self.log(&format!(
+                            "轮到我方 · 阵营={} · 跳过神枪手，执行【{}】",
+                            if self.match_team == "red" { "红" } else { "蓝" },
+                            self.afk_action_label()
+                        ));
                         self.execute_afk_turn_action(&frame, Some(&det));
                         self.scene_tracker.touch_battle(self.now_s());
                         continue;
                     }
-                    let (ready, _, _) = detect_sniper_skill_ready(&frame);
+                    let (ready, bright_ring, purple_core) = detect_sniper_skill_ready(&frame);
                     let sniper_active = detect_sniper_active_badge(&frame).0 && !ready;
                     if sniper_active {
                         if detect_sniper_scope(&frame).is_some() {
+                            self.log("检测到神枪手技能已处于瞄准态，直接锁敌发射");
                             self.execute_sniper_turn(frame, true);
                             self.scene_tracker.touch_battle(self.now_s());
                         } else {
@@ -2873,12 +3244,21 @@ impl FarmerWorker {
                             }
                         }
                     } else if ready {
+                        self.log(&format!(
+                            "轮到我方 · 阵营={} · 神枪手就绪 (ring={bright_ring:.3}, core={purple_core:.3})",
+                            if self.match_team == "red" { "红" } else { "蓝" }
+                        ));
                         let ok = self.execute_sniper_turn(frame.clone(), false);
                         if !ok && !self.is_stopped() {
                             self.execute_afk_turn_action(&frame, Some(&det));
                         }
                         self.scene_tracker.touch_battle(self.now_s());
                     } else {
+                        self.log(&format!(
+                            "轮到我方 · 阵营={} · 神枪手冷却中 (ring={bright_ring:.3}, core={purple_core:.3}) -> 【{}】",
+                            if self.match_team == "red" { "红" } else { "蓝" },
+                            self.afk_action_label()
+                        ));
                         self.execute_afk_turn_action(&frame, Some(&det));
                         self.scene_tracker.touch_battle(self.now_s());
                     }
@@ -3006,10 +3386,17 @@ impl FarmerWorker {
                 }
                 continue;
             }
-            if kind == "vs_loading" || (stable_scene == SCENE_LOADING && kind == "none") {
+            if kind == "vs_loading" {
                 self.unknown_since_ts = 0.0;
                 self.consecutive_popup_taps = 0;
-                self.set_state("LOADING", "匹配 / 加载对局中...", "等待进入战斗...");
+                self.set_state("LOADING", "匹配成功 · 对手加载中", "等待进入战斗...");
+                if !self.sleep_check(0.45) {
+                    break;
+                }
+                continue;
+            }
+            if stable_scene == SCENE_LOADING && kind == "none" {
+                self.set_state("LOADING", "匹配 / 加载对局中...", "等待进入战斗");
                 if !self.sleep_check(0.45) {
                     break;
                 }

@@ -1991,14 +1991,24 @@
   listen("hud-visibility", (ev) => syncHudButton(ev.payload));
   listen("pvp-log", (ev) => appendConsoleLine("pvp-log", ev.payload));
   listen("pvp-stats", (ev) => renderPvpStats(true, ev.payload, null));
-  listen("pvp-stopped", (ev) => {
-    renderPvpStats(false, null, null);
+  listen("pvp-stopped", async (ev) => {
+    try {
+      const st = await invoke("get_battle_ai_status");
+      renderPvpStats(false, st.stats, st.preview_url);
+    } catch (_) {
+      renderPvpStats(false, null, null);
+    }
     showToast(`对战 AI 已停止: ${ev.payload}`);
   });
   listen("afk-log", (ev) => appendConsoleLine("afk-log", ev.payload));
   listen("afk-stats", (ev) => renderAfkStats(true, ev.payload, null));
-  listen("afk-stopped", (ev) => {
-    renderAfkStats(false, null, null);
+  listen("afk-stopped", async (ev) => {
+    try {
+      const st = await invoke("get_afk_status");
+      renderAfkStats(false, st.stats, st.preview_url);
+    } catch (_) {
+      renderAfkStats(false, null, null);
+    }
     showToast(`挂机已停止: ${ev.payload}`);
   });
   listen("ledger-updated", async () => {

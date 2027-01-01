@@ -8,12 +8,14 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use tnt_automation::{
     detect_sniper_skill_ready, enforce_logs_disk_budget, inspect_signin_claim_button,
-    prune_unified_matches, save_full_screen_jpg, AutoBattleMatchRecorder, AutomationJob,
-    AutomationPipelineConfig, LoadoutInspector, OrchestratorHooks, TaskOrchestrator,
+    project_enemy_from_minimap, prune_unified_matches, save_full_screen_jpg,
+    AutoBattleMatchRecorder, AutomationJob, AutomationPipelineConfig, LoadoutInspector,
+    OrchestratorHooks, TaskOrchestrator,
 };
 use tnt_core::server_registry::{ServerManifest, ServerRegistry, BUILTIN_SERVER_QSEVEN};
 use tnt_platform::account_vault::{AccountVault, ServerAccount};
 use tnt_platform::frame::RgbFrame;
+use tnt_vision::{DotCandidate, FrameDetection, TALL_MINIMAP_ROI};
 
 fn solid_frame(w: u32, h: u32, rgb: [u8; 3]) -> RgbFrame {
     let mut data = vec![0u8; (w * h * 3) as usize];
@@ -248,4 +250,186 @@ fn orchestrator_full_lifecycle_watchdog_recovery_and_two_stage_signin() {
     assert_eq!(vg.completed_today(BUILTIN_SERVER_QSEVEN, "tester01", None), 8);
     assert_eq!(vg.signin_stage_today(BUILTIN_SERVER_QSEVEN, "tester01", None), 2);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn orchestrator_continue_farming_and_mode2_sign2_split_parity() {
+    let tmp = std::env::temp_dir().join(format!(
+        "tnt_rust_test_orch_parity_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::create_dir_all(&tmp);
+
+    let reg = Arc::new(Mutex::new(ServerRegistry::new(Some(
+        tmp.join("state.json"),
+    ))));
+
+    // Case 1: Mode 1 + post_finish_action = "continue_farming" (quota=8, then continue 3 extra)
+    {
+        let mut vault = AccountVault::new(Some(tmp.join("vault1.json")));
+        vault
+            .add_or_update_account(BUILTIN_SERVER_QSEVEN, "cont01", Some("pw"), "", true, 8)
+            .unwrap();
+        let acc_id = format!("{BUILTIN_SERVER_QSEVEN}:cont01");
+        let vault_arc = Arc::new(Mutex::new(vault));
+        let hooks = Arc::new(MockHooks {
+            events: Mutex::new(Vec::new()),
+            fail_once: Mutex::new(false),
+        });
+        let cfg = AutomationPipelineConfig {
+            respect_daily_quota: true,
+            auto_daily_signin: true,
+            post_finish_action: "continue_farming".to_string(),
+            manual_max_matches: 3,
+            ..Default::default()
+        };
+        let orch = TaskOrchestrator::new(Arc::clone(&reg), Arc::clone(&vault_arc), cfg, None)
+            .with_test_hooks(hooks.clone());
+        assert!(orch.run_jobs_sync(&[AutomationJob {
+            emulator_index: 0,
+            server_id: BUILTIN_SERVER_QSEVEN.to_string(),
+            account_id: acc_id,
+        }]));
+        let evs = hooks.events.lock().unwrap().clone();
+        assert_eq!(
+            evs,
+            vec![
+                "boot:0",
+                "login:qseven:cont01",
+                "signin:登录首次签到",
+                "loadout:qseven",
+                "enter_room:qseven",
+                "farm:DONE:8",
+                "return_city:qseven",
+                "signin:满8局二次签到",
+                "enter_room:qseven",
+                "farm:DONE:3",
+            ]
+        );
+        let vg = vault_arc.lock().unwrap();
+        assert_eq!(vg.completed_today(BUILTIN_SERVER_QSEVEN, "cont01", None), 11);
+        assert_eq!(vg.signin_stage_today(BUILTIN_SERVER_QSEVEN, "cont01", None), 2);
+    }
+
+    // Case 2: Mode 2 (respect_daily_quota = false) with manual_max_matches = 18 splits at milestone 15 for Stage 2 sign-in
+    {
+        let mut vault = AccountVault::new(Some(tmp.join("vault2.json")));
+        vault
+            .add_or_update_account(BUILTIN_SERVER_QSEVEN, "man01", Some("pw"), "", true, 0)
+            .unwrap();
+        let acc_id = format!("{BUILTIN_SERVER_QSEVEN}:man01");
+        let vault_arc = Arc::new(Mutex::new(vault));
+        let hooks = Arc::new(MockHooks {
+            events: Mutex::new(Vec::new()),
+            fail_once: Mutex::new(false),
+        });
+        let cfg = AutomationPipelineConfig {
+            respect_daily_quota: false,
+            auto_daily_signin: true,
+            manual_max_matches: 18,
+            ..Default::default()
+        };
+        let orch = TaskOrchestrator::new(Arc::clone(&reg), Arc::clone(&vault_arc), cfg, None)
+            .with_test_hooks(hooks.clone());
+        assert!(orch.run_jobs_sync(&[AutomationJob {
+            emulator_index: 0,
+            server_id: BUILTIN_SERVER_QSEVEN.to_string(),
+            account_id: acc_id,
+        }]));
+        let evs = hooks.events.lock().unwrap().clone();
+        assert_eq!(
+            evs,
+            vec![
+                "boot:0",
+                "login:qseven:man01",
+                "signin:登录首次签到",
+                "loadout:qseven",
+                "enter_room:qseven",
+                "farm:DONE:15",
+                "return_city:qseven",
+                "signin:满8局二次签到",
+                "enter_room:qseven",
+                "farm:DONE:3",
+            ]
+        );
+        let vg = vault_arc.lock().unwrap();
+        assert_eq!(vg.completed_today(BUILTIN_SERVER_QSEVEN, "man01", None), 18);
+        assert_eq!(vg.signin_stage_today(BUILTIN_SERVER_QSEVEN, "man01", None), 2);
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn project_enemy_handles_border_merged_dot_and_mid_pan_guard() {
+    let w = 1600u32;
+    let h = 900u32;
+    let mut frame = solid_frame(w, h, [110, 145, 190]);
+    let mm_x0 = (w as f64 * TALL_MINIMAP_ROI[0]) as usize;
+    let mm_y0 = (h as f64 * TALL_MINIMAP_ROI[1]) as usize;
+
+    // Draw a 100x60 viewport box inside TALL_MINIMAP_ROI at (40..140, 20..80)
+    let box_rect = [40.0, 20.0, 140.0, 80.0];
+    let mut set_mm_px = |mx: usize, my: usize, rgb: [u8; 3]| {
+        let fx = mm_x0 + mx;
+        let fy = mm_y0 + my;
+        let p = (fy * w as usize + fx) * 3;
+        frame.data[p] = rgb[0];
+        frame.data[p + 1] = rgb[1];
+        frame.data[p + 2] = rgb[2];
+    };
+    // Red 2px border lines
+    for mx in 40..=140 {
+        set_mm_px(mx, 20, [230, 40, 40]);
+        set_mm_px(mx, 80, [230, 40, 40]);
+    }
+    for my in 20..=80 {
+        set_mm_px(40, my, [230, 40, 40]);
+        set_mm_px(140, my, [230, 40, 40]);
+    }
+    // Paint a border-merged red enemy dot centered at (135, 50) with black outline ring (r≈5px)
+    let dcx = 135i32;
+    let dcy = 50i32;
+    for dy in -6..=6 {
+        for dx in -6..=6 {
+            let d = ((dx * dx + dy * dy) as f64).sqrt();
+            let mx = (dcx + dx) as usize;
+            let my = (dcy + dy) as usize;
+            if d <= 3.2 {
+                set_mm_px(mx, my, [235, 45, 45]);
+            } else if (4.4..=6.0).contains(&d) {
+                set_mm_px(mx, my, [15, 15, 15]);
+            }
+        }
+    }
+
+    // Case 1: enemy_dot missed by primary detector -> border-merged fallback locates near right edge
+    let det_missed = FrameDetection {
+        box_rect: Some(box_rect),
+        enemy_dot: None,
+        enemy_count: 0,
+        ..Default::default()
+    };
+    let proj = project_enemy_from_minimap(&det_missed, Some(&frame), Some("red"))
+        .expect("should recover border-merged red enemy dot");
+    assert!(proj.0 > 0.85, "expected near right edge, got {proj:?}");
+    assert!((proj.1 - 0.456).abs() < 0.08, "expected mid-height, got {proj:?}");
+
+    // Case 2: high-confidence sole enemy dot cleanly OUTSIDE viewport box (mid-pan) -> returns None
+    let det_midpan = FrameDetection {
+        box_rect: Some(box_rect),
+        enemy_dot: Some(DotCandidate {
+            x: 10.0,
+            y: 50.0,
+            score: 8.5,
+            ring_ratio: 0.95,
+        }),
+        enemy_count: 1,
+        ..Default::default()
+    };
+    assert!(
+        project_enemy_from_minimap(&det_midpan, Some(&frame), Some("red")).is_none(),
+        "mid-pan sole dot outside box must not hallucinate border dot"
+    );
 }

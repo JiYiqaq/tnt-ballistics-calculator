@@ -98,8 +98,8 @@ impl Default for AutomationPipelineConfig {
             ballistic_use_ultimate: true,
             ballistic_ult_pierces_terrain: false,
             auto_start_in_room: true,
-            power_ms_per_force: 51.25,
-            power_offset_ms: 160.0,
+            power_ms_per_force: 50.95,
+            power_offset_ms: 152.0,
             physics_params: None,
             self_buff_taps: 2,
             self_move_hold_ms: 240,
@@ -841,16 +841,34 @@ impl OrchestratorRunner {
                         } else {
                             manual_max.saturating_sub(*extra_farmed.lock().unwrap())
                         };
+                        let sign2_milestone = 8u32.max(srv.daily_match_quota);
+                        let rem_to_sign2 = if self.cfg.auto_daily_signin
+                            && signin_stage(pre_signin_done, post_signin_done) < 2
+                        {
+                            sign2_milestone.saturating_sub(completed_count())
+                        } else {
+                            0
+                        };
+                        let split_for_sign2 = self.cfg.run_sniper_farm
+                            && rem_to_sign2 > 0
+                            && (manual_max == 0 || run_target > rem_to_sign2);
+                        let first_target = if split_for_sign2 {
+                            rem_to_sign2
+                        } else {
+                            run_target
+                        };
+
                         if self.cfg.auto_enter_hall_create_room && !hooks.enter_arena_room(&srv) {
                             return false;
                         }
-                        if self.cfg.run_sniper_farm && (manual_max == 0 || run_target > 0) {
+                        if self.cfg.run_sniper_farm && (manual_max == 0 || first_target > 0) {
                             let ef_c = Arc::clone(&extra_farmed);
                             let mut on_man = || {
                                 *ef_c.lock().unwrap() += 1;
                                 on_one_quota();
                             };
-                            let (out, _) = hooks.farm_matches(&srv, run_target, &mut on_man);
+                            farmed_in_room_since_city = true;
+                            let (out, _) = hooks.farm_matches(&srv, first_target, &mut on_man);
                             if (out == "CRASHED" || out == "DISCONNECTED")
                                 && self.cfg.watchdog_auto_heal
                             {
@@ -859,6 +877,53 @@ impl OrchestratorRunner {
                                     continue;
                                 }
                                 return false;
+                            }
+                        }
+
+                        if self.cfg.auto_daily_signin
+                            && completed_count() >= 8
+                            && signin_stage(pre_signin_done, post_signin_done) < 2
+                        {
+                            if farmed_in_room_since_city {
+                                if !hooks.return_to_city(&srv) {
+                                    return false;
+                                }
+                                farmed_in_room_since_city = false;
+                            }
+                            if !hooks.run_signin(&srv, "满8局二次签到") {
+                                return false;
+                            }
+                            record_signin(2, &mut pre_signin_done, &mut post_signin_done);
+
+                            if split_for_sign2 {
+                                let rem_after = if manual_max == 0 {
+                                    0
+                                } else {
+                                    manual_max.saturating_sub(*extra_farmed.lock().unwrap())
+                                };
+                                if manual_max == 0 || rem_after > 0 {
+                                    if self.cfg.auto_enter_hall_create_room
+                                        && !hooks.enter_arena_room(&srv)
+                                    {
+                                        return false;
+                                    }
+                                    let ef_c2 = Arc::clone(&extra_farmed);
+                                    let mut on_man2 = || {
+                                        *ef_c2.lock().unwrap() += 1;
+                                        on_one_quota();
+                                    };
+                                    let (out_cont, _) =
+                                        hooks.farm_matches(&srv, rem_after, &mut on_man2);
+                                    if (out_cont == "CRASHED" || out_cont == "DISCONNECTED")
+                                        && self.cfg.watchdog_auto_heal
+                                    {
+                                        retries += 1;
+                                        if retries <= self.cfg.max_watchdog_retries {
+                                            continue;
+                                        }
+                                        return false;
+                                    }
+                                }
                             }
                         }
                     }
@@ -903,6 +968,16 @@ impl OrchestratorRunner {
                 if !pkgs.is_empty() {
                     let mut rg = self.registry.lock().unwrap();
                     rg.record_scanned_packages(&format!("ldplayer:{emulator_index}"), &pkgs);
+                    for s in &mut rg.servers {
+                        if pkgs.iter().any(|p| p == &s.package_name)
+                            && s.launcher_component.trim().is_empty()
+                        {
+                            let comp = driver.resolve_launcher_component(&s.package_name);
+                            if !comp.is_empty() {
+                                s.launcher_component = comp;
+                            }
+                        }
+                    }
                     let _ = rg.save();
                 }
 
@@ -1000,6 +1075,30 @@ impl OrchestratorRunner {
                                 None,
                             );
                         }
+                    } else {
+                        let on_login = driver
+                            .capture_frame()
+                            .is_some_and(|f| detect_login_or_splash_screen(&f) != "none");
+                        if on_login {
+                            if self.cfg.auto_launch_and_login
+                                && retries < self.cfg.max_watchdog_retries
+                            {
+                                retries += 1;
+                                self.log(
+                                    &format!(
+                                        "⚠ 检测到游戏仍在开屏/登录界面，先返回执行自动登录 (第 {retries}/{} 次)...",
+                                        self.cfg.max_watchdog_retries
+                                    ),
+                                    &tag,
+                                );
+                                continue;
+                            }
+                            let msg = "当前停留在开屏/登录界面且未完成登录，已安全暂停";
+                            self.log(&format!("⚠ {msg}"), &tag);
+                            self.set_state("PAUSED", "等待登录", msg);
+                            return false;
+                        }
+                        self.log("⚠ 当前界面无法退回主城打开签到本，先继续后续流程", &tag);
                     }
                 }
 
@@ -1009,79 +1108,400 @@ impl OrchestratorRunner {
                     && self.cfg.combat_mode != "ballistic_ai"
                     && !loadout_verified
                 {
-                    self.set_state("LOADOUT_CHECK", "战前核对挂机/掉落装备", &srv.name);
-                    let rep = {
-                        let mut insp = LoadoutInspector::new(
-                            driver,
-                            &srv,
-                            &self.cfg.combat_mode,
-                            self.cfg.use_sniper_skill,
-                            &self.cfg.afk_turn_action,
-                            0.55,
-                        )
-                        .with_debug_dir(if self.cfg.save_debug_screens {
-                            self.debug_dir.clone()
-                        } else {
-                            None
-                        })
-                        .with_stop_flag(Arc::clone(&self.stop_flag))
-                        .with_on_log(|m| self.log(m, &tag))
-                        .with_on_frame(|f| self.emit_frame(f, None));
-                        insp.inspect_and_equip_all()
-                    };
-                    if rep.blocked_on_login {
+                    let mut cur_probe = driver.capture_frame();
+                    let mut cur_scr = cur_probe
+                        .as_ref()
+                        .map_or("unknown", detect_lifecycle_screen);
+                    if cur_scr == "exit_report" && !self.cfg.auto_launch_and_login {
+                        let tap_xy = cur_probe
+                            .as_ref()
+                            .and_then(detect_startup_crash_report_screen)
+                            .unwrap_or((
+                                srv.login_layout.exit_report_continue_xy[0],
+                                srv.login_layout.exit_report_continue_xy[1],
+                            ));
+                        self.log(
+                            &format!(
+                                "检测到【TNT · 启动检查】闪退报告界面，点击【继续进入游戏】({:.3}, {:.3})...",
+                                tap_xy.0, tap_xy.1
+                            ),
+                            &tag,
+                        );
+                        if let Some(ref f) = cur_probe {
+                            self.emit_frame(f, Some(tap_xy));
+                        }
+                        driver.tap_norm(tap_xy.0, tap_xy.1);
+                        if !self.sleep_check(2.2) {
+                            return false;
+                        }
+                        cur_probe = driver.capture_frame();
+                        cur_scr = cur_probe
+                            .as_ref()
+                            .map_or("unknown", detect_lifecycle_screen);
+                    }
+                    if matches!(cur_scr, "exit_report" | "splash_gate" | "login_form") {
                         if self.cfg.auto_launch_and_login
                             && retries < self.cfg.max_watchdog_retries
                         {
                             retries += 1;
+                            self.log(
+                                &format!(
+                                    "⚠ 战前核对前检测到停留在启动检查/开屏/登录界面 ({cur_scr})，先返回自动登录 (第 {retries}/{} 次)...",
+                                    self.cfg.max_watchdog_retries
+                                ),
+                                &tag,
+                            );
                             continue;
                         }
-                        self.set_state("PAUSED", "等待登录", "当前停留在开屏/登录界面");
+                        let msg = "当前停留在开屏/登录界面，无法进行战前核对，请先登录";
+                        self.log(&format!("⚠ {msg}"), &tag);
+                        self.set_state("PAUSED", "等待登录", msg);
                         return false;
                     }
-                    if !rep.all_satisfied() && self.cfg.stop_if_loadout_missing {
-                        let missing = rep.missing_labels().join("、");
-                        self.set_state(
-                            "PAUSED",
-                            "战前装备缺失",
-                            &format!("战前装备缺失（{missing}）"),
-                        );
-                        return false;
-                    }
-                    loadout_verified = true;
-                }
-
-                // Step D & E: Enter Arena Room & Farm
-                let target_matches = if self.cfg.respect_daily_quota {
-                    remaining_quota()
-                } else {
-                    self.cfg.manual_max_matches
-                };
-                if self.cfg.run_sniper_farm
-                    && (!self.cfg.respect_daily_quota || target_matches > 0)
-                {
-                    if self.cfg.auto_enter_hall_create_room {
-                        self.set_state("ENTER_ROOM", "自动进大厅创建 1v1 房间", &srv.name);
-                        if !self.navigate_to_arena_room(driver, &srv, &tag) {
-                            retries += 1;
-                            if self.cfg.watchdog_auto_heal
-                                && retries <= self.cfg.max_watchdog_retries
+                    if cur_scr == "battle" {
+                        self.log("ℹ 当前已在对局战斗中，跳过战前开包核对，直接接管当前战局", &tag);
+                        loadout_verified = true;
+                    } else {
+                        self.set_state("LOADOUT_CHECK", "战前核对挂机/掉落装备", &srv.name);
+                        let rep = {
+                            let mut insp = LoadoutInspector::new(
+                                driver,
+                                &srv,
+                                &self.cfg.combat_mode,
+                                self.cfg.use_sniper_skill,
+                                &self.cfg.afk_turn_action,
+                                0.55,
+                            )
+                            .with_debug_dir(if self.cfg.save_debug_screens {
+                                self.debug_dir.clone()
+                            } else {
+                                None
+                            })
+                            .with_stop_flag(Arc::clone(&self.stop_flag))
+                            .with_on_log(|m| self.log(m, &tag))
+                            .with_on_frame(|f| self.emit_frame(f, None));
+                            insp.inspect_and_equip_all()
+                        };
+                        if rep.blocked_on_login {
+                            if self.cfg.auto_launch_and_login
+                                && retries < self.cfg.max_watchdog_retries
                             {
+                                retries += 1;
+                                self.log(
+                                    &format!(
+                                        "⚠ 开包核对时检测到游戏仍在开屏/登录界面，返回自动登录 (第 {retries}/{} 次)...",
+                                        self.cfg.max_watchdog_retries
+                                    ),
+                                    &tag,
+                                );
                                 continue;
                             }
-                            self.set_state("ERROR", "自动建房失败", "未能进入竞技等待房间");
+                            let msg = "当前停留在开屏/登录界面，无法打开背包，请先登录";
+                            self.log(&format!("⚠ {msg}"), &tag);
+                            self.set_state("PAUSED", "等待登录", msg);
+                            return false;
+                        }
+                        if !rep.bag_opened {
+                            if self.cfg.stop_if_loadout_missing {
+                                let msg = "未能打开【我的背包】界面，无法核对装备，按设置已安全暂停";
+                                self.log(&format!("⚠ {msg}"), &tag);
+                                self.set_state("PAUSED", "打开背包失败", msg);
+                                return false;
+                            }
+                            self.log(
+                                "⚠ 未能打开【我的背包】界面，本次跳过战前装备核对，继续执行后续挂机流程",
+                                &tag,
+                            );
+                            loadout_verified = true;
+                        } else if rep.all_satisfied() {
+                            loadout_verified = true;
+                            self.log(
+                                &format!("✓ 【{}】战前装备与宝物全部核对就绪！", srv.name),
+                                &tag,
+                            );
+                        } else {
+                            let missing = rep.missing_labels().join("、");
+                            if self.cfg.stop_if_loadout_missing {
+                                let msg = format!("战前装备缺失（{missing}），按设置已安全暂停");
+                                self.log(&format!("⚠ {msg}"), &tag);
+                                self.set_state("PAUSED", "战前装备缺失", &msg);
+                                return false;
+                            }
+                            self.log(
+                                &format!("⚠ 部分装备未找齐（{missing}），继续执行后续挂机流程"),
+                                &tag,
+                            );
+                            loadout_verified = true;
+                        }
+                    }
+                }
+
+                let resolved_adb = if self.cfg.adb_path.trim().is_empty() {
+                    emu_mgr.adb_path.clone()
+                } else {
+                    self.cfg.adb_path.clone()
+                };
+
+                // Step D & E (Mode 1: Daily Quota Farming -> Return to Main City -> 2nd Sign-in -> Optional Continue)
+                if self.cfg.respect_daily_quota {
+                    let rem_now = remaining_quota();
+                    if rem_now > 0 && self.cfg.run_sniper_farm {
+                        if self.cfg.auto_enter_hall_create_room {
+                            self.set_state("ENTER_ROOM", "自动进大厅创建 1v1 房间", &srv.name);
+                            if !self.navigate_to_arena_room(driver, &srv, &tag) {
+                                retries += 1;
+                                if self.cfg.watchdog_auto_heal
+                                    && retries <= self.cfg.max_watchdog_retries
+                                {
+                                    self.log(
+                                        &format!(
+                                            "⚠ 进厅建房超时，触发看门狗第 {retries}/{} 次重启恢复...",
+                                            self.cfg.max_watchdog_retries
+                                        ),
+                                        &tag,
+                                    );
+                                    continue;
+                                }
+                                self.set_state("ERROR", "自动建房失败", "未能进入竞技等待房间");
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        farmed_in_room_since_city = true;
+                        let outcome = self.run_sniper_session(
+                            &resolved_adb,
+                            driver.serial.clone(),
+                            &srv,
+                            acc.as_ref(),
+                            rem_now,
+                            &tag,
+                            Arc::clone(&anon_done),
+                            None,
+                        );
+                        if self.is_stopped() {
+                            return false;
+                        }
+                        if matches!(outcome.as_str(), "CRASHED" | "DISCONNECTED" | "PAUSED")
+                            && self.cfg.watchdog_auto_heal
+                        {
+                            retries += 1;
+                            if retries <= self.cfg.max_watchdog_retries {
+                                self.log(
+                                    &format!(
+                                        "🛡 看门狗捕获异常 ({outcome})，正在第 {retries}/{} 次自动重拉续刷...",
+                                        self.cfg.max_watchdog_retries
+                                    ),
+                                    &tag,
+                                );
+                                continue;
+                            }
+                            self.log(
+                                &format!(
+                                    "✗ 连续自愈 {} 次仍异常，已安全熔断",
+                                    self.cfg.max_watchdog_retries
+                                ),
+                                &tag,
+                            );
                             all_ok = false;
                             break;
                         }
                     }
+
+                    self.log(&format!("🎉 【{}】今日每日配额目标已完成！", srv.name), &tag);
+
+                    // Step F: Return to Main City after quota & execute 2nd Sign-in (`满8局二次签到`)
+                    let need_sign2 = self.cfg.auto_daily_signin
+                        && completed_count() >= 8
+                        && signin_stage(pre_signin_done, post_signin_done) < 2;
+                    let want_return_home = farmed_in_room_since_city
+                        && (need_sign2
+                            || matches!(
+                                self.cfg.post_finish_action.as_str(),
+                                "none" | "continue_farming"
+                            ));
+                    if want_return_home && !returned_city_after_quota {
+                        self.set_state("RETURN_CITY", "配额完成 · 正在退回游戏主城", &srv.name);
+                        if !self.return_to_main_city(driver, &srv, &tag) {
+                            retries += 1;
+                            if self.cfg.watchdog_auto_heal
+                                && retries <= self.cfg.max_watchdog_retries
+                            {
+                                self.log(
+                                    &format!(
+                                        "⚠ 退回主城超时，触发看门狗第 {retries}/{} 次重启回主城...",
+                                        self.cfg.max_watchdog_retries
+                                    ),
+                                    &tag,
+                                );
+                                continue;
+                            }
+                            self.log("⚠ 未能自动退回主城界面", &tag);
+                        } else {
+                            returned_city_after_quota = true;
+                            farmed_in_room_since_city = false;
+                        }
+                    }
+
+                    if need_sign2 {
+                        self.set_state(
+                            "DAILY_SIGNIN_2",
+                            "满 8 局达标 · 领取第 2 次签到奖励",
+                            &srv.name,
+                        );
+                        if self.return_to_main_city(driver, &srv, &tag) {
+                            let s_rep2 = {
+                                let mut insp = SignInBookInspector::new(driver, &srv, 0.90)
+                                    .with_stop_flag(Arc::clone(&self.stop_flag))
+                                    .with_on_log(|m| self.log(m, &tag))
+                                    .with_on_frame(|f| self.emit_frame(f, None));
+                                insp.run_signin_check("满8局二次签到", 2)
+                            };
+                            if s_rep2.opened {
+                                record_signin(2, &mut pre_signin_done, &mut post_signin_done);
+                            }
+                        }
+                    }
+
+                    // Step G: Optional post-quota continuation farming (`post_finish_action == "continue_farming"`)
+                    if want_continue && self.cfg.run_sniper_farm {
+                        let manual_max = self.cfg.manual_max_matches;
+                        let cont_target = if manual_max == 0 {
+                            0
+                        } else {
+                            manual_max.saturating_sub(*extra_farmed.lock().unwrap())
+                        };
+                        if manual_max == 0 || cont_target > 0 {
+                            let desc = if manual_max == 0 {
+                                "无限循环".to_string()
+                            } else {
+                                format!("续刷 {cont_target} 局")
+                            };
+                            self.log(
+                                &format!("🔄 二次签到完成，按设置重新进房继续挂机（{desc}）..."),
+                                &tag,
+                            );
+                            if self.cfg.auto_enter_hall_create_room {
+                                self.set_state(
+                                    "ENTER_ROOM",
+                                    "二次签到完成 · 重新进厅建房续刷",
+                                    &srv.name,
+                                );
+                                if !self.navigate_to_arena_room(driver, &srv, &tag) {
+                                    retries += 1;
+                                    if self.cfg.watchdog_auto_heal
+                                        && retries <= self.cfg.max_watchdog_retries
+                                    {
+                                        continue;
+                                    }
+                                    self.set_state(
+                                        "ERROR",
+                                        "续刷建房失败",
+                                        "未能重新进入竞技等待房间",
+                                    );
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            let outcome2 = self.run_sniper_session(
+                                &resolved_adb,
+                                driver.serial.clone(),
+                                &srv,
+                                acc.as_ref(),
+                                cont_target,
+                                &tag,
+                                Arc::clone(&anon_done),
+                                Some(Arc::clone(&extra_farmed)),
+                            );
+                            if self.is_stopped() {
+                                return false;
+                            }
+                            if matches!(outcome2.as_str(), "CRASHED" | "DISCONNECTED" | "PAUSED")
+                                && self.cfg.watchdog_auto_heal
+                            {
+                                retries += 1;
+                                if retries <= self.cfg.max_watchdog_retries {
+                                    self.log(
+                                        &format!(
+                                            "🛡 续刷阶段捕获异常 ({outcome2})，第 {retries}/{} 次自动重拉...",
+                                            self.cfg.max_watchdog_retries
+                                        ),
+                                        &tag,
+                                    );
+                                    continue;
+                                }
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                // Step D & E (Mode 2: Manual / Unlimited Match Count when `respect_daily_quota` is unchecked)
+                let manual_max = self.cfg.manual_max_matches;
+                let run_target = if manual_max == 0 {
+                    0
+                } else {
+                    manual_max.saturating_sub(*extra_farmed.lock().unwrap())
+                };
+                let sign2_milestone = 8u32.max(srv.daily_match_quota);
+                let rem_to_sign2 = if self.cfg.auto_daily_signin
+                    && signin_stage(pre_signin_done, post_signin_done) < 2
+                {
+                    sign2_milestone.saturating_sub(completed_count())
+                } else {
+                    0
+                };
+                let split_for_sign2 = self.cfg.run_sniper_farm
+                    && rem_to_sign2 > 0
+                    && (manual_max == 0 || run_target > rem_to_sign2);
+                let first_target = if split_for_sign2 {
+                    rem_to_sign2
+                } else {
+                    run_target
+                };
+
+                if self.cfg.auto_enter_hall_create_room {
+                    self.set_state("ENTER_ROOM", "自动进大厅创建 1v1 房间", &srv.name);
+                    if !self.navigate_to_arena_room(driver, &srv, &tag) {
+                        retries += 1;
+                        if self.cfg.watchdog_auto_heal
+                            && retries <= self.cfg.max_watchdog_retries
+                        {
+                            self.log(
+                                &format!(
+                                    "⚠ 进厅建房超时，触发看门狗第 {retries}/{} 次重启恢复...",
+                                    self.cfg.max_watchdog_retries
+                                ),
+                                &tag,
+                            );
+                            continue;
+                        }
+                        self.set_state("ERROR", "自动建房失败", "未能进入竞技等待房间");
+                        all_ok = false;
+                        break;
+                    }
+                }
+
+                if self.cfg.run_sniper_farm && (manual_max == 0 || first_target > 0) {
+                    if split_for_sign2 {
+                        self.log(
+                            &format!(
+                                "📌 已启用【签到本自动双签】：先刷满 {first_target} 局达标后自动回主城二签，再继续后续挂机..."
+                            ),
+                            &tag,
+                        );
+                    }
                     farmed_in_room_since_city = true;
                     let outcome = self.run_sniper_session(
+                        &resolved_adb,
                         driver.serial.clone(),
                         &srv,
                         acc.as_ref(),
-                        target_matches,
+                        first_target,
                         &tag,
                         Arc::clone(&anon_done),
+                        Some(Arc::clone(&extra_farmed)),
                     );
                     if self.is_stopped() {
                         return false;
@@ -1100,31 +1520,111 @@ impl OrchestratorRunner {
                             );
                             continue;
                         }
+                        self.log(
+                            &format!(
+                                "✗ 连续自愈 {} 次仍异常，已安全熔断",
+                                self.cfg.max_watchdog_retries
+                            ),
+                            &tag,
+                        );
                         all_ok = false;
                         break;
                     }
                 }
 
-                // Step F: Stage 2 Sign-in after quota
-                let need_sign2 = self.cfg.auto_daily_signin
+                if self.cfg.auto_daily_signin
                     && completed_count() >= 8
-                    && signin_stage(pre_signin_done, post_signin_done) < 2;
-                if need_sign2 && farmed_in_room_since_city {
+                    && signin_stage(pre_signin_done, post_signin_done) < 2
+                {
                     self.set_state(
                         "DAILY_SIGNIN_2",
-                        "满 8 局达标 · 领取第 2 次签到奖励",
+                        "满 8 局达标 · 退回主城领取第 2 次签到奖励",
                         &srv.name,
                     );
                     if self.return_to_main_city(driver, &srv, &tag) {
-                        let s_rep2 = {
+                        farmed_in_room_since_city = false;
+                        let s_rep_m2 = {
                             let mut insp = SignInBookInspector::new(driver, &srv, 0.90)
                                 .with_stop_flag(Arc::clone(&self.stop_flag))
                                 .with_on_log(|m| self.log(m, &tag))
                                 .with_on_frame(|f| self.emit_frame(f, None));
                             insp.run_signin_check("满8局二次签到", 2)
                         };
-                        if s_rep2.opened {
+                        if s_rep_m2.opened {
                             record_signin(2, &mut pre_signin_done, &mut post_signin_done);
+                        }
+                    }
+
+                    if split_for_sign2 {
+                        let rem_after = if manual_max == 0 {
+                            0
+                        } else {
+                            manual_max.saturating_sub(*extra_farmed.lock().unwrap())
+                        };
+                        if manual_max == 0 || rem_after > 0 {
+                            let desc_m2 = if manual_max == 0 {
+                                "无限循环".to_string()
+                            } else {
+                                format!("剩余 {rem_after} 局")
+                            };
+                            self.log(
+                                &format!("🔄 二次签到完成，自动重返 1v1 房间继续挂机（{desc_m2}）..."),
+                                &tag,
+                            );
+                            if self.cfg.auto_enter_hall_create_room {
+                                self.set_state(
+                                    "ENTER_ROOM",
+                                    "二次签到完成 · 重新进厅建房续刷",
+                                    &srv.name,
+                                );
+                                if !self.navigate_to_arena_room(driver, &srv, &tag) {
+                                    retries += 1;
+                                    if self.cfg.watchdog_auto_heal
+                                        && retries <= self.cfg.max_watchdog_retries
+                                    {
+                                        continue;
+                                    }
+                                    self.set_state(
+                                        "ERROR",
+                                        "续刷建房失败",
+                                        "未能重新进入竞技等待房间",
+                                    );
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            let outcome_m2 = self.run_sniper_session(
+                                &resolved_adb,
+                                driver.serial.clone(),
+                                &srv,
+                                acc.as_ref(),
+                                rem_after,
+                                &tag,
+                                Arc::clone(&anon_done),
+                                Some(Arc::clone(&extra_farmed)),
+                            );
+                            if self.is_stopped() {
+                                return false;
+                            }
+                            if matches!(
+                                outcome_m2.as_str(),
+                                "CRASHED" | "DISCONNECTED" | "PAUSED"
+                            ) && self.cfg.watchdog_auto_heal
+                            {
+                                retries += 1;
+                                if retries <= self.cfg.max_watchdog_retries {
+                                    self.log(
+                                        &format!(
+                                            "🛡 续刷阶段捕获异常 ({outcome_m2})，正在第 {retries}/{} 次自动重拉...",
+                                            self.cfg.max_watchdog_retries
+                                        ),
+                                        &tag,
+                                    );
+                                    continue;
+                                }
+                                all_ok = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1531,17 +2031,20 @@ impl OrchestratorRunner {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_sniper_session(
         &self,
+        adb_path: &str,
         serial: String,
         srv: &ServerManifest,
         acc: Option<&ServerAccount>,
         target_matches: u32,
         tag: &str,
         anon_done: Arc<Mutex<u32>>,
+        extra_counter: Option<Arc<Mutex<u32>>>,
     ) -> String {
         let farm_cfg = AutoFarmConfig {
-            adb_path: self.cfg.adb_path.clone(),
+            adb_path: adb_path.to_string(),
             device_serial: serial.clone(),
             combat_mode: self.cfg.combat_mode.clone(),
             use_sniper_skill: self.cfg.use_sniper_skill,
@@ -1574,20 +2077,56 @@ impl OrchestratorRunner {
         let vault_c = Arc::clone(&self.vault);
         let shared_stats_c = Arc::clone(&self.shared_stats);
         let on_ledger_c = self.on_ledger_updated.clone();
+        let on_log_match = self.on_log.clone();
         let srv_id = srv.server_id.clone();
+        let srv_quota = srv.daily_match_quota;
+        let srv_drop = srv.drop_summary.clone();
+        let combat_mode_c = self.cfg.combat_mode.clone();
+        let tag_c = tag.to_string();
         let acc_c = acc.cloned();
 
         let on_match_done: MatchDoneCb = Arc::new(move |_| {
-            {
+            let sess_done = {
                 let mut g = shared_stats_c.lock().unwrap();
                 g.matches_completed += 1;
+                g.matches_completed
+            };
+            if let Some(ref ec) = extra_counter {
+                *ec.lock().unwrap() += 1;
             }
-            if let Some(ref ac) = acc_c {
-                let mut vg = vault_c.lock().unwrap();
-                vg.record_match_completed(&srv_id, &ac.username, 1, None);
-                let _ = vg.save();
+            let log_line = if let Some(ref ac) = acc_c {
+                let today_done = {
+                    let mut vg = vault_c.lock().unwrap();
+                    let d = vg.record_match_completed(&srv_id, &ac.username, 1, None);
+                    let _ = vg.save();
+                    d
+                };
+                if combat_mode_c == "ballistic_ai" {
+                    format!(
+                        "⚔ AI 对战已完成第 {sess_done} 局（{} 今日累计 {today_done} 局）",
+                        ac.display_label()
+                    )
+                } else {
+                    format!(
+                        "📒 账本已记录：{} 今日已完成 {today_done}/{srv_quota} 局 ({srv_drop})",
+                        ac.display_label()
+                    )
+                }
             } else {
                 *anon_done.lock().unwrap() += 1;
+                if combat_mode_c == "ballistic_ai" {
+                    format!("⚔ AI 对战已完成第 {sess_done} 局")
+                } else {
+                    format!("📒 本轮已完成 {sess_done}/{srv_quota} 局 ({srv_drop})")
+                }
+            };
+            if let Some(ref cb) = on_log_match {
+                let ts = Local::now().format("%H:%M:%S");
+                if tag_c.is_empty() {
+                    cb(&format!("[{ts}] {log_line}"));
+                } else {
+                    cb(&format!("[{ts}] [{tag_c}] {log_line}"));
+                }
             }
             if let Some(ref cb) = on_ledger_c {
                 cb();
@@ -1622,7 +2161,7 @@ impl OrchestratorRunner {
         });
 
         let mut farmer = SniperAutoFarmer::new(farm_cfg, self.debug_dir.clone())
-            .with_driver(AdbDriver::new(&self.cfg.adb_path, &serial))
+            .with_driver(AdbDriver::new(adb_path, &serial))
             .with_watchdog(
                 if self.cfg.watchdog_auto_heal {
                     srv.package_name.clone()
@@ -1640,7 +2179,6 @@ impl OrchestratorRunner {
             farmer = farmer.with_on_frame(Arc::clone(cb));
         }
 
-        let _ = tag;
         farmer.start();
         while farmer.is_running() {
             if self.is_stopped() {

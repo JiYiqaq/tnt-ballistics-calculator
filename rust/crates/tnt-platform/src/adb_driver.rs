@@ -829,6 +829,45 @@ impl AdbDriver {
         TcpStream::connect_timeout(&sock_addr, Duration::from_secs_f64(timeout_s)).is_ok()
     }
 
+    fn discover_ldplayer_ports(&mut self) -> Vec<String> {
+        let Some(adb) = self.ensure_adb_path() else {
+            return Vec::new();
+        };
+        let Some(ldconsole) = Path::new(&adb)
+            .parent()
+            .map(|p| p.join("ldconsole.exe"))
+            .filter(|p| p.is_file())
+        else {
+            return Vec::new();
+        };
+        let mut cmd = Command::new(&ldconsole);
+        cmd.arg("list2")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let Ok(out) = cmd.output() else {
+            return Vec::new();
+        };
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut ports = Vec::new();
+        for line in txt.lines() {
+            let cols: Vec<&str> = line.split(',').map(str::trim).collect();
+            if cols.len() >= 7 {
+                if let (Ok(idx), Ok(running_flag), Ok(pid)) = (
+                    cols[0].parse::<u32>(),
+                    cols[4].parse::<i32>(),
+                    cols[5].parse::<i32>(),
+                ) {
+                    if running_flag == 1 || pid > 0 {
+                        ports.push(format!("127.0.0.1:{}", 5555 + idx * 2));
+                    }
+                }
+            }
+        }
+        ports
+    }
+
     pub fn list_devices(&mut self, auto_connect: bool) -> Vec<AdbDevice> {
         let res = self.run(&["devices", "-l"], 6.0, true);
         let mut devs: Vec<AdbDevice> = if res.code == 0 {
@@ -846,16 +885,26 @@ impl AdbDriver {
             } else {
                 String::new()
             };
-            let mut connected_any = false;
+            let ld_ports = self.discover_ldplayer_ports();
+            let mut probe_ports: Vec<String> = Vec::new();
+            for p in &ld_ports {
+                if !probe_ports.contains(p) {
+                    probe_ports.push(p.clone());
+                }
+            }
             for &addr in COMMON_EMULATOR_ADB_PORTS {
-                if Self::is_tcp_endpoint_open(addr, 0.16) {
-                    let c = self.run(&["connect", addr], 1.8, true);
-                    let out_low = String::from_utf8_lossy(&c.stdout).to_lowercase();
-                    if c.code == 0 && (out_low.contains("connected") || out_low.contains("already"))
-                    {
-                        connected_any = true;
-                        break;
-                    }
+                let s = addr.to_string();
+                if !probe_ports.contains(&s) && Self::is_tcp_endpoint_open(addr, 0.16) {
+                    probe_ports.push(s);
+                }
+            }
+            let mut connected_any = false;
+            for addr in &probe_ports {
+                let c = self.run(&["connect", addr.as_str()], 1.8, true);
+                let out_low = String::from_utf8_lossy(&c.stdout).to_lowercase();
+                if c.code == 0 && (out_low.contains("connected") || out_low.contains("already")) {
+                    connected_any = true;
+                    break;
                 }
             }
             if connected_any {

@@ -713,7 +713,7 @@ pub fn cancel_region_picker(app: AppHandle) {
 #[tauri::command]
 pub fn list_emulator_instances(state: State<'_, AppState>) -> Vec<EmulatorInstanceDto> {
     let adb_path = state.config.lock().unwrap().farm_adb_path.clone();
-    let mut mgr = EmulatorManager::new("", &adb_path);
+    let mut mgr = EmulatorManager::new(&adb_path, "");
     mgr.list_instances()
         .into_iter()
         .map(|i| EmulatorInstanceDto {
@@ -757,7 +757,7 @@ pub fn scan_emulator_packages(
     emulator_index: u32,
 ) -> Result<Value, String> {
     let adb_path = state.config.lock().unwrap().farm_adb_path.clone();
-    let mut mgr = EmulatorManager::new("", &adb_path);
+    let mut mgr = EmulatorManager::new(&adb_path, "");
     let inst = mgr.get_instance(emulator_index);
     let mut drv = if let Some(ref i) = inst {
         mgr.bind_driver_for_instance(i)
@@ -775,6 +775,14 @@ pub fn scan_emulator_packages(
         .unwrap_or_else(|| format!("ldplayer:{emulator_index}"));
     let mut reg = state.registry.lock().unwrap();
     reg.record_scanned_packages(&key, &pkgs);
+    for srv in &mut reg.servers {
+        if pkgs.iter().any(|p| p == &srv.package_name) && srv.launcher_component.trim().is_empty() {
+            let comp = drv.resolve_launcher_component(&srv.package_name);
+            if !comp.is_empty() {
+                srv.launcher_component = comp;
+            }
+        }
+    }
     let _ = reg.save();
     let matched: Vec<String> = reg
         .installed_servers_for_instance(&key)
