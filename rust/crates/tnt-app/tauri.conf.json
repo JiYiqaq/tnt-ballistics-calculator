@@ -1,6 +1,6 @@
 {
   "productName": "TNT 弹道计算器",
-  "version": "2.17.2",
+  "version": "3.0.0",
   "identifier": "com.jiyiqaq.tnt-ballistics-rust",
   "build": {
     "frontendDist": "../../frontend"
@@ -10,7 +10,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "TNT 弹道计算器 · Pure Rust",
+        "title": "TNT 弹道计算器",
         "width": 1200,
         "height": 776,
         "minWidth": 980,

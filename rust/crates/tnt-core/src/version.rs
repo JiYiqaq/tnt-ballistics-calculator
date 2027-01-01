@@ -1,13 +1,13 @@
 //! Single source of truth for the pure-Rust TNT Ballistics Calculator version and metadata.
 
-/// Rust crate/application version (independent from Python `tnt_calc/version.py`).
+/// Application semantic version sourced from Cargo workspace `Cargo.toml`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Python baseline version that this Rust core maintains parity with.
+/// Historical Python parity baseline verified by offline golden tests (`rust/golden/`).
 pub const PYTHON_PARITY_BASELINE: &str = "2.17.2";
 
 /// User-facing display title.
-pub const APP_DISPLAY_NAME: &str = "TNT 弹道计算器 (Rust)";
+pub const APP_DISPLAY_NAME: &str = "TNT 弹道计算器";
 
-/// Isolated persistent user-data folder under `%LOCALAPPDATA%` so Rust never collides with Python.
+/// Persistent user-data folder under `%LOCALAPPDATA%` (kept stable across v0.x -> v3.x upgrades).
 pub const RUST_USER_DATA_DIR_NAME: &str = "TNTBallisticsCalculatorRust";

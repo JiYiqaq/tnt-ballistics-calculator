@@ -28,8 +28,9 @@ Thumbs.db
 .vscode/
 .agents/
 
-# Isolated pure-Rust migration workspace artifacts & local runtime data
+# Rust workspace build artifacts, local runtime DLLs & local dev data
 rust/target/
+rust/vendor/
 rust/dist/
 rust/release/
 rust/.local_data/

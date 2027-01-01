@@ -1,6 +1,6 @@
 //! Lightweight ONNX Runtime minimap terrain & overhead-ceiling semantic segmentation engine.
 //!
-//! Runs `tnt_calc/assets/tnt_minimap_seg.onnx` (`TNTMinimapSegNet`, 1.03M params, ~3.94 MB FP32)
+//! Runs `assets/tnt_minimap_seg.onnx` (`TNTMinimapSegNet`, 1.03M params, ~3.94 MB FP32)
 //! via dynamic `onnxruntime.dll` loading (`ort` `load-dynamic`), with pure-Rust preprocessing
 //! and seamless fallback to `None` whenever ONNX Runtime or the `.onnx` model is unavailable.
 
@@ -184,20 +184,20 @@ pub fn resolve_model_path() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     let app_dir = get_exe_dir();
     candidates.push(app_dir.join("assets").join("tnt_minimap_seg.onnx"));
-    candidates.push(app_dir.join("tnt_calc").join("assets").join("tnt_minimap_seg.onnx"));
     candidates.push(get_rust_user_data_dir().join("assets").join("tnt_minimap_seg.onnx"));
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("tnt_calc").join("assets").join("tnt_minimap_seg.onnx"));
         candidates.push(cwd.join("assets").join("tnt_minimap_seg.onnx"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("assets").join("tnt_minimap_seg.onnx"));
+        }
     }
     if let Some(root) = repo_root_fallback() {
-        candidates.push(root.join("tnt_calc").join("assets").join("tnt_minimap_seg.onnx"));
         candidates.push(root.join("assets").join("tnt_minimap_seg.onnx"));
     }
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Locate `onnxruntime.dll` for dynamic loading (`ORT_DYLIB_PATH`, exe dir, dev `.venv`).
+/// Locate `onnxruntime.dll` for dynamic loading (`ORT_DYLIB_PATH`, exe dir, `rust/vendor`).
 pub fn resolve_ort_dylib_path() -> Option<PathBuf> {
     if let Ok(env_val) = std::env::var("ORT_DYLIB_PATH") {
         let trimmed = env_val.trim();
@@ -214,25 +214,13 @@ pub fn resolve_ort_dylib_path() -> Option<PathBuf> {
     candidates.push(app_dir.join("lib").join("onnxruntime.dll"));
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("onnxruntime.dll"));
-        candidates.push(
-            cwd.join(".venv")
-                .join("Lib")
-                .join("site-packages")
-                .join("onnxruntime")
-                .join("capi")
-                .join("onnxruntime.dll"),
-        );
+        candidates.push(cwd.join("vendor").join("onnxruntime.dll"));
+        candidates.push(cwd.join("rust").join("vendor").join("onnxruntime.dll"));
     }
     if let Some(root) = repo_root_fallback() {
+        candidates.push(root.join("rust").join("vendor").join("onnxruntime.dll"));
+        candidates.push(root.join("vendor").join("onnxruntime.dll"));
         candidates.push(root.join("onnxruntime.dll"));
-        candidates.push(
-            root.join(".venv")
-                .join("Lib")
-                .join("site-packages")
-                .join("onnxruntime")
-                .join("capi")
-                .join("onnxruntime.dll"),
-        );
     }
     candidates.into_iter().find(|p| p.is_file())
 }
