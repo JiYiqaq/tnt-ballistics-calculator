@@ -24,13 +24,16 @@ use crate::hud_battle::{
 };
 use crate::memory::{
     compute_minimap_fingerprint, evaluate_previous_shot, measure_solid_ratio_at_norm,
-    minimap_point_to_norm, plan_flight_escape, read_enemy_hp_ratio_with_source, BattleMemoryStore,
-    BlockedAngleBand, FlightEscapePlan, IndestructibleZone, MatchMemory, ShotOutcomeSnapshot,
+    minimap_point_to_norm, plan_flight_escape_with_modes, read_enemy_hp_ratio_with_source,
+    BattleMemoryStore, BlockedAngleBand, FlightEscapePlan, FlightTakeoffMode, IndestructibleZone,
+    MatchMemory, ShotOutcomeSnapshot,
 };
 use crate::planner::{
-    best_range_angle_in_sector, estimate_slope_reposition_direction, is_direction_walk_safe,
-    plan_ballistic_turn, plan_reverse_ballistic_turn, resolve_allowed_angle_bounds,
-    resolve_forward_angle_bounds, BallisticShotPlan, BallisticTurnConfig, PlanOptions,
+    best_range_angle_in_sector, estimate_slope_reposition_direction, has_thick_ground_under_self,
+    is_direction_walk_safe, is_forward_sector_past_vertical, plan_ballistic_turn,
+    plan_over_vertical_wind_shot, plan_reverse_ballistic_turn, resolve_allowed_angle_bounds,
+    resolve_forward_angle_bounds, resolve_raw_sector_bounds, resolve_reverse_world_angle_bounds,
+    BallisticShotPlan, BallisticTurnConfig, PlanOptions,
 };
 use crate::power_bar::{
     estimate_power_bar_state, estimate_power_bar_state_ex, PowerChargeCalibrator,
@@ -316,13 +319,28 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         if cur_plan.is_some_and(|p| !p.is_dig_shot) {
             return 0.0;
         }
-        let (a_lo, a_hi) = resolve_allowed_angle_bounds(dial, self.observed_weapon_span_deg);
-        let hypo_dial = AngleDialState {
-            facing: dial.facing.clone(),
-            angle_deg: dial.angle_deg,
-            sector_min_deg: Some((a_lo - 30).max(-36) as f64),
-            sector_max_deg: Some((a_hi + 30).min(86) as f64),
-            confidence: 1.0,
+        let sector_past_90 = is_forward_sector_past_vertical(dial, self.observed_weapon_span_deg);
+        let (a_lo, a_hi) = if sector_past_90 {
+            resolve_raw_sector_bounds(dial, self.observed_weapon_span_deg).unwrap_or((95, 125))
+        } else {
+            resolve_allowed_angle_bounds(dial, self.observed_weapon_span_deg)
+        };
+        let hypo_dial = if sector_past_90 {
+            AngleDialState {
+                facing: dial.facing.clone(),
+                angle_deg: Some(55.0),
+                sector_min_deg: Some(20.0),
+                sector_max_deg: Some(85.0),
+                confidence: 1.0,
+            }
+        } else {
+            AngleDialState {
+                facing: dial.facing.clone(),
+                angle_deg: dial.angle_deg,
+                sector_min_deg: Some((a_lo - 30).max(-36) as f64),
+                sector_max_deg: Some((a_hi + 30).min(86) as f64),
+                confidence: 1.0,
+            }
         };
         let opts = PlanOptions {
             det: Some(det),
@@ -358,12 +376,15 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 || major_thinning
             {
                 if hypo_plan.target_angle_deg > a_hi {
-                    return (hypo_plan.target_angle_deg - a_hi) as f64;
+                    return (hypo_plan.target_angle_deg - a_hi).min(30) as f64;
                 }
                 if hypo_plan.target_angle_deg < a_lo {
-                    return (hypo_plan.target_angle_deg - a_lo) as f64;
+                    return (hypo_plan.target_angle_deg - a_lo).max(-30) as f64;
                 }
             }
+        }
+        if sector_past_90 {
+            return (70 - a_lo).clamp(-30, -14) as f64;
         }
         if cur_plan.is_none() {
             if let Some((phys_ang, _)) = best_range_angle_in_sector(
@@ -445,6 +466,8 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             }
         }
 
+        let sector_past_90_init =
+            is_forward_sector_past_vertical(&dial, self.observed_weapon_span_deg);
         let cur_slope_hint = if let Some(s_min) = dial.sector_min_deg.filter(|&v| v >= 50.0) {
             Some(s_min - 42.0)
         } else {
@@ -453,15 +476,27 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 .map(|s_max| s_max - 52.0)
         };
 
-        let Some(mut walk_dir) =
-            estimate_slope_reposition_direction(&det, req_facing_sign, need_delta, cur_slope_hint)
-        else {
+        let mut walk_dir_opt =
+            estimate_slope_reposition_direction(&det, req_facing_sign, need_delta, cur_slope_hint);
+        if walk_dir_opt.is_none() && sector_past_90_init {
+            // When stuck past 90° on a steep slope, try any cliff-safe direction (prefer downhill/away first).
+            let cand_dirs = if req_facing_sign < 0 {
+                ["right", "left"]
+            } else {
+                ["left", "right"]
+            };
+            walk_dir_opt = cand_dirs
+                .into_iter()
+                .find(|&d| is_direction_walk_safe(&det, d));
+        }
+        let Some(mut walk_dir) = walk_dir_opt else {
             return (frame, det, dial, plan, dx, dy, wind_eff, None);
         };
 
         let mut moved_dir: Option<String> = None;
         let mut reversed_once = false;
         let mut reversing_this_step = false;
+        let mut reverse_boost_scale = 1.35f64;
         let mut max_steps = if plan
             .as_ref()
             .is_some_and(|p| p.obstruction.ceiling_blocked || p.obstruction.out_of_bounds)
@@ -482,7 +517,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 (self.cfg.slope_walk_ms as f64 * 0.85) as i32
             };
             if reversing_this_step {
-                base_ms = (self.cfg.slope_walk_ms as f64 * 1.35).round() as i32;
+                base_ms = (self.cfg.slope_walk_ms as f64 * reverse_boost_scale).round() as i32;
                 reversing_this_step = false;
             }
             let hold_ms = base_ms.clamp(180, 520);
@@ -492,7 +527,11 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 BTN_FACE_LEFT
             };
             let dir_cn = if walk_dir == "right" { "右▶" } else { "左◀" };
-            let (old_lo, old_hi) = resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg);
+            let (old_lo, old_hi) = resolve_raw_sector_bounds(&dial, self.observed_weapon_span_deg)
+                .unwrap_or_else(|| {
+                    resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg)
+                });
+            let old_self_xy = det.self_dot.as_ref().map(|s| (s.x, s.y));
             self.set_state(
                 "BALLISTIC_SLOPE",
                 &format!("斜坡走位破角 ({dir_cn} {hold_ms}ms)"),
@@ -567,7 +606,10 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 angle_bounds_override: None,
             };
             plan = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts);
-            let (new_lo, new_hi) = resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg);
+            let (new_lo, new_hi) = resolve_raw_sector_bounds(&dial, self.observed_weapon_span_deg)
+                .unwrap_or_else(|| {
+                    resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg)
+                });
             self.log(&format!(
                 "📐 斜坡走位后武器允许角度更新为 [{new_lo}°..{new_hi}°] (距={dx:.1}, 高={dy:+.1})"
             ));
@@ -588,11 +630,16 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             } else {
                 (old_lo - new_lo) as f64
             };
+            let moved_px = match (old_self_xy, det.self_dot.as_ref()) {
+                (Some((ox, oy)), Some(ns)) => (ns.x - ox).hypot(ns.y - oy),
+                _ => 99.0,
+            };
             if gained < 2.0 {
                 let alt_dir = if walk_dir == "left" { "right" } else { "left" };
+                let stalled_or_worsened = gained <= -1.5 || (gained < 1.5 && (moved_px < 2.5 || plan.is_none()));
                 if step_idx == 0
                     && !reversed_once
-                    && gained <= -1.5
+                    && stalled_or_worsened
                     && is_direction_walk_safe(&det, alt_dir)
                 {
                     let stam_ok = read_inworld_stamina_ratio(&frame, self.last_self_hp_bar.as_ref())
@@ -600,11 +647,17 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     if stam_ok {
                         reversed_once = true;
                         reversing_this_step = true;
+                        reverse_boost_scale = if gained <= -1.5 { 1.35 } else { 1.05 };
                         walk_dir = alt_dir;
                         max_steps = (max_steps + 1).min(3);
                         let alt_cn = if alt_dir == "right" { "右▶" } else { "左◀" };
+                        let reason_s = if gained <= -1.5 {
+                            "角度向反方向恶化"
+                        } else {
+                            "撞墙/原地无改善"
+                        };
                         self.log(&format!(
-                            "🔄 实测走位后角度向反方向恶化 [{old_lo}°..{old_hi}°] → [{new_lo}°..{new_hi}°]，自动调头向{alt_cn}纠偏..."
+                            "🔄 实测走位后{reason_s} [{old_lo}°..{old_hi}°] → [{new_lo}°..{new_hi}°]，自动调头向{alt_cn}试探脱困..."
                         ));
                         step_idx += 1;
                         continue;
@@ -618,12 +671,15 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         (frame, det, dial, plan, dx, dy, wind_eff, moved_dir)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn activate_burst_props_and_ultimate(
         &mut self,
         mut frame: RgbFrame,
         plan: &BallisticShotPlan,
         walked_this_turn: bool,
         max_prop_budget_s: Option<f64>,
+        allow_ultimate: bool,
+        allow_props: bool,
     ) -> (RgbFrame, Vec<String>, bool) {
         let mut props_used: Vec<String> = Vec::new();
         let mut ult_used = false;
@@ -632,7 +688,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
 
         // 1. Ultimate check
         let mut holding_ult_for_obstacle = false;
-        if self.cfg.use_ultimate {
+        if self.cfg.use_ultimate && allow_ultimate {
             let (ult_ready, glow) = detect_ultimate_ready(&frame);
             if ult_ready {
                 if !path_blocked || self.cfg.ult_pierces_terrain {
@@ -674,7 +730,10 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             }
         };
 
-        if (self.cfg.use_all_in_props || holding_ult_for_obstacle) && !plan.indestructible_blocked {
+        if allow_props
+            && (self.cfg.use_all_in_props || holding_ult_for_obstacle)
+            && !plan.indestructible_blocked
+        {
             let is_thick_dig = path_blocked
                 && (holding_ult_for_obstacle
                     || plan.obstacle_thickness_units >= self.cfg.thick_obstacle_units);
@@ -948,6 +1007,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         mut frame: RgbFrame,
         det: &FrameDetection,
         mut dial: AngleDialState,
+        alt_facing_dial: Option<&AngleDialState>,
         plan: Option<&BallisticShotPlan>,
         dx: f64,
         dy: f64,
@@ -971,6 +1031,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         if self.cfg.use_ultimate
             && self.cfg.ult_pierces_terrain
             && detect_ultimate_ready(&frame).0
+            && !is_forward_sector_past_vertical(&dial, self.observed_weapon_span_deg)
         {
             return None;
         }
@@ -982,10 +1043,12 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             }
         }
 
+        let sector_trapped_backward =
+            is_forward_sector_past_vertical(&dial, self.observed_weapon_span_deg);
         let trapped_indestr = plan.is_some_and(|p| p.indestructible_blocked);
         let trapped_roof = plan
             .is_some_and(|p| p.obstruction.ceiling_blocked || p.obstruction.out_of_bounds);
-        let trapped_unreachable = plan.is_none();
+        let trapped_unreachable = plan.is_none() || sector_trapped_backward;
         let trapped_deep_pit = plan
             .is_some_and(|p| p.is_dig_shot && dy >= 4.2 && p.obstacle_thickness_units >= 2.2);
         let trapped_thick_mountain =
@@ -1003,25 +1066,90 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             return None;
         }
 
-        let (a_lo, a_hi) = resolve_forward_angle_bounds(&dial, self.observed_weapon_span_deg)
+        // Build physically achievable takeoff modes directly from observed dial sectors.
+        // Crucially, a `> 90°` steep-slope sector (e.g. facing left `[104°..135°]`) launches
+        // BEHIND the character (`flight_dir = +1 right`, `dial = 180 - world_angle ∈ [105°..135°]`),
+        // instead of trying to servo the dial to an unreachable forward `[45°..75°]` angle.
+        let obs_span = self.observed_weapon_span_deg;
+        let mut takeoff_modes: Vec<FlightTakeoffMode> = Vec::new();
+        let push_dial_modes = |d: &AngleDialState,
+                               fallback_sign: i32,
+                               modes: &mut Vec<FlightTakeoffMode>| {
+            let char_sign = match d.facing.as_deref() {
+                Some("right") => 1,
+                Some("left") => -1,
+                _ => fallback_sign,
+            };
+            if let Some((f_lo, f_hi)) = resolve_forward_angle_bounds(d, obs_span) {
+                if f_hi >= 15 {
+                    modes.push(FlightTakeoffMode {
+                        char_facing_sign: char_sign,
+                        flight_dir_sign: char_sign,
+                        world_angle_lo: f_lo.max(15),
+                        world_angle_hi: f_hi.min(86),
+                        use_reverse_takeoff: false,
+                    });
+                }
+            }
+            if let Some((r_lo, r_hi)) = resolve_reverse_world_angle_bounds(d, obs_span) {
+                if r_hi >= 15 {
+                    modes.push(FlightTakeoffMode {
+                        char_facing_sign: char_sign,
+                        flight_dir_sign: -char_sign,
+                        world_angle_lo: r_lo.max(15),
+                        world_angle_hi: r_hi.min(86),
+                        use_reverse_takeoff: true,
+                    });
+                }
+            }
+        };
+
+        let cur_char_sign = match dial.facing.as_deref() {
+            Some("right") => 1,
+            Some("left") => -1,
+            _ => req_facing_sign,
+        };
+        push_dial_modes(&dial, cur_char_sign, &mut takeoff_modes);
+
+        if let Some(alt_d) = alt_facing_dial {
+            let alt_sign = match alt_d.facing.as_deref() {
+                Some("right") => 1,
+                Some("left") => -1,
+                _ => -cur_char_sign,
+            };
+            if alt_sign != cur_char_sign {
+                push_dial_modes(alt_d, alt_sign, &mut takeoff_modes);
+            }
+        } else if !sector_trapped_backward {
+            // Flat/moderate slope without cached opposite-facing dial: allow symmetric opposite takeoff.
+            if let Some((f_lo, f_hi)) = resolve_forward_angle_bounds(&dial, obs_span) {
+                if f_hi >= 15 {
+                    takeoff_modes.push(FlightTakeoffMode {
+                        char_facing_sign: -cur_char_sign,
+                        flight_dir_sign: -cur_char_sign,
+                        world_angle_lo: f_lo.max(15),
+                        world_angle_hi: f_hi.min(86),
+                        use_reverse_takeoff: false,
+                    });
+                }
+            }
+        }
+
+        if takeoff_modes.is_empty() {
+            return None;
+        }
+
+        let span_est = obs_span
             .or_else(|| {
-                // If steep slope pushed the entire forward sector past 90° (e.g. [101°..130°]),
-                // mirror to equivalent launch angles so Flight Escape can still jump out of the pit.
-                crate::planner::resolve_reverse_world_angle_bounds(
-                    &dial,
-                    self.observed_weapon_span_deg,
-                )
-            })?;
-        let span_est = self
-            .observed_weapon_span_deg
-            .unwrap_or(((a_hi - a_lo) as f64).max(20.0))
+                resolve_raw_sector_bounds(&dial, None).map(|(lo, hi)| (hi - lo).max(20) as f64)
+            })
+            .unwrap_or(30.0)
             .clamp(16.0, 48.0);
 
         let cur_thick = plan.map_or(4.5, |p| p.obstacle_thickness_units);
         let params = self.params;
         let trident_max_dx = self.cfg.trident_max_dx;
         let tactic_style = self.cfg.tactic_style.clone();
-        let obs_span = self.observed_weapon_span_deg;
         let thick_u = self.cfg.thick_obstacle_units;
 
         let eval_land = |det_land: &FrameDetection,
@@ -1073,6 +1201,10 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             {
                 return (false, 18.0, Some(p_next.target_angle_deg));
             }
+            if sector_trapped_backward && p_next.obstacle_thickness_units <= 3.2 {
+                let q = 16.0 + (3.2 - p_next.obstacle_thickness_units) * 2.5;
+                return (false, q, Some(p_next.target_angle_deg));
+            }
             (false, 4.0, Some(p_next.target_angle_deg))
         };
 
@@ -1093,23 +1225,35 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             }
         }
 
-        let fplan = plan_flight_escape(
+        let min_flight_score = if sector_trapped_backward { 18.0 } else { 22.0 };
+        let fplan = plan_flight_escape_with_modes(
             det,
             wind_eff,
-            a_lo,
-            a_hi,
+            &takeoff_modes,
             req_facing_sign,
             &self.params,
             indestructible_zones,
             Some(&eval_land),
-            22.0,
+            min_flight_score,
             trapped_deep_pit,
             trapped_deep_pit || trapped_indestr || trapped_roof || trapped_unreachable,
+            sector_trapped_backward,
             failed_flights,
         )?;
 
-        if dial.facing.as_deref().is_some_and(|f| f != fplan.target_facing) {
-            let btn_turn = if fplan.target_facing == "right" {
+        let want_char_facing = if fplan.char_facing.is_empty() {
+            fplan.target_facing.as_str()
+        } else {
+            fplan.char_facing.as_str()
+        };
+        let want_dial_deg = if fplan.target_dial_deg != 0 {
+            fplan.target_dial_deg
+        } else {
+            fplan.target_angle_deg
+        };
+
+        if dial.facing.as_deref().is_some_and(|f| f != want_char_facing) {
+            let btn_turn = if want_char_facing == "right" {
                 BTN_FACE_RIGHT
             } else {
                 BTN_FACE_LEFT
@@ -1127,13 +1271,13 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     frame = f_t;
                     dial = read_angle_dial_state(&frame);
                     if dial.facing.is_none()
-                        || dial.facing.as_deref() == Some(fplan.target_facing.as_str())
+                        || dial.facing.as_deref() == Some(want_char_facing)
                     {
                         break;
                     }
                 }
             }
-            if dial.facing.as_deref().is_some_and(|f| f != fplan.target_facing) {
+            if dial.facing.as_deref().is_some_and(|f| f != want_char_facing) {
                 return None;
             }
         }
@@ -1141,34 +1285,42 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         if self.is_stopped() {
             return None;
         }
-        let (f_servo, final_ang) =
-            self.servo_angle_closed_loop(frame, fplan.target_angle_deg, None);
+        let (f_servo, final_dial) =
+            self.servo_angle_closed_loop(frame, want_dial_deg, None);
         frame = f_servo;
         if self.is_stopped() {
             return None;
         }
-        if let Some(fa) = final_ang {
-            if (fa - fplan.target_angle_deg as f64).abs() > 6.0 {
+        if let Some(fd) = final_dial {
+            if (fd - want_dial_deg as f64).abs() > 6.0 {
                 self.log(&format!(
-                    "⚠ 飞行起飞角实测受限在 {fa:.1}°（偏离安全落点角 {}°），取消起飞防坠崖",
-                    fplan.target_angle_deg
+                    "⚠ 飞行起飞盘角实测受限在 {fd:.1}°（偏离安全落点盘角 {want_dial_deg}°），取消起飞防坠崖"
                 ));
                 return None;
             }
         }
+        let final_world_ang = final_dial.map(|fd| {
+            if fplan.use_reverse_takeoff {
+                round_n(180.0 - fd, 2)
+            } else {
+                fd
+            }
+        });
 
         let tap_gap = (self.cfg.step_delay_s * 0.8).clamp(0.02, 0.18);
+        let fly_ang_disp = if fplan.use_reverse_takeoff {
+            format!("反身盘{want_dial_deg}°→{}°", fplan.target_angle_deg)
+        } else {
+            format!("{}°", fplan.target_angle_deg)
+        };
         self.set_state(
             "BALLISTIC_FLIGHT",
-            &format!(
-                "✈ 飞行安全换位 ({}° / {:.1}力)",
-                fplan.target_angle_deg, fplan.target_force
-            ),
+            &format!("✈ 飞行安全换位 ({fly_ang_disp} / {:.1}力)", fplan.target_force),
             &format!("{}（飞行不受风力影响，飞后自动结束回合）", fplan.reason),
         );
         self.log(&format!(
-            "✈ 检测到卡位/不可破坏障碍，激活【飞行】技能安全换位：{} {}° / {:.1}力（{}）",
-            fplan.target_facing, fplan.target_angle_deg, fplan.target_force, fplan.reason
+            "✈ 检测到卡位/不可破坏障碍，激活【飞行】技能安全换位：面朝{want_char_facing} 飞向{} {fly_ang_disp} / {:.1}力（{}）",
+            fplan.target_facing, fplan.target_force, fplan.reason
         ));
         self.driver
             .tap_norm(BTN_FLIGHT_SKILL.0, BTN_FLIGHT_SKILL.1);
@@ -1194,13 +1346,13 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         let mut actual_mark: Option<f64> = None;
         if self.sleep_check((self.cfg.step_delay_s * 1.4).max(0.32)) {
             if let Some(f_after) = self.grab(None) {
-                let (_, pm) = estimate_power_bar_state(&f_after);
-                actual_mark = pm;
+                let (_, pm_raw, anchored) = estimate_power_bar_state_ex(&f_after);
+                actual_mark = if anchored { pm_raw } else { None };
                 self.calibrator
                     .observe_actual_force(fplan.target_force, hold_ms, actual_mark, pre_mark);
             }
         }
-        Some((frame, fplan, final_ang, hold_ms, pre_mark, actual_mark))
+        Some((frame, fplan, final_world_ang, hold_ms, pre_mark, actual_mark))
     }
 
     fn is_self_dot_in_viewport(det: &FrameDetection) -> bool {
@@ -1358,7 +1510,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         det
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn probe_reverse_facing_if_beneficial(
         &mut self,
         mut frame: RgbFrame,
@@ -1372,18 +1524,24 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         req_facing: &str,
         indestructible_zones: &[IndestructibleZone],
         blocked_angle_bands: &[BlockedAngleBand],
-    ) -> (RgbFrame, AngleDialState, Option<BallisticShotPlan>) {
+    ) -> (
+        RgbFrame,
+        AngleDialState,
+        Option<BallisticShotPlan>,
+        Option<AngleDialState>,
+    ) {
         if front_plan
             .as_ref()
             .is_some_and(|p| !p.is_dig_shot && !p.indestructible_blocked)
         {
-            return (frame, dial, front_plan);
+            return (frame, dial, front_plan, None);
         }
         if self.cfg.use_ultimate
             && self.cfg.ult_pierces_terrain
             && detect_ultimate_ready(&frame).0
+            && !is_forward_sector_past_vertical(&dial, self.observed_weapon_span_deg)
         {
-            return (frame, dial, front_plan);
+            return (frame, dial, front_plan, None);
         }
 
         let should_probe = front_plan.is_none()
@@ -1393,7 +1551,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             || dial.sector_max_deg.is_some_and(|v| v <= 54.0)
             || dial.sector_min_deg.is_some_and(|v| v <= 18.0);
         if !should_probe {
-            return (frame, dial, front_plan);
+            return (frame, dial, front_plan, None);
         }
 
         let back_facing = if req_facing == "right" { "left" } else { "right" };
@@ -1412,7 +1570,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         let mut dial_back = dial.clone();
         for turn_try in 0..2 {
             if self.is_stopped() {
-                return (frame, dial, front_plan);
+                return (frame, dial, front_plan, None);
             }
             let nudge_ms = (self.cfg.turn_nudge_ms + turn_try * 30).max(55);
             self.set_state(
@@ -1422,7 +1580,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             );
             self.driver.touch_hold_norm(btn_back.0, btn_back.1, nudge_ms);
             if !self.sleep_check((self.cfg.step_delay_s * 0.85).max(0.16)) {
-                return (frame, dial, front_plan);
+                return (frame, dial, front_plan, None);
             }
             if let Some(f_b) = self.grab(None) {
                 frame = f_b;
@@ -1432,6 +1590,8 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 }
             }
         }
+        let observed_back_dial = (dial_back.facing.as_deref() == Some(back_facing))
+            .then(|| dial_back.clone());
 
         let mut rev_plan: Option<BallisticShotPlan> = None;
         if dial_back.facing.as_deref() == Some(back_facing) {
@@ -1494,7 +1654,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     rp.target_force,
                     rp.tier_tag
                 ));
-                return (frame, dial_back, Some(rp));
+                return (frame, dial_back, Some(rp), None);
             }
         }
 
@@ -1527,14 +1687,14 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             if !flipped_back && last_df.facing.as_deref() == Some(back_facing) {
                 if let Some(rp) = rev_plan {
                     self.log("⚠ 反身试探后回转正向受阻，改为沿用有效反身倒挂弹道避免打反");
-                    return (frame, last_df, Some(rp));
+                    return (frame, last_df, Some(rp), None);
                 }
                 self.log("⚠ 反身试探后回转正向未生效，同步真实角度盘朝向防止调角失控");
                 dial = last_df;
             }
         }
 
-        (frame, dial, front_plan)
+        (frame, dial, front_plan, observed_back_dial)
     }
 
     /// Execute one complete ballistic turn from turn-start frame to calibrated fire + post-shot feedback.
@@ -1778,7 +1938,9 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         }
 
         let mut plan: Option<BallisticShotPlan> = None;
+        let mut alt_facing_dial: Option<AngleDialState> = None;
         if dial.facing.as_deref().is_some_and(|f| f != req_facing) {
+            alt_facing_dial = Some(dial.clone());
             // Scenario A: back-facing >90° already yields clean reverse shot
             if dial.sector_max_deg.is_some_and(|v| v >= 92.5) {
                 let opts = PlanOptions {
@@ -1909,7 +2071,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             plan = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts);
 
             // Scenario B: probe reverse facing once
-            let (f_p, d_p, p_p) = self.probe_reverse_facing_if_beneficial(
+            let (f_p, d_p, p_p, obs_back_dial) = self.probe_reverse_facing_if_beneficial(
                 frame,
                 &det,
                 dial,
@@ -1925,6 +2087,9 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             frame = f_p;
             dial = d_p;
             plan = p_p;
+            if let Some(bd) = obs_back_dial {
+                alt_facing_dial = Some(bd);
+            }
         }
 
         // 2b. Slope walk repositioning
@@ -1952,8 +2117,11 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             dy = dy_s;
             wind_eff = we_s;
             moved_dir = md;
+            if moved_dir.is_some() {
+                alt_facing_dial = None;
+            }
             if moved_dir.is_some() && plan.is_none() {
-                let (f_p, d_p, p_p) = self.probe_reverse_facing_if_beneficial(
+                let (f_p, d_p, p_p, obs_back_dial) = self.probe_reverse_facing_if_beneficial(
                     frame,
                     &det,
                     dial,
@@ -1969,6 +2137,9 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 frame = f_p;
                 dial = d_p;
                 plan = p_p;
+                if let Some(bd) = obs_back_dial {
+                    alt_facing_dial = Some(bd);
+                }
             }
         }
         rep.repositioned_dir = moved_dir.clone();
@@ -1986,6 +2157,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     frame.clone(),
                     &det,
                     dial.clone(),
+                    alt_facing_dial.as_ref(),
                     plan.as_ref(),
                     dx,
                     dy,
@@ -2041,7 +2213,10 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     "flight_used": true,
                     "flight_plan": {
                         "target_facing": fplan.target_facing,
+                        "char_facing": fplan.char_facing,
                         "target_angle_deg": fplan.target_angle_deg,
+                        "target_dial_deg": fplan.target_dial_deg,
+                        "use_reverse_takeoff": fplan.use_reverse_takeoff,
                         "target_force": fplan.target_force,
                         "land_xy_norm": [fplan.land_xy_norm.0, fplan.land_xy_norm.1],
                         "unlocks_clean_attack": fplan.unlocks_clean_attack,
@@ -2054,6 +2229,73 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     "fired": true,
                 });
                 return rep;
+            }
+        }
+
+        // 2c-b. Steep-slope past-90° rescue: if forward angles are physically unreachable
+        // (entire dial sector > 88.5°, e.g. [104°..135°]), first check strong-tailwind blowback;
+        // otherwise never fabricate a fake 86°/98.5-force shot or waste Ultimate/props!
+        let mut suppress_ultimate = false;
+        let mut suppress_props = false;
+        let sector_past_90 = is_forward_sector_past_vertical(&dial, self.observed_weapon_span_deg);
+        if plan.is_none() && sector_past_90 {
+            let wind_opts = PlanOptions {
+                det: Some(&det),
+                trident_max_dx: 0.0,
+                tactic_style: &self.cfg.tactic_style,
+                known_weapon_span_deg: self.observed_weapon_span_deg,
+                thick_obstacle_units: self.cfg.thick_obstacle_units,
+                indestructible_zones: &active_indestr,
+                blocked_angle_bands: &active_bands,
+                facing_sign: Some(req_facing_sign),
+                angle_bounds_override: None,
+            };
+            if let Some(w_plan) =
+                plan_over_vertical_wind_shot(dx, dy, wind_eff, &dial, &self.params, &wind_opts)
+            {
+                self.log(&format!(
+                    "🌬 陡坡全扇区超 90° 但顺风 +{wind_eff:.1} 可回旋命中！采用真实盘角 {}° / {:.1}力（{}）",
+                    w_plan.target_angle_deg, w_plan.target_force, w_plan.tier_tag
+                ));
+                plan = Some(w_plan);
+            } else {
+                let (raw_lo, _) = resolve_raw_sector_bounds(&dial, self.observed_weapon_span_deg)
+                    .unwrap_or((104, 135));
+                let thick_floor = has_thick_ground_under_self(&det);
+                let (safe_force, safe_tag) = if thick_floor {
+                    (12.0, "陡坡低力修坡")
+                } else {
+                    (28.0, "陡坡受限保底")
+                };
+                suppress_ultimate = true;
+                suppress_props = true;
+                self.log(&format!(
+                    "⛏ 陡坡全扇区超 90°（下限 {raw_lo}°）且走位/飞行未解困，禁止编造假 86° 盲轰与空放大招，改用 {raw_lo}° / {safe_force:.1}力 平A（{safe_tag}）"
+                ));
+                let fb_sol = ShotSolution {
+                    label: safe_tag.to_string(),
+                    angle_deg: raw_lo as f64,
+                    force: safe_force,
+                    flight_time: 1.4,
+                    apex_y: 1.2,
+                    impact_angle_deg: 70.0,
+                    wind_drift_per_05: 0.05,
+                    force_sensitivity: 0.1,
+                    branch: ShotBranch::Descending,
+                    tag: safe_tag.to_string(),
+                };
+                plan = Some(BallisticShotPlan {
+                    target_angle_deg: raw_lo,
+                    target_force: safe_force,
+                    solution: fb_sol,
+                    obstruction: ObstructionResult::default(),
+                    use_trident: false,
+                    is_dig_shot: false,
+                    tier_tag: safe_tag.to_string(),
+                    obstacle_thickness_units: 0.0,
+                    indestructible_blocked: false,
+                    use_reverse_facing: false,
+                });
             }
         }
 
@@ -2312,8 +2554,15 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         rep.achieved_angle_deg = final_ang;
 
         let mut fire_force = plan.target_force;
+        let is_planned_slope_dig =
+            plan.tier_tag == "陡坡低力修坡" || plan.tier_tag == "陡坡受限保底";
+        let is_planned_wind_curve =
+            plan.tier_tag == "顺风回旋高抛" || plan.tier_tag == "顺风回旋破障";
         if let Some(fa) = final_ang {
-            if (fa - plan.target_angle_deg as f64).abs() >= 0.8 && (fa > 2.0 || dy < -0.08) {
+            if !is_planned_slope_dig
+                && (fa - plan.target_angle_deg as f64).abs() >= 0.8
+                && (fa > 2.0 || dy < -0.08)
+            {
                 if let Some(re_sol) = solve_force_for_angle(
                     dx,
                     dy,
@@ -2388,19 +2637,74 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                             }
                         }
                     }
-                } else if fa <= 88.5 {
-                    // Clamped barrel angle exceeds 99 force for exact landing; solve closest-landing
-                    // force strictly for the actual achieved angle rather than firing stale angle's force.
-                    let fa_i = fa.round() as i32;
-                    if let Some((_, best_f)) =
-                        best_range_angle_in_sector(dx, dy, wind_eff, fa_i, fa_i, &self.params, 98.5)
-                    {
-                        fire_force = round_n(best_f, 1);
-                        rep.planned_force = Some(fire_force);
+                } else {
+                    if (fa - plan.target_angle_deg as f64).abs() >= 8.0 {
+                        suppress_ultimate = true;
                         self.log(&format!(
-                            "📐 实测角 {fa:.1}° 超出满力直达，按实际角度重算最接近落点力度 {fire_force:.1}"
+                            "🛡 实测调角受限在 {fa:.1}°（偏离计划 {}° 且无有效命中解），强制保留满怒必杀避免空大",
+                            plan.target_angle_deg
                         ));
                     }
+                    if fa <= 88.5 {
+                        // Clamped barrel angle exceeds 99 force for exact landing; solve closest-landing
+                        // force strictly for the actual achieved angle rather than firing stale angle's force.
+                        let fa_i = fa.round() as i32;
+                        if let Some((_, best_f)) = best_range_angle_in_sector(
+                            dx,
+                            dy,
+                            wind_eff,
+                            fa_i,
+                            fa_i,
+                            &self.params,
+                            98.5,
+                        ) {
+                            fire_force = round_n(best_f, 1);
+                            rep.planned_force = Some(fire_force);
+                            self.log(&format!(
+                                "📐 实测角 {fa:.1}° 超出满力直达，按实际角度重算最接近落点力度 {fire_force:.1}"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Hard safety guardrail: never fire full-power blind shots or burn Ultimate/props
+            // backward past 90° unless an exact tailwind blowback solution was verified.
+            if !plan.use_reverse_facing
+                && fa > 90.5
+                && !is_planned_slope_dig
+                && !is_planned_wind_curve
+            {
+                let wind_hit_ok = wind_eff >= 3.5
+                    && solve_force_for_angle(
+                        dx,
+                        dy,
+                        wind_eff,
+                        fa.round(),
+                        &self.params,
+                        99.0,
+                        false,
+                        None,
+                    )
+                    .is_some();
+                if !wind_hit_ok {
+                    suppress_ultimate = true;
+                    suppress_props = true;
+                    let safe_f = if has_thick_ground_under_self(&det) {
+                        12.0
+                    } else {
+                        28.0
+                    };
+                    fire_force = safe_f;
+                    rep.planned_force = Some(fire_force);
+                    plan.tier_tag = if safe_f <= 15.0 {
+                        "陡坡低力修坡".to_string()
+                    } else {
+                        "陡坡受限保底".to_string()
+                    };
+                    self.log(&format!(
+                        "⚠ 实测角度锁死在 {fa:.1}°（>90° 朝向背后且无风吹回旋解），拦截满力盲轰与大招，改为 {safe_f:.1}力 平A修坡"
+                    ));
                 }
             }
         }
@@ -2414,6 +2718,8 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             &plan,
             moved_dir.is_some(),
             Some(rem_prop_budget_s),
+            !suppress_ultimate,
+            !suppress_props,
         );
         frame = f_pr;
         rep.props_used = props_used.clone();

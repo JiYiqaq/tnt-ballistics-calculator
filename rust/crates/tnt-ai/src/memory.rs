@@ -161,11 +161,36 @@ pub struct ShotEvaluationResult {
     pub new_band: Option<BlockedAngleBand>,
 }
 
+/// Physical takeoff mode actually achievable on the bottom-left Angle Dial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlightTakeoffMode {
+    /// Character facing direction on screen (`+1` right, `-1` left).
+    pub char_facing_sign: i32,
+    /// Horizontal world direction the paper-plane actually travels (`+1` right, `-1` left).
+    pub flight_dir_sign: i32,
+    /// Equivalent world launch angle range `[lo, hi]` in degrees (`15..=86`).
+    pub world_angle_lo: i32,
+    pub world_angle_hi: i32,
+    /// True when firing past `90°` (`dial_deg = 180 - world_angle`, flying behind character).
+    pub use_reverse_takeoff: bool,
+}
+
 /// Verified safe TNT Flight Skill relocation shot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlightEscapePlan {
+    /// Actual horizontal flight direction (`"left"` or `"right"`).
     pub target_facing: String,
+    /// Character facing direction required on screen before firing (`"left"` or `"right"`).
+    #[serde(default)]
+    pub char_facing: String,
+    /// Equivalent world launch angle (`15..=86`).
     pub target_angle_deg: i32,
+    /// Actual dial angle to servo to (`target_angle_deg` for forward takeoff, `180 - target_angle_deg` for reverse).
+    #[serde(default)]
+    pub target_dial_deg: i32,
+    /// True when launching past `90°` (`> 90°` dial) without turning away from a steep slope.
+    #[serde(default)]
+    pub use_reverse_takeoff: bool,
     pub target_force: f64,
     pub land_xy_orig: (f64, f64),
     pub land_xy_norm: (f64, f64),
@@ -1192,13 +1217,13 @@ fn trace_flight_landing(
     None
 }
 
-/// Search for a cliff-safe TNT Flight relocation that escapes an indestructible/trapped spot.
+/// Search for a cliff-safe TNT Flight relocation using explicit physically achievable dial takeoff modes
+/// (including `> 90°` reverse-dial takeoffs on steep slopes where forward angles are impossible).
 #[allow(clippy::too_many_arguments)]
-pub fn plan_flight_escape<F>(
+pub fn plan_flight_escape_with_modes<F>(
     det: &FrameDetection,
     wind_eff: f64,
-    a_lo: i32,
-    a_hi: i32,
+    modes: &[FlightTakeoffMode],
     req_facing_sign: i32,
     attack_params: &PhysicsParams,
     indestructible_zones: &[IndestructibleZone],
@@ -1206,6 +1231,7 @@ pub fn plan_flight_escape<F>(
     min_improvement_score: f64,
     pit_escape: bool,
     allow_elev_escape: bool,
+    sector_trapped_backward: bool,
     failed_flights: &[FailedFlight],
 ) -> Option<FlightEscapePlan>
 where
@@ -1214,7 +1240,11 @@ where
     let sd = det.self_dot.as_ref()?;
     let ed = det.enemy_dot.as_ref()?;
     let bw = det.box_width?;
-    if det.terrain_mask.is_none() || det.minimap_bounds.is_none() || bw <= 15.0 {
+    if det.terrain_mask.is_none()
+        || det.minimap_bounds.is_none()
+        || bw <= 15.0
+        || modes.is_empty()
+    {
         return None;
     }
 
@@ -1234,25 +1264,43 @@ where
     let ey = ed.y;
     let cur_dx = det.dx.unwrap_or_else(|| (ex - sd.x).abs() / ppu_x.max(1e-3));
 
-    let ang_lo = a_lo.max(18);
-    let ang_hi = a_hi.min(if pit_escape { 84 } else { 82 });
-    if ang_lo > ang_hi {
-        return None;
-    }
-
-    let ang_step = if pit_escape { 3 } else { 4 };
-    let mut cand_angles: Vec<i32> = (ang_lo..=ang_hi).step_by(ang_step).collect();
-    if cand_angles.last().copied() != Some(ang_hi) {
-        cand_angles.push(ang_hi);
-    }
     const CAND_FORCES: [f64; 10] = [20.0, 26.0, 32.0, 38.0, 44.0, 50.0, 58.0, 66.0, 74.0, 82.0];
+    let ang_step = if pit_escape || sector_trapped_backward {
+        3
+    } else {
+        4
+    };
+    let ang_cap_hi = if pit_escape || sector_trapped_backward {
+        84
+    } else {
+        82
+    };
 
     let mut best_plan: Option<FlightEscapePlan> = None;
     let self_norm_cur = minimap_point_to_norm(Some((sd.x, sd.y)), det.minimap_bounds);
-    let facing_candidates = [req_facing_sign, -req_facing_sign];
 
-    for f_sign in facing_candidates {
+    for mode in modes {
+        let f_sign = mode.flight_dir_sign;
+        if f_sign != -1 && f_sign != 1 {
+            continue;
+        }
+        let ang_lo = mode.world_angle_lo.max(15);
+        let ang_hi = mode.world_angle_hi.min(ang_cap_hi);
+        if ang_lo > ang_hi {
+            continue;
+        }
+        let mut cand_angles: Vec<i32> = (ang_lo..=ang_hi).step_by(ang_step).collect();
+        if cand_angles.last().copied() != Some(ang_hi) {
+            cand_angles.push(ang_hi);
+        }
+
         let f_name = if f_sign > 0 { "right" } else { "left" };
+        let char_name = if mode.char_facing_sign > 0 {
+            "right"
+        } else {
+            "left"
+        };
+
         for &ang in &cand_angles {
             if let Some(sn) = self_norm_cur {
                 let skip_failed = failed_flights.iter().any(|ff| {
@@ -1264,6 +1312,12 @@ where
                     continue;
                 }
             }
+            let dial_deg = if mode.use_reverse_takeoff {
+                180 - ang
+            } else {
+                ang
+            };
+
             for &force in &CAND_FORCES {
                 let Some((lx, ly, fly_dist_u)) = trace_flight_landing(
                     det,
@@ -1273,7 +1327,7 @@ where
                     &flight_params,
                     ppu_x,
                     ppu_y,
-                    pit_escape,
+                    pit_escape || sector_trapped_backward,
                 ) else {
                     continue;
                 };
@@ -1313,31 +1367,42 @@ where
                 det_land.dy = Some(new_dy);
                 det_land.facing = Some(new_facing_sign);
 
-                let (unlocks_clean, attack_quality, post_ang) = if let Some(eval_fn) =
-                    eval_landing_fn
-                {
-                    let (uc, aq, pa) = eval_fn(&det_land, new_dx, new_dy, new_wind_eff, new_facing_sign);
-                    if !uc && !(allow_elev_escape && climb_u >= 2.2 && aq >= 16.0) {
+                let (unlocks_clean, attack_quality, post_ang) =
+                    if let Some(eval_fn) = eval_landing_fn {
+                        let (uc, aq, pa) =
+                            eval_fn(&det_land, new_dx, new_dy, new_wind_eff, new_facing_sign);
+                        let ok_trapped_flat = sector_trapped_backward && aq >= 14.0;
+                        if !uc
+                            && !ok_trapped_flat
+                            && !(allow_elev_escape && climb_u >= 2.2 && aq >= 16.0)
+                        {
+                            continue;
+                        }
+                        (uc, aq, pa)
+                    } else {
+                        (
+                            false,
+                            ((cur_dx - new_dx) * 2.5).max(0.0) + (climb_u * 2.0).max(0.0),
+                            None,
+                        )
+                    };
+
+                if f_sign != req_facing_sign && !unlocks_clean {
+                    let ok_away = if sector_trapped_backward {
+                        new_dx <= cur_dx + 6.5
+                    } else {
+                        allow_elev_escape && climb_u >= 2.5 && new_dx <= cur_dx + 3.0
+                    };
+                    if !ok_away {
                         continue;
                     }
-                    (uc, aq, pa)
-                } else {
-                    (
-                        false,
-                        ((cur_dx - new_dx) * 2.5).max(0.0) + (climb_u * 2.0).max(0.0),
-                        None,
-                    )
-                };
-
-                if f_sign != req_facing_sign && !unlocks_clean
-                    && !(allow_elev_escape && climb_u >= 2.5 && new_dx <= cur_dx + 3.0)
-                {
-                    continue;
                 }
 
                 let mut score = attack_quality + (climb_u * 1.8).max(0.0);
                 if unlocks_clean {
                     score += 40.0;
+                } else if sector_trapped_backward {
+                    score += 10.0;
                 }
                 if f_sign == req_facing_sign {
                     score += 5.0;
@@ -1352,13 +1417,26 @@ where
                     && best_plan.as_ref().is_none_or(|b| score > b.score)
                 {
                     let reason = if unlocks_clean {
-                        "落地解锁无障碍直击".to_string()
+                        if mode.use_reverse_takeoff {
+                            "反身起飞落地解锁无障碍直击".to_string()
+                        } else {
+                            "落地解锁无障碍直击".to_string()
+                        }
+                    } else if sector_trapped_backward {
+                        if mode.use_reverse_takeoff {
+                            "反身起飞脱离超90°陡坡死角".to_string()
+                        } else {
+                            "飞行脱离超90°陡坡死角".to_string()
+                        }
                     } else {
                         format!("深坑爬高 +{climb_u:.1}距脱困")
                     };
                     best_plan = Some(FlightEscapePlan {
                         target_facing: f_name.to_string(),
+                        char_facing: char_name.to_string(),
                         target_angle_deg: ang,
+                        target_dial_deg: dial_deg,
+                        use_reverse_takeoff: mode.use_reverse_takeoff,
                         target_force: round_n(force, 1),
                         land_xy_orig: (round_n(lx, 1), round_n(ly, 1)),
                         land_xy_norm: land_norm,
@@ -1373,4 +1451,55 @@ where
     }
 
     best_plan
+}
+
+/// Search for a cliff-safe TNT Flight relocation that escapes an indestructible/trapped spot.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_flight_escape<F>(
+    det: &FrameDetection,
+    wind_eff: f64,
+    a_lo: i32,
+    a_hi: i32,
+    req_facing_sign: i32,
+    attack_params: &PhysicsParams,
+    indestructible_zones: &[IndestructibleZone],
+    eval_landing_fn: Option<&F>,
+    min_improvement_score: f64,
+    pit_escape: bool,
+    allow_elev_escape: bool,
+    failed_flights: &[FailedFlight],
+) -> Option<FlightEscapePlan>
+where
+    F: Fn(&FrameDetection, f64, f64, f64, i32) -> (bool, f64, Option<i32>),
+{
+    let modes = [
+        FlightTakeoffMode {
+            char_facing_sign: req_facing_sign,
+            flight_dir_sign: req_facing_sign,
+            world_angle_lo: a_lo,
+            world_angle_hi: a_hi,
+            use_reverse_takeoff: false,
+        },
+        FlightTakeoffMode {
+            char_facing_sign: -req_facing_sign,
+            flight_dir_sign: -req_facing_sign,
+            world_angle_lo: a_lo,
+            world_angle_hi: a_hi,
+            use_reverse_takeoff: false,
+        },
+    ];
+    plan_flight_escape_with_modes(
+        det,
+        wind_eff,
+        &modes,
+        req_facing_sign,
+        attack_params,
+        indestructible_zones,
+        eval_landing_fn,
+        min_improvement_score,
+        pit_escape,
+        allow_elev_escape,
+        false,
+        failed_flights,
+    )
 }

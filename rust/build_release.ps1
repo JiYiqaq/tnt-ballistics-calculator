@@ -110,7 +110,11 @@ $manualText = @"
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $distAppDir = Join-Path $repoRoot "dist\TNT弹道计算器"
-if (Test-Path $distAppDir) { Remove-Item $distAppDir -Recurse -Force }
+if (Test-Path $distAppDir) {
+    Get-ChildItem -LiteralPath $distAppDir -Force | Remove-Item -Recurse -Force
+} else {
+    New-Item -ItemType Directory -Path $distAppDir -Force | Out-Null
+}
 New-Item -ItemType Directory -Path (Join-Path $distAppDir "assets\templates\common") -Force | Out-Null
 
 $exeDst = Join-Path $distAppDir "TNT弹道计算器.exe"

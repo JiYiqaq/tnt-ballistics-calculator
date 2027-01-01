@@ -162,7 +162,11 @@ fn scan_power_bar_patch(
         } else {
             gold_last_on + ((bar_w as f64 * 0.03) as isize).max(6)
         };
-        let max_valid_idx = (bar_w as f64 * 0.995) as isize;
+        let max_valid_idx = if strict_red_tick {
+            bar_w as isize
+        } else {
+            (bar_w as f64 * 0.995) as isize
+        };
         if c_last >= min_valid_idx && c_last < max_valid_idx {
             let pct = (c_last as f64 / (bar_w - 1).max(1) as f64) * 100.0;
             power_mark = Some(round1(pct.clamp(0.0, 100.0)));
@@ -258,8 +262,10 @@ pub fn estimate_power_bar_state_ex(frame: &RgbFrame) -> (f64, Option<f64>, bool)
             }
         }
 
+        // Scan right-to-left so a full 98..100% crimson charge fill never triggers the anchor
+        // early at rx_lo (~96% mark); the genuine 100-tick red border is always the rightmost match.
         let mut r_hit: Option<usize> = None;
-        for fx in rx_lo..rx_hi {
+        for fx in (rx_lo..rx_hi).rev() {
             let mut cnt = 0usize;
             for fy in ry1..ry2 {
                 let idx = (fy * w + fx) * 3;

@@ -159,6 +159,116 @@ pub fn resolve_forward_angle_bounds(
     Some((18, 65))
 }
 
+/// Resolve raw (unclamped) weapon angle bounds `[raw_lo, raw_hi]` directly from dial readings,
+/// preserving `> 90°` sectors when standing on steep uphill slopes.
+pub fn resolve_raw_sector_bounds(
+    dial: &AngleDialState,
+    known_weapon_span_deg: Option<f64>,
+) -> Option<(i32, i32)> {
+    if let (Some(s_min), Some(s_max)) = (dial.sector_min_deg, dial.sector_max_deg) {
+        if (s_max - s_min) >= 5.0 {
+            let lo = (s_min + 0.3).ceil() as i32;
+            let hi = (s_max - 0.3).floor() as i32;
+            if lo <= hi {
+                return Some((lo.clamp(-45, 165), hi.clamp(-45, 165)));
+            }
+            let mid = s_min.round() as i32;
+            return Some((mid.clamp(-45, 165), mid.clamp(-45, 165)));
+        }
+    }
+    if let Some(ang) = dial.angle_deg {
+        let span = known_weapon_span_deg.unwrap_or(30.0).clamp(12.0, 56.0);
+        let half = 0.5 * span;
+        let lo = ((ang - half).round() as i32).clamp(-45, 165);
+        let hi = ((ang + half).round() as i32).clamp(-45, 165);
+        return Some((lo.min(hi), lo.max(hi)));
+    }
+    None
+}
+
+/// True when the weapon's entire reachable sector in the current facing lies past vertical (`> 88.5°`),
+/// meaning forward-facing fire toward the enemy is geometrically impossible without wind blowback,
+/// repositioning, flight escape, or reshaping the slope.
+pub fn is_forward_sector_past_vertical(
+    dial: &AngleDialState,
+    known_weapon_span_deg: Option<f64>,
+) -> bool {
+    if resolve_forward_angle_bounds(dial, known_weapon_span_deg).is_some() {
+        return false;
+    }
+    resolve_raw_sector_bounds(dial, known_weapon_span_deg).is_some_and(|(lo, _)| lo >= 89)
+}
+
+/// Check whether solid terrain directly beneath `self_dot` is thick enough to absorb a gentle
+/// low-power slope-reshaping shot without risking a floor-breach cliff fall.
+pub fn has_thick_ground_under_self(det: &FrameDetection) -> bool {
+    let (Some(mask), Some(sd)) = (det.terrain_mask.as_ref(), det.self_dot.as_ref()) else {
+        return false;
+    };
+    let h_m = mask.height;
+    let w_m = mask.width;
+    let scale = if det.terrain_scale > 0.0 {
+        det.terrain_scale
+    } else {
+        1.0
+    };
+    let sx = (sd.x * scale).round() as isize;
+    let sy = (sd.y * scale).round() as isize;
+    let half_w = ((5.0 * scale).round() as isize).max(4);
+    let y_start = (sy + ((3.0 * scale).round() as isize).max(2)).max(0) as usize;
+    let y_end = (sy + ((16.0 * scale).round() as isize).max(12)).min(h_m as isize) as usize;
+    let x_start = (sx - half_w).max(0) as usize;
+    let x_end = (sx + half_w + 1).min(w_m as isize) as usize;
+    if y_end <= y_start + 3 || x_end <= x_start + 2 {
+        return false;
+    }
+    let mut on = 0usize;
+    let mut tot = 0usize;
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            tot += 1;
+            if mask.get(y, x) {
+                on += 1;
+            }
+        }
+    }
+    tot > 0 && (on as f64 / tot as f64) >= 0.72
+}
+
+/// Plan a strong-tailwind blowback shot (`angle > 90°`) strictly inside the real steep-slope sector
+/// when all angles lie past vertical and strong tailwind (`wind_eff >= 3.5`) can curve the shell
+/// back forward onto the enemy.
+pub fn plan_over_vertical_wind_shot(
+    dx: f64,
+    dy: f64,
+    wind_eff: f64,
+    dial: &AngleDialState,
+    params: &PhysicsParams,
+    opts: &PlanOptions<'_>,
+) -> Option<BallisticShotPlan> {
+    if wind_eff < 3.5 {
+        return None;
+    }
+    let (raw_lo, raw_hi) = resolve_raw_sector_bounds(dial, opts.known_weapon_span_deg)?;
+    let w_lo = raw_lo.max(91);
+    let w_hi = raw_hi.min(135);
+    if w_lo > w_hi {
+        return None;
+    }
+    let mut wind_opts = opts.clone();
+    wind_opts.trident_max_dx = 0.0;
+    wind_opts.angle_bounds_override = Some((w_lo, w_hi));
+    let mut plan = plan_ballistic_turn(dx, dy, wind_eff, dial, params, &wind_opts)?;
+    plan.use_trident = false;
+    plan.use_reverse_facing = false;
+    plan.tier_tag = if plan.is_dig_shot {
+        "顺风回旋破障".to_string()
+    } else {
+        "顺风回旋高抛".to_string()
+    };
+    Some(plan)
+}
+
 /// Resolve weapon's currently allowed `[a_lo, a_hi]` world launch angle bounds.
 pub fn resolve_allowed_angle_bounds(
     dial: &AngleDialState,
@@ -571,7 +681,39 @@ pub fn estimate_slope_reposition_direction(
             .map(|b| (b.2 as f64 * scale).round() as isize)
             .unwrap_or((w_m as isize) - 1);
         let edge_pad = ((0.10 * (bx2_c - bx1_c).max(1) as f64).round() as isize).max(14);
-        let order: [(&'static str, isize); 2] = if req_facing_sign < 0 {
+        // On a steep uphill slope (`cur_slope_hint >= 12°`), facing the enemy looks uphill
+        // (frequently against a vertical cliff/tower wall), so prefer stepping downhill first
+        // when a nearby wall blocks the forward side.
+        let mut wall_blocks_front = false;
+        {
+            let fx1 = (sx + (req_facing_sign as isize) * ((3.0 * scale).round() as isize).max(2))
+                .clamp(0, w_m as isize) as usize;
+            let fx2 = (sx + (req_facing_sign as isize) * ((14.0 * scale).round() as isize).max(10))
+                .clamp(0, w_m as isize) as usize;
+            let xa = fx1.min(fx2);
+            let xb = fx1.max(fx2);
+            let ya = (sy - ((16.0 * scale).round() as isize).max(12)).max(0) as usize;
+            let yb = (sy - ((3.0 * scale).round() as isize).max(2))
+                .max(ya as isize + 1)
+                .min(h_m as isize) as usize;
+            if xb > xa && yb > ya {
+                let mut wall_cols = 0usize;
+                for x in xa..xb {
+                    let solid_rows = (ya..yb).filter(|&y| mask.get(y, x)).count();
+                    if (solid_rows as f64 / (yb - ya) as f64) >= 0.65 {
+                        wall_cols += 1;
+                    }
+                }
+                wall_blocks_front = wall_cols >= 2;
+            }
+        }
+        let order: [(&'static str, isize); 2] = if wall_blocks_front {
+            if req_facing_sign < 0 {
+                [("right", 1), ("left", -1)]
+            } else {
+                [("left", -1), ("right", 1)]
+            }
+        } else if req_facing_sign < 0 {
             [("left", -1), ("right", 1)]
         } else {
             [("right", 1), ("left", -1)]

@@ -7,11 +7,13 @@ use std::collections::VecDeque;
 use tnt_ai::{
     classify_skill_bar_slots, compute_minimap_fingerprint, detect_flight_skill_ready,
     detect_ultimate_ready, estimate_power_bar_state, estimate_power_bar_state_ex,
-    evaluate_previous_shot, fingerprint_hamming, get_flight_physics_params, plan_ballistic_turn,
-    plan_flight_escape, plan_reverse_ballistic_turn, read_angle_dial_state,
-    read_enemy_hp_ratio_with_source, read_top_hud_hp_ratios, resolve_reverse_world_angle_bounds,
-    AngleDialState, BallisticTurnConfig, BallisticTurnExecutor, BattleDevice, BattleMemoryStore,
-    IndestructibleZone, MatchMemory, PlanOptions, PowerChargeCalibrator, ShotOutcomeSnapshot,
+    evaluate_previous_shot, fingerprint_hamming, get_flight_physics_params,
+    is_forward_sector_past_vertical, plan_ballistic_turn, plan_flight_escape,
+    plan_over_vertical_wind_shot, plan_reverse_ballistic_turn, read_angle_dial_state,
+    read_enemy_hp_ratio_with_source, read_top_hud_hp_ratios, resolve_raw_sector_bounds,
+    resolve_reverse_world_angle_bounds, AngleDialState, BallisticTurnConfig,
+    BallisticTurnExecutor, BattleDevice, BattleMemoryStore, IndestructibleZone, MatchMemory,
+    PlanOptions, PowerChargeCalibrator, ShotOutcomeSnapshot, BTN_FACE_LEFT, BTN_FACE_RIGHT,
     BTN_FIRE, BTN_FLIGHT_SKILL, BTN_ULTIMATE_RAGE, DIAL_CENTER_XY, SKILL_SLOT_XYS,
 };
 use tnt_core::physics::PhysicsParams;
@@ -99,6 +101,104 @@ fn draw_synthetic_dial(
                     frame.data[p] = 248;
                     frame.data[p + 1] = 248;
                     frame.data[p + 2] = 248;
+                }
+            }
+        }
+    }
+
+    // Draw crisp white-with-black-outline center digits so >90° quadrants disambiguate identically to live game HUD
+    draw_synthetic_dial_digits(frame, angle_deg.round() as i32);
+}
+
+fn draw_synthetic_dial_digits(frame: &mut RgbFrame, val: i32) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let cx = (DIAL_CENTER_XY.0 * w as f64).round() as isize;
+    let cy = (DIAL_CENTER_XY.1 * h as f64).round() as isize;
+    let s = val.to_string();
+    let digit_h = ((0.018 * h as f64).round() as isize).max(12);
+    let digit_w = ((digit_h as f64 * 0.72).round() as isize).max(8);
+    let gap = 3isize;
+    let total_w = s.len() as isize * digit_w + (s.len() as isize - 1) * gap;
+    let start_x = cx - total_w / 2;
+    let top_y = cy - digit_h / 2;
+
+    // Dark outline backing box around the center digits (matches real game's black stroke)
+    fill_rect(
+        frame,
+        (start_x - 3).max(0) as usize,
+        (top_y - 3).max(0) as usize,
+        (start_x + total_w + 3).max(0) as usize,
+        (top_y + digit_h + 3).max(0) as usize,
+        [18, 18, 18],
+    );
+
+    let glyph = |ch: char| -> [&'static str; 12] {
+        match ch {
+            '0' => [
+                "########", "##....##", "##....##", "##....##", "##....##", "##....##",
+                "##....##", "##....##", "##....##", "##....##", "##....##", "########",
+            ],
+            '1' => [
+                "...##...", "..###...", "..###...", "...##...", "...##...", "...##...",
+                "...##...", "...##...", "...##...", "...##...", "...##...", "..####..",
+            ],
+            '2' => [
+                "########", "##....##", "......##", "......##", "......##", "########",
+                "##......", "##......", "##......", "##......", "##....##", "########",
+            ],
+            '3' => [
+                "########", "##....##", "......##", "......##", "......##", "..######",
+                "......##", "......##", "......##", "......##", "##....##", "########",
+            ],
+            '4' => [
+                "##....##", "##....##", "##....##", "##....##", "##....##", "########",
+                "########", "......##", "......##", "......##", "......##", "......##",
+            ],
+            '5' => [
+                "######..", "##......", "##......", "##......", "##......", "########",
+                ".....###", "......##", "......##", "......##", "##....##", "########",
+            ],
+            '6' => [
+                "######..", "##......", "##......", "##......", "##......", "########",
+                "##....##", "##....##", "##....##", "##....##", "##....##", "########",
+            ],
+            '7' => [
+                "########", ".....###", ".....###", "....###.", "....###.", "....##..",
+                "...##...", "...##...", "..###...", "..##....", ".###....", ".##.....",
+            ],
+            '8' => [
+                ".######.", ".##..##.", ".##...#.", ".##..##.", ".##..##.", "########",
+                "##....##", "##....##", "##....##", "##....##", "##....##", "########",
+            ],
+            '9' => [
+                "########", "##....##", "##....##", "##....##", "##....##", "########",
+                ".....###", "......##", "......##", "......##", "##....##", "########",
+            ],
+            _ => [
+                "........", "........", "........", "........", "........", "########",
+                "########", "........", "........", "........", "........", "........",
+            ],
+        }
+    };
+
+    for (ci, ch) in s.chars().enumerate() {
+        let g = glyph(ch);
+        let gx0 = start_x + ci as isize * (digit_w + gap);
+        for ry in 0..digit_h {
+            let tr = ((ry as f64 / digit_h as f64) * 12.0).floor().min(11.0) as usize;
+            let row_b = g[tr].as_bytes();
+            for rx in 0..digit_w {
+                let tc = ((rx as f64 / digit_w as f64) * 8.0).floor().min(7.0) as usize;
+                if row_b[tc] == b'#' {
+                    let px = gx0 + rx;
+                    let py = top_y + ry;
+                    if px >= 0 && (px as usize) < w && py >= 0 && (py as usize) < h {
+                        let p = (py as usize * w + px as usize) * 3;
+                        frame.data[p] = 248;
+                        frame.data[p + 1] = 248;
+                        frame.data[p + 2] = 248;
+                    }
                 }
             }
         }
@@ -633,4 +733,445 @@ fn v0_2_1_regressions_ocean_foam_bar_90deg_dial_and_battle_info_hp_fallback() {
     let (ehp, esrc) = read_enemy_hp_ratio_with_source(&f_hp, "blue");
     assert_eq!(esrc, "battle_info");
     assert!(ehp.is_some_and(|v| v > 0.25), "ehp={ehp:?}");
+}
+
+#[test]
+fn v3_0_1_regressions_past_90_slope_flight_ult_guard_walk_reverse_and_full_bar() {
+    let params = PhysicsParams::default();
+
+    // 1. Full 100% crimson power bar with red noise around 43% must NOT drop to 43.8%
+    let mut f_full = blank_frame(1280, 720, [18, 26, 38]);
+    let w = f_full.width as usize;
+    let h = f_full.height as usize;
+    let ry1 = (0.920 * h as f64) as usize;
+    let ry2 = (0.956 * h as f64) as usize;
+    let left_anchor = (0.256 * w as f64) as usize;
+    let right_anchor = (0.727 * w as f64) as usize;
+    fill_rect(&mut f_full, left_anchor, ry1, left_anchor + 2, ry2, [25, 195, 235]);
+    fill_rect(&mut f_full, right_anchor, ry1, right_anchor + 2, ry2, [225, 35, 35]);
+    let x1 = left_anchor + 2;
+    let x2 = right_anchor - 2;
+    // Fill entire 0..100 bar with intense crimson (even past rx_lo=0.705*w) plus a bright red 43% stripe
+    fill_rect(&mut f_full, x1, ry1, x2, ry2, [175, 42, 42]);
+    let x43 = x1 + ((x2 - x1) as f64 * 0.43) as usize;
+    fill_rect(&mut f_full, x43, ry1, x43 + 4, ry2, [215, 28, 28]);
+    let (_, pm_full, anchored_full) = estimate_power_bar_state_ex(&f_full);
+    assert!(anchored_full, "100% full crimson bar must stay anchored");
+    assert!(
+        pm_full.is_some_and(|v| v >= 99.0),
+        "100% crimson bar should read >= 99.0 instead of falling back to 43%, got {pm_full:?}"
+    );
+
+    // 2. Past-vertical steep slope sector [104°..135°]: helper checks + strong tailwind blowback
+    let steep_dial = AngleDialState {
+        facing: Some("left".to_string()),
+        angle_deg: Some(104.0),
+        sector_min_deg: Some(104.0),
+        sector_max_deg: Some(135.0),
+        confidence: 1.0,
+    };
+    assert!(is_forward_sector_past_vertical(&steep_dial, Some(31.0)));
+    assert_eq!(resolve_raw_sector_bounds(&steep_dial, Some(31.0)), Some((105, 134)));
+
+    // At 104° even 8.8 tailwind cannot physically curve 8.5 units forward -> must honestly return None
+    assert!(
+        plan_over_vertical_wind_shot(
+            8.5,
+            -2.5,
+            8.8,
+            &steep_dial,
+            &params,
+            &PlanOptions {
+                facing_sign: Some(-1),
+                ..Default::default()
+            },
+        )
+        .is_none(),
+        "physically unreachable 104° blowback must return None instead of fabricating a fake shot"
+    );
+
+    // At 92° under strong 9.5 tailwind, blowback curves forward cleanly onto nearby enemy (x_max ~ 1.94)
+    let mild_over90_dial = AngleDialState {
+        facing: Some("left".to_string()),
+        angle_deg: Some(92.0),
+        sector_min_deg: Some(91.0),
+        sector_max_deg: Some(121.0),
+        confidence: 1.0,
+    };
+    let wind_plan = plan_over_vertical_wind_shot(
+        1.8,
+        -2.0,
+        9.5,
+        &mild_over90_dial,
+        &params,
+        &PlanOptions {
+            facing_sign: Some(-1),
+            ..Default::default()
+        },
+    );
+    assert!(
+        wind_plan.is_some_and(|p| p.target_angle_deg >= 91 && p.tier_tag.contains("顺风回旋")),
+        "strong tailwind should solve physically reachable >90° blowback shot"
+    );
+
+    // 3. Past-vertical steep slope with NO wind/walk/flight: must NOT fabricate fake 86°/98.5 or burn Ultimate/props
+    let mut mask_thick = Mask2D::zeros(180, 300);
+    for y in 120..170 {
+        for x in 10..290 {
+            mask_thick.set(y, x, true);
+        }
+    }
+    let det_steep = FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([120.0, 60.0, 260.0, 140.0]),
+        box_width: Some(140.0),
+        box_height: Some(80.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        terrain_mask: Some(mask_thick.clone()),
+        terrain_scale: 1.0,
+        self_dot: Some(DotCandidate {
+            x: 200.0,
+            y: 118.0,
+            score: 10.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: Some(DotCandidate {
+            x: 60.0,
+            y: 140.0,
+            score: 10.0,
+            ring_ratio: 1.0,
+        }),
+        dx: Some(12.0),
+        dy: Some(-3.0),
+        facing: Some(-1),
+        wind_dir: Some(1),
+        wind_mag: Some(3.1),
+        wind_conf: 0.9,
+        ..Default::default()
+    };
+
+    let mut f_steep = blank_frame(1280, 720, [20, 30, 42]);
+    draw_synthetic_dial(&mut f_steep, "left", 104.0, 104.0, 135.0);
+    draw_top_hud_hp(&mut f_steep, 1.0, 1.0);
+    // Glow Ultimate button + make skill slots bright to prove guardrails block wasting them
+    let ux1 = (BTN_ULTIMATE_RAGE.0 * w as f64) as usize - 24;
+    let uy1 = (BTN_ULTIMATE_RAGE.1 * h as f64) as usize - 24;
+    fill_rect(&mut f_steep, ux1, uy1, ux1 + 48, uy1 + 48, [252, 178, 45]);
+    assert!(detect_ultimate_ready(&f_steep).0);
+
+    let mut dev_guard = MockDevice {
+        frames: VecDeque::new(),
+        fallback: f_steep.clone(),
+        taps: Vec::new(),
+        holds: Vec::new(),
+    };
+    let mut cal_guard = PowerChargeCalibrator::default();
+    let cfg_guard = BallisticTurnConfig {
+        step_delay_s: 0.01,
+        use_all_in_props: true,
+        use_ultimate: true,
+        allow_slope_walk: false,
+        allow_flight_escape: false,
+        ..Default::default()
+    };
+    let rep_guard = {
+        let mut exec = BallisticTurnExecutor::new(&mut dev_guard, params, &mut cal_guard, cfg_guard);
+        exec.execute_turn(f_steep.clone(), det_steep.clone(), "blue", None)
+    };
+    assert!(rep_guard.fired, "should still execute safe slope-dig turn");
+    assert!(
+        !rep_guard.ultimate_used,
+        "must NOT burn Ultimate when dial is stuck past 90° backward!"
+    );
+    assert!(
+        rep_guard.props_used.is_empty(),
+        "must NOT waste attack props on backward slope-dig shot"
+    );
+    assert!(
+        rep_guard.planned_angle_deg.is_some_and(|a| a >= 104),
+        "must use real sector bound >=104° instead of fake 86°, got {:?}",
+        rep_guard.planned_angle_deg
+    );
+    assert!(
+        rep_guard.planned_force.is_some_and(|f| f <= 16.0),
+        "thick ground should use gentle low-power slope dig (<=16 force), got {:?}",
+        rep_guard.planned_force
+    );
+
+    // 4. Reverse-dial Flight Escape when sector is [104°..135°] (facing left) and safe flat pad lies to the right
+    let mut mask_fly = Mask2D::zeros(180, 300);
+    for y in 120..170 {
+        for x in 10..290 {
+            mask_fly.set(y, x, true);
+        }
+    }
+    let mut det_fly = det_steep.clone();
+    det_fly.terrain_mask = Some(mask_fly);
+    det_fly.self_dot = Some(DotCandidate {
+        x: 165.0,
+        y: 118.0,
+        score: 10.0,
+        ring_ratio: 1.0,
+    });
+    det_fly.enemy_dot = Some(DotCandidate {
+        x: 45.0,
+        y: 118.0,
+        score: 10.0,
+        ring_ratio: 1.0,
+    });
+    det_fly.dx = Some(10.3);
+    det_fly.dy = Some(0.0);
+
+    let mut f_fly = f_steep.clone();
+    // Light up the Flight Skill icon
+    let fx1 = (BTN_FLIGHT_SKILL.0 * w as f64) as usize - 20;
+    let fy1 = (BTN_FLIGHT_SKILL.1 * h as f64) as usize - 20;
+    fill_rect(&mut f_fly, fx1, fy1, fx1 + 40, fy1 + 40, [65, 215, 245]);
+    assert!(detect_flight_skill_ready(&f_fly).0);
+
+    // Dynamic mock device that adjusts synthetic dial angle when ANGLE_UP/DOWN is pressed
+    struct DialSimDevice {
+        base_frame: RgbFrame,
+        facing: String,
+        angle_deg: f64,
+        sector_lo: f64,
+        sector_hi: f64,
+        taps: Vec<(f64, f64)>,
+        holds: Vec<(f64, f64, i32)>,
+    }
+    impl DialSimDevice {
+        fn render(&self) -> RgbFrame {
+            let mut f = self.base_frame.clone();
+            draw_synthetic_dial(&mut f, &self.facing, self.angle_deg, self.sector_lo, self.sector_hi);
+            f
+        }
+    }
+    impl BattleDevice for DialSimDevice {
+        fn capture_frame(&mut self) -> Option<RgbFrame> {
+            Some(self.render())
+        }
+        fn tap_norm(&mut self, rx: f64, ry: f64) -> (bool, (i32, i32)) {
+            self.taps.push((rx, ry));
+            if (rx - tnt_ai::BTN_ANGLE_UP.0).abs() < 0.02 && (ry - tnt_ai::BTN_ANGLE_UP.1).abs() < 0.02 {
+                self.angle_deg = (self.angle_deg + 1.0).clamp(self.sector_lo, self.sector_hi);
+            } else if (rx - tnt_ai::BTN_ANGLE_DOWN.0).abs() < 0.02
+                && (ry - tnt_ai::BTN_ANGLE_DOWN.1).abs() < 0.02
+            {
+                self.angle_deg = (self.angle_deg - 1.0).clamp(self.sector_lo, self.sector_hi);
+            }
+            (true, ((rx * 1280.0) as i32, (ry * 720.0) as i32))
+        }
+        fn touch_hold_norm(&mut self, rx: f64, ry: f64, duration_ms: i32) -> (bool, (i32, i32)) {
+            self.holds.push((rx, ry, duration_ms));
+            let deg_delta = duration_ms as f64 / 55.0;
+            if (rx - tnt_ai::BTN_ANGLE_UP.0).abs() < 0.02 && (ry - tnt_ai::BTN_ANGLE_UP.1).abs() < 0.02 {
+                self.angle_deg = (self.angle_deg + deg_delta).clamp(self.sector_lo, self.sector_hi);
+            } else if (rx - tnt_ai::BTN_ANGLE_DOWN.0).abs() < 0.02
+                && (ry - tnt_ai::BTN_ANGLE_DOWN.1).abs() < 0.02
+            {
+                self.angle_deg = (self.angle_deg - deg_delta).clamp(self.sector_lo, self.sector_hi);
+            } else if (rx - BTN_FACE_RIGHT.0).abs() < 0.02 && (ry - BTN_FACE_RIGHT.1).abs() < 0.02 {
+                // Turning right on this steep slope moves sector to [4°..35°]
+                self.facing = "right".to_string();
+                self.sector_lo = 4.0;
+                self.sector_hi = 35.0;
+                self.angle_deg = 20.0;
+            } else if (rx - BTN_FACE_LEFT.0).abs() < 0.02 && (ry - BTN_FACE_LEFT.1).abs() < 0.02 {
+                self.facing = "left".to_string();
+                self.sector_lo = 104.0;
+                self.sector_hi = 135.0;
+                self.angle_deg = 104.0;
+            }
+            (true, ((rx * 1280.0) as i32, (ry * 720.0) as i32))
+        }
+    }
+
+    let mut base_fly = blank_frame(1280, 720, [20, 30, 42]);
+    draw_top_hud_hp(&mut base_fly, 1.0, 1.0);
+    fill_rect(&mut base_fly, fx1, fy1, fx1 + 40, fy1 + 40, [65, 215, 245]);
+    let mut sim_dev = DialSimDevice {
+        base_frame: base_fly,
+        facing: "left".to_string(),
+        angle_deg: 104.0,
+        sector_lo: 104.0,
+        sector_hi: 135.0,
+        taps: Vec::new(),
+        holds: Vec::new(),
+    };
+    let start_fly_frame = sim_dev.render();
+    let mut cal_fly = PowerChargeCalibrator::default();
+    let cfg_fly = BallisticTurnConfig {
+        step_delay_s: 0.01,
+        use_all_in_props: false,
+        use_ultimate: false,
+        allow_slope_walk: false,
+        allow_flight_escape: true,
+        ..Default::default()
+    };
+    let rep_fly = {
+        let mut exec = BallisticTurnExecutor::new(&mut sim_dev, params, &mut cal_fly, cfg_fly);
+        exec.execute_turn(start_fly_frame, det_fly, "blue", None)
+    };
+    assert!(
+        rep_fly.flight_used,
+        "steep >90° sector with safe flat landing pad should trigger reverse-dial Flight Escape! reason={}",
+        rep_fly.reason
+    );
+    assert_eq!(
+        rep_fly.telemetry["flight_plan"]["use_reverse_takeoff"].as_bool(),
+        Some(true),
+        "flight plan should use reverse >90° takeoff, telemetry={}",
+        rep_fly.telemetry
+    );
+    let td = rep_fly.telemetry["flight_plan"]["target_dial_deg"]
+        .as_i64()
+        .unwrap_or(0);
+    assert!(
+        (104..=135).contains(&td),
+        "target_dial_deg must stay inside physical [104..135] sector, got {td}"
+    );
+    assert!(
+        sim_dev
+            .taps
+            .iter()
+            .any(|&(x, y)| (x - BTN_FLIGHT_SKILL.0).abs() < 1e-3 && (y - BTN_FLIGHT_SKILL.1).abs() < 1e-3),
+        "should tap Flight Skill button"
+    );
+
+    // 5. Slope-walk stall reversal: walking into a wall with 0 angle gain must auto-reverse direction
+    let mut mask_wall = Mask2D::zeros(180, 300);
+    for y in 120..170 {
+        for x in 10..290 {
+            mask_wall.set(y, x, true);
+        }
+    }
+    // Draw a tall vertical tower wall immediately to the left of self(200, 118)
+    for y in 75..120 {
+        for x in 186..196 {
+            mask_wall.set(y, x, true);
+        }
+    }
+    let mut det_walk = det_steep.clone();
+    det_walk.terrain_mask = Some(mask_wall);
+
+    // Draw bright skill slots so maybe_reposition_on_slope stamina/slot gate passes
+    let mut base_walk = blank_frame(1280, 720, [20, 30, 42]);
+    draw_top_hud_hp(&mut base_walk, 1.0, 1.0);
+    for (idx, &(sx, sy)) in SKILL_SLOT_XYS.iter().enumerate().take(2) {
+        let sx1 = ((sx - 0.018) * w as f64) as usize;
+        let sx2 = ((sx + 0.018) * w as f64) as usize;
+        let sy1 = ((sy - 0.025) * h as f64) as usize;
+        let sy2 = ((sy + 0.025) * h as f64) as usize;
+        let rgb = if idx == 0 { [235, 32, 35] } else { [248, 178, 40] };
+        fill_rect(&mut base_walk, sx1, sy1, sx2, sy2, rgb);
+        for row in (sy1 + 2..sy2.saturating_sub(2)).step_by(4) {
+            fill_rect(&mut base_walk, sx1 + 4, row, sx2.saturating_sub(4), row + 1, [20, 20, 20]);
+        }
+    }
+
+    // Track walk directions pressed: on steep slope left=[104..135], right=[4..35];
+    // walking right escapes the steep slope onto flat ground [55..85].
+    struct WalkSimDevice {
+        base_frame: RgbFrame,
+        facing: String,
+        angle_deg: f64,
+        escaped: bool,
+        walk_right_holds: usize,
+        walk_left_holds: usize,
+    }
+    impl WalkSimDevice {
+        fn sector(&self) -> (f64, f64) {
+            if self.escaped {
+                (55.0, 85.0)
+            } else if self.facing == "left" {
+                (104.0, 135.0)
+            } else {
+                (4.0, 35.0)
+            }
+        }
+        fn render(&self) -> RgbFrame {
+            let mut f = self.base_frame.clone();
+            let (lo, hi) = self.sector();
+            draw_synthetic_dial(&mut f, &self.facing, self.angle_deg.clamp(lo, hi), lo, hi);
+            f
+        }
+    }
+    impl BattleDevice for WalkSimDevice {
+        fn capture_frame(&mut self) -> Option<RgbFrame> {
+            Some(self.render())
+        }
+        fn tap_norm(&mut self, rx: f64, ry: f64) -> (bool, (i32, i32)) {
+            let (lo, hi) = self.sector();
+            if (rx - tnt_ai::BTN_ANGLE_UP.0).abs() < 0.02 && (ry - tnt_ai::BTN_ANGLE_UP.1).abs() < 0.02 {
+                self.angle_deg = (self.angle_deg + 1.0).clamp(lo, hi);
+            } else if (rx - tnt_ai::BTN_ANGLE_DOWN.0).abs() < 0.02
+                && (ry - tnt_ai::BTN_ANGLE_DOWN.1).abs() < 0.02
+            {
+                self.angle_deg = (self.angle_deg - 1.0).clamp(lo, hi);
+            }
+            (true, ((rx * 1280.0) as i32, (ry * 720.0) as i32))
+        }
+        fn touch_hold_norm(&mut self, rx: f64, ry: f64, duration_ms: i32) -> (bool, (i32, i32)) {
+            if (rx - BTN_FACE_RIGHT.0).abs() < 0.02 && (ry - BTN_FACE_RIGHT.1).abs() < 0.02 {
+                self.facing = "right".to_string();
+                if duration_ms >= 180 {
+                    // Walking right escapes the steep slope onto flat ground!
+                    self.walk_right_holds += 1;
+                    self.escaped = true;
+                    self.angle_deg = 70.0;
+                } else {
+                    self.angle_deg = if self.escaped { 70.0 } else { 20.0 };
+                }
+            } else if (rx - BTN_FACE_LEFT.0).abs() < 0.02 && (ry - BTN_FACE_LEFT.1).abs() < 0.02 {
+                self.facing = "left".to_string();
+                if duration_ms >= 180 {
+                    // Walking left hits the tower wall (stays trapped on steep slope!)
+                    self.walk_left_holds += 1;
+                }
+                self.angle_deg = if self.escaped { 70.0 } else { 104.0 };
+            } else if (rx - tnt_ai::BTN_ANGLE_UP.0).abs() < 0.02 && (ry - tnt_ai::BTN_ANGLE_UP.1).abs() < 0.02 {
+                let (lo, hi) = self.sector();
+                self.angle_deg = (self.angle_deg + duration_ms as f64 / 55.0).clamp(lo, hi);
+            } else if (rx - tnt_ai::BTN_ANGLE_DOWN.0).abs() < 0.02 && (ry - tnt_ai::BTN_ANGLE_DOWN.1).abs() < 0.02 {
+                let (lo, hi) = self.sector();
+                self.angle_deg = (self.angle_deg - duration_ms as f64 / 55.0).clamp(lo, hi);
+            }
+            (true, ((rx * 1280.0) as i32, (ry * 720.0) as i32))
+        }
+    }
+
+    let mut walk_dev = WalkSimDevice {
+        base_frame: base_walk,
+        facing: "left".to_string(),
+        angle_deg: 104.0,
+        escaped: false,
+        walk_right_holds: 0,
+        walk_left_holds: 0,
+    };
+    let start_walk_frame = walk_dev.render();
+    let mut cal_walk = PowerChargeCalibrator::default();
+    let cfg_walk = BallisticTurnConfig {
+        step_delay_s: 0.01,
+        use_all_in_props: false,
+        use_ultimate: false,
+        allow_slope_walk: true,
+        allow_flight_escape: false,
+        ..Default::default()
+    };
+    let rep_walk = {
+        let mut exec = BallisticTurnExecutor::new(&mut walk_dev, params, &mut cal_walk, cfg_walk);
+        exec.execute_turn(start_walk_frame, det_walk, "blue", None)
+    };
+    assert!(rep_walk.fired);
+    assert!(
+        walk_dev.walk_right_holds >= 1,
+        "when left side is a tower wall, slope walk should pick or reverse to right! left={}, right={}",
+        walk_dev.walk_left_holds,
+        walk_dev.walk_right_holds
+    );
+    assert!(
+        rep_walk.planned_angle_deg.is_some_and(|a| (55..=85).contains(&a)),
+        "after escaping right onto flat ground, planned angle should lie in [55..85], got {:?}",
+        rep_walk.planned_angle_deg
+    );
 }
