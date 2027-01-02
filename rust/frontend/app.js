@@ -577,6 +577,52 @@
     });
   }
 
+  function segValue(groupId, fallback = "") {
+    const act = $(groupId)?.querySelector(".seg-btn.active");
+    return act ? act.dataset.val : fallback;
+  }
+
+  function setChip(id, on) {
+    const el = $(id);
+    if (!el) return;
+    el.classList.toggle("active", !!on);
+    el.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+
+  function isChip(id) {
+    return !!$(id)?.classList.contains("active");
+  }
+
+  function bindChip(id, isLockedFn, onChange) {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("click", () => {
+      if (isLockedFn && isLockedFn()) return;
+      setChip(id, !isChip(id));
+      if (onChange) onChange(isChip(id));
+    });
+  }
+
+  function bindSeg(groupId, isLockedFn, onChange) {
+    document.querySelectorAll(`#${groupId} .seg-btn`).forEach((b) => {
+      b.addEventListener("click", () => {
+        if (isLockedFn && isLockedFn()) return;
+        syncSegmentedControl(groupId, b.dataset.val);
+        if (onChange) onChange(b.dataset.val);
+      });
+    });
+  }
+
+  function syncPvpLaunchSegFromChips() {
+    const isFull = isChip("chip-pvp-boot") || isChip("chip-pvp-login") || isChip("chip-pvp-room");
+    syncSegmentedControl("seg-pvp-launch", isFull ? "full" : "takeover");
+  }
+
+  function syncAfkLaunchSegFromChips() {
+    const isFull = isChip("chip-afk-boot") || isChip("chip-afk-login");
+    syncSegmentedControl("seg-afk-launch", isFull ? "full" : "takeover");
+  }
+
   // ==================== Live Assist Event Handling ====================
   function applyLivePayload(p) {
     if (!p) return;
@@ -771,7 +817,7 @@
       $("afk-rule-hint").textContent = "战前自动核对：未选择私服";
       return;
     }
-    const useSniper = $("afk-use-sniper").checked;
+    const useSniper = segValue("seg-afk-sniper", "on") === "on";
     const turnAct = $("afk-turn-action").value;
     const effRules = (srv.required_equipments || []).filter((r) => {
       if (!r.enabled) return false;
@@ -794,7 +840,7 @@
   }
 
   function syncAfkMatchLimitUi() {
-    const respectQuota = $("afk-respect-quota").checked;
+    const respectQuota = segValue("seg-afk-quota-mode", "quota") === "quota";
     const postAct = $("afk-post-action").value;
     const isContinue = postAct === "continue_farming";
     const lbl = $("afk-matches-lbl");
@@ -843,35 +889,51 @@
     $("pvp-max-unit").textContent = v === 0 ? "持续连战" : "局";
   }
 
-  // Lock controls while automation worker is active (exact Python parity)
+  // Lock controls while automation worker is active
   function setPvpControlsLocked(locked) {
     const ids = [
-      "pvp-max-matches", "pvp-auto-start", "pvp-emu", "btn-pvp-refresh-emu",
+      "pvp-max-matches", "pvp-emu", "btn-pvp-refresh-emu",
       "pvp-srv", "btn-pvp-scan", "btn-pvp-manage-srv", "pvp-acc", "btn-pvp-manage-acc",
-      "pvp-auto-boot", "pvp-auto-login", "pvp-auto-room", "pvp-watchdog", "pvp-post-action",
-      "pvp-tactic", "pvp-slope-walk", "pvp-flight", "pvp-props", "pvp-ult", "pvp-ult-pierce",
-      "pvp-auto-popups", "pvp-quick-flip",
+      "pvp-post-action", "pvp-tactic", "pvp-crater-mode",
+      "chip-pvp-boot", "chip-pvp-login", "chip-pvp-room", "chip-pvp-watchdog",
+      "chip-pvp-slope-walk", "chip-pvp-flight", "chip-pvp-props",
+      "chip-pvp-popups", "chip-pvp-flip",
     ];
     ids.forEach((id) => {
       const el = $(id);
       if (el) el.disabled = locked;
     });
-    document.querySelectorAll("#seg-pvp-tactic .seg-btn").forEach((b) => { b.disabled = locked; });
+    [
+      "#seg-pvp-autostart .seg-btn",
+      "#seg-pvp-launch .seg-btn",
+      "#seg-pvp-tactic .seg-btn",
+      "#seg-pvp-ult-mode .seg-btn",
+    ].forEach((sel) => {
+      document.querySelectorAll(sel).forEach((b) => { b.disabled = locked; });
+    });
   }
 
   function setAfkControlsLocked(locked) {
     const ids = [
       "btn-afk-batch", "afk-emu", "btn-afk-refresh-emu",
       "afk-srv", "btn-afk-scan", "btn-afk-manage-srv", "afk-acc", "btn-afk-manage-acc",
-      "afk-auto-boot", "afk-auto-login", "afk-verify-loadout", "afk-enter-room",
-      "afk-watchdog", "afk-respect-quota", "afk-daily-signin", "afk-post-action",
-      "afk-use-sniper", "afk-turn-action", "afk-max-matches", "afk-auto-popups", "afk-quick-flip",
+      "afk-post-action", "afk-turn-action", "afk-max-matches",
+      "chip-afk-signin", "chip-afk-loadout", "chip-afk-room",
+      "chip-afk-boot", "chip-afk-login", "chip-afk-watchdog",
+      "chip-afk-popups", "chip-afk-flip",
     ];
     ids.forEach((id) => {
       const el = $(id);
       if (el) el.disabled = locked;
     });
-    document.querySelectorAll("#seg-afk-action .seg-btn").forEach((b) => { b.disabled = locked; });
+    [
+      "#seg-afk-launch .seg-btn",
+      "#seg-afk-quota-mode .seg-btn",
+      "#seg-afk-sniper .seg-btn",
+      "#seg-afk-action .seg-btn",
+    ].forEach((sel) => {
+      document.querySelectorAll(sel).forEach((b) => { b.disabled = locked; });
+    });
     syncAfkStrategyInputs();
   }
 
@@ -1075,9 +1137,9 @@
     $("set-ups").value = ups === 12 ? "12" : (ups <= 10 ? "10" : "20");
     $("set-ang-min").value = Math.round(cfg.angle_min || 10);
     $("set-ang-max").value = Math.round(cfg.angle_max || 85);
-    $("set-global-hk").checked = !!cfg.global_hotkeys;
-    $("set-auto-hud").checked = !!cfg.auto_mini_hud;
-    $("set-record").checked = !!cfg.record_matches;
+    syncSegmentedControl("seg-set-hk", cfg.global_hotkeys ? "on" : "off");
+    syncSegmentedControl("seg-set-hud", cfg.auto_mini_hud ? "on" : "off");
+    syncSegmentedControl("seg-set-record", cfg.record_matches ? "on" : "off");
     $("set-capture-mode").value = cfg.capture_mode || "auto";
     if (cfg.farm_device_serial) {
       const sel = $("set-adb-serial");
@@ -1126,7 +1188,7 @@
         $("va-pass").value = "";
         $("va-remark").value = acc.remark || "";
         $("va-quota").value = acc.daily_target_override || 0;
-        $("va-enabled").checked = !!acc.enabled;
+        syncSegmentedControl("seg-va-enabled", acc.enabled ? "on" : "off");
         renderAccountsTable();
       });
     });
@@ -1167,10 +1229,10 @@
     $("btn-sv-del").disabled = !!srv.builtin;
 
     const eqKeys = new Set((srv.required_equipments || []).filter((r) => r.enabled).map((r) => r.key));
-    $("sv-eq-chalice").checked = eqKeys.has("forbidden_blood_chalice");
-    $("sv-eq-handheld").checked = eqKeys.has("handheld_weapon");
-    $("sv-eq-monocle").checked = eqKeys.has("monocle_lens");
-    $("sv-eq-azure").checked = eqKeys.has("azure_star");
+    setChip("chip-sv-chalice", eqKeys.has("forbidden_blood_chalice"));
+    setChip("chip-sv-handheld", eqKeys.has("handheld_weapon"));
+    setChip("chip-sv-monocle", eqKeys.has("monocle_lens"));
+    setChip("chip-sv-azure", eqKeys.has("azure_star"));
     const std = new Set(["forbidden_blood_chalice", "handheld_weapon", "monocle_lens", "azure_star"]);
     state.selectedServerCustomRules = (srv.required_equipments || []).filter((r) => !std.has(r.key));
     renderCustomEquipChips();
@@ -1288,9 +1350,10 @@
       const sname = srv ? srv.name : a.server_id;
       return `<option value="${escHtml(a.account_id)}">[${escHtml(sname)}] ${escHtml(a.display_label)}</option>`;
     }).join("");
-    $("batch-concurrent").checked = caller === "util"
+    const batchConcurrent = caller === "util"
       ? !!state.utilConcurrentMulti
       : !!state.config?.auto_concurrent_multi;
+    syncSegmentedControl("seg-batch-multi", batchConcurrent ? "concurrent" : "seq");
     if ($("btn-batch-run")) {
       $("btn-batch-run").textContent = caller === "util" ? "保存队列并返回" : "立即启动队列";
     }
@@ -1306,46 +1369,50 @@
     $("sel-capture-mode").value = cfg.capture_mode || "auto";
     $("sel-live-team").value = cfg.self_team || "blue";
 
-    // PvP controls
+    // PvP controls (segmented controls & tactile pill chips)
     $("pvp-max-matches").value = cfg.pvp_max_matches ?? 1;
     syncPvpMaxUnit();
-    $("pvp-auto-start").checked = !!cfg.pvp_auto_start_room;
-    $("pvp-auto-boot").checked = !!cfg.pvp_auto_boot;
-    $("pvp-auto-login").checked = !!cfg.pvp_auto_login;
-    $("pvp-auto-room").checked = !!cfg.pvp_auto_room;
-    $("pvp-watchdog").checked = !!cfg.pvp_watchdog;
+    syncSegmentedControl("seg-pvp-autostart", cfg.pvp_auto_start_room ? "auto" : "manual");
+    setChip("chip-pvp-boot", !!cfg.pvp_auto_boot);
+    setChip("chip-pvp-login", !!cfg.pvp_auto_login);
+    setChip("chip-pvp-room", !!cfg.pvp_auto_room);
+    setChip("chip-pvp-watchdog", !!cfg.pvp_watchdog);
+    syncPvpLaunchSegFromChips();
     $("pvp-post-action").value = cfg.pvp_post_action || "none";
     $("pvp-tactic").value = cfg.pvp_tactic || "smart_siege";
     syncSegmentedControl("seg-pvp-tactic", $("pvp-tactic").value);
-    $("pvp-slope-walk").checked = !!cfg.pvp_allow_slope_walk;
-    $("pvp-flight").checked = !!cfg.pvp_allow_flight_escape;
-    $("pvp-props").checked = !!cfg.pvp_use_props;
-    $("pvp-ult").checked = !!cfg.pvp_use_ult;
-    $("pvp-ult-pierce").checked = !!cfg.pvp_ult_pierces_terrain;
+    const ultMode = !cfg.pvp_use_ult
+      ? "off"
+      : (cfg.pvp_ult_pierces_terrain ? "pierce" : "break_first");
+    syncSegmentedControl("seg-pvp-ult-mode", ultMode);
+    setChip("chip-pvp-slope-walk", !!cfg.pvp_allow_slope_walk);
+    setChip("chip-pvp-flight", !!cfg.pvp_allow_flight_escape);
+    setChip("chip-pvp-props", !!cfg.pvp_use_props);
     if ($("pvp-crater-mode")) {
       $("pvp-crater-mode").value = cfg.pvp_weapon_crater_mode || "auto";
     }
-    $("pvp-quick-flip").checked = !!cfg.pvp_quick_flip;
-    $("pvp-auto-popups").checked = !!cfg.pvp_auto_popups;
+    setChip("chip-pvp-flip", !!cfg.pvp_quick_flip);
+    setChip("chip-pvp-popups", !!cfg.pvp_auto_popups);
 
-    // AFK controls
-    $("afk-auto-boot").checked = !!cfg.auto_boot_emulator;
-    $("afk-auto-login").checked = !!cfg.auto_launch_login;
-    $("afk-daily-signin").checked = !!cfg.auto_daily_signin;
-    $("afk-verify-loadout").checked = !!cfg.auto_verify_loadout;
-    $("afk-enter-room").checked = !!cfg.auto_enter_room;
-    $("afk-watchdog").checked = !!cfg.auto_watchdog;
-    $("afk-respect-quota").checked = !!cfg.auto_respect_quota;
+    // AFK controls (segmented controls & tactile pill chips)
+    setChip("chip-afk-boot", !!cfg.auto_boot_emulator);
+    setChip("chip-afk-login", !!cfg.auto_launch_login);
+    setChip("chip-afk-signin", !!cfg.auto_daily_signin);
+    setChip("chip-afk-loadout", !!cfg.auto_verify_loadout);
+    setChip("chip-afk-room", !!cfg.auto_enter_room);
+    setChip("chip-afk-watchdog", !!cfg.auto_watchdog);
+    syncAfkLaunchSegFromChips();
+    syncSegmentedControl("seg-afk-quota-mode", cfg.auto_respect_quota ? "quota" : "manual");
     $("afk-post-action").value = cfg.auto_post_action || "none";
-    $("afk-use-sniper").checked = !!cfg.farm_use_sniper;
+    syncSegmentedControl("seg-afk-sniper", cfg.farm_use_sniper ? "on" : "off");
     $("afk-turn-action").value = cfg.farm_afk_turn_action || "self_damage";
     syncSegmentedControl("seg-afk-action", $("afk-turn-action").value);
     $("afk-buff-taps").value = cfg.farm_self_buff_taps ?? 2;
     $("afk-hold-ms").value = cfg.farm_self_fire_hold_ms ?? 65;
     $("afk-move-ms").value = cfg.farm_self_move_ms ?? 240;
     $("afk-max-matches").value = cfg.farm_max_matches ?? 0;
-    $("afk-quick-flip").checked = !!cfg.farm_quick_flip;
-    $("afk-auto-popups").checked = !!cfg.farm_auto_popups;
+    setChip("chip-afk-flip", !!cfg.farm_quick_flip);
+    setChip("chip-afk-popups", !!cfg.farm_auto_popups);
 
     syncAfkStrategyInputs();
     syncAfkMatchLimitUi();
@@ -1394,22 +1461,63 @@
     if (!e.target.closest("button")) invoke("main_win_toggle_maximize");
   });
 
-  // Segmented pill bindings for PvP tactic & AFK turn strategy
-  document.querySelectorAll("#seg-pvp-tactic .seg-btn").forEach((b) => {
-    b.addEventListener("click", () => {
-      if (state.pvpRunning) return;
-      $("pvp-tactic").value = b.dataset.val;
-      syncSegmentedControl("seg-pvp-tactic", b.dataset.val);
-    });
+  // Segmented pill & tactile chip bindings for PvP, AFK & Modals
+  bindSeg("seg-pvp-autostart", () => state.pvpRunning);
+  bindSeg("seg-pvp-launch", () => state.pvpRunning, (val) => {
+    const isFull = val === "full";
+    setChip("chip-pvp-boot", isFull);
+    setChip("chip-pvp-login", isFull);
+    setChip("chip-pvp-room", isFull);
+    if (isFull) setChip("chip-pvp-watchdog", true);
   });
-  document.querySelectorAll("#seg-afk-action .seg-btn").forEach((b) => {
-    b.addEventListener("click", () => {
-      if (state.afkRunning) return;
-      $("afk-turn-action").value = b.dataset.val;
-      syncSegmentedControl("seg-afk-action", b.dataset.val);
-      syncAfkStrategyInputs();
-    });
+  bindChip("chip-pvp-boot", () => state.pvpRunning, syncPvpLaunchSegFromChips);
+  bindChip("chip-pvp-login", () => state.pvpRunning, syncPvpLaunchSegFromChips);
+  bindChip("chip-pvp-room", () => state.pvpRunning, syncPvpLaunchSegFromChips);
+  bindChip("chip-pvp-watchdog", () => state.pvpRunning);
+  bindSeg("seg-pvp-tactic", () => state.pvpRunning, (val) => {
+    $("pvp-tactic").value = val;
   });
+  bindSeg("seg-pvp-ult-mode", () => state.pvpRunning);
+  bindChip("chip-pvp-slope-walk", () => state.pvpRunning);
+  bindChip("chip-pvp-flight", () => state.pvpRunning);
+  bindChip("chip-pvp-props", () => state.pvpRunning);
+  bindChip("chip-pvp-popups", () => state.pvpRunning);
+  bindChip("chip-pvp-flip", () => state.pvpRunning);
+
+  bindSeg("seg-afk-launch", () => state.afkRunning, (val) => {
+    const isFull = val === "full";
+    setChip("chip-afk-boot", isFull);
+    setChip("chip-afk-login", isFull);
+    if (isFull) {
+      setChip("chip-afk-room", true);
+      setChip("chip-afk-watchdog", true);
+    }
+  });
+  bindSeg("seg-afk-quota-mode", () => state.afkRunning, syncAfkMatchLimitUi);
+  bindChip("chip-afk-boot", () => state.afkRunning, syncAfkLaunchSegFromChips);
+  bindChip("chip-afk-login", () => state.afkRunning, syncAfkLaunchSegFromChips);
+  bindChip("chip-afk-signin", () => state.afkRunning);
+  bindChip("chip-afk-loadout", () => state.afkRunning);
+  bindChip("chip-afk-room", () => state.afkRunning);
+  bindChip("chip-afk-watchdog", () => state.afkRunning);
+  bindSeg("seg-afk-sniper", () => state.afkRunning, syncAfkStrategyInputs);
+  bindSeg("seg-afk-action", () => state.afkRunning, (val) => {
+    $("afk-turn-action").value = val;
+    syncAfkStrategyInputs();
+  });
+  bindChip("chip-afk-popups", () => state.afkRunning);
+  bindChip("chip-afk-flip", () => state.afkRunning);
+
+  // Modal segmented controls & server equipment chips
+  bindSeg("seg-set-hk", null);
+  bindSeg("seg-set-hud", null);
+  bindSeg("seg-set-record", null);
+  bindSeg("seg-va-enabled", null);
+  bindSeg("seg-batch-multi", null);
+  bindChip("chip-sv-chalice", null);
+  bindChip("chip-sv-handheld", null);
+  bindChip("chip-sv-monocle", null);
+  bindChip("chip-sv-azure", null);
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -1779,9 +1887,9 @@
       if (p) p.params.units_per_screen = upsVal;
       c.angle_min = parseFloat($("set-ang-min").value) || 10;
       c.angle_max = parseFloat($("set-ang-max").value) || 85;
-      c.global_hotkeys = $("set-global-hk").checked;
-      c.auto_mini_hud = $("set-auto-hud").checked;
-      c.record_matches = $("set-record").checked;
+      c.global_hotkeys = segValue("seg-set-hk", "on") === "on";
+      c.auto_mini_hud = segValue("seg-set-hud", "on") === "on";
+      c.record_matches = segValue("seg-set-record", "on") === "on";
       c.capture_mode = $("set-capture-mode").value;
       c.farm_device_serial = $("set-adb-serial").value;
     });
@@ -1811,7 +1919,7 @@
           username: uname,
           password: pwd === "" ? null : pwd,
           remark: $("va-remark").value.trim(),
-          enabled: $("va-enabled").checked,
+          enabled: segValue("seg-va-enabled", "on") === "on",
           daily_target_override: parseInt($("va-quota").value, 10) || 0,
         },
       });
@@ -1867,10 +1975,10 @@
     $("sv-comp").value = "";
     $("sv-quota").value = 15;
     $("sv-drop").value = "每日 15 镜片";
-    $("sv-eq-chalice").checked = true;
-    $("sv-eq-handheld").checked = true;
-    $("sv-eq-monocle").checked = true;
-    $("sv-eq-azure").checked = false;
+    setChip("chip-sv-chalice", true);
+    setChip("chip-sv-handheld", true);
+    setChip("chip-sv-monocle", true);
+    setChip("chip-sv-azure", false);
     state.selectedServerCustomRules = [];
     renderCustomEquipChips();
     $("btn-sv-del").disabled = true;
@@ -1921,7 +2029,7 @@
       return;
     }
     const rules = [];
-    if ($("sv-eq-chalice").checked) {
+    if (isChip("chip-sv-chalice")) {
       rules.push({
         key: "forbidden_blood_chalice",
         label: "禁忌血杯（扣血宝物）",
@@ -1930,7 +2038,7 @@
         template_relpath: "assets/templates/common/chalice_icon_raw.png",
       });
     }
-    if ($("sv-eq-handheld").checked) {
+    if (isChip("chip-sv-handheld")) {
       rules.push({
         key: "handheld_weapon",
         label: "手持类武器（神枪手前置）",
@@ -1939,7 +2047,7 @@
         template_relpath: "",
       });
     }
-    if ($("sv-eq-monocle").checked) {
+    if (isChip("chip-sv-monocle")) {
       rules.push({
         key: "monocle_lens",
         label: "镜片（对局掉落装）",
@@ -1948,7 +2056,7 @@
         template_relpath: "",
       });
     }
-    if ($("sv-eq-azure").checked) {
+    if (isChip("chip-sv-azure")) {
       rules.push({
         key: "azure_star",
         label: "蔚蓝之星（专属掉落装）",
@@ -2038,7 +2146,7 @@
       showToast("队列为空，请先导入或添加至少一个账号任务");
       return;
     }
-    const concurrent = $("batch-concurrent").checked;
+    const concurrent = segValue("seg-batch-multi", "seq") === "concurrent";
     closeAllModals();
     if (state.batchModalCaller === "util") {
       state.utilConcurrentMulti = concurrent;
@@ -2090,6 +2198,7 @@
       await invoke("stop_battle_ai");
       return;
     }
+    const ultMode = segValue("seg-pvp-ult-mode", "break_first");
     try {
       await invoke("start_battle_ai", {
         req: {
@@ -2097,21 +2206,21 @@
           server_id: $("pvp-srv").value,
           account_id: $("pvp-acc").value,
           max_matches: parseInt($("pvp-max-matches").value, 10) || 0,
-          auto_start_room: $("pvp-auto-start").checked,
-          auto_boot: $("pvp-auto-boot").checked,
-          auto_login: $("pvp-auto-login").checked,
-          auto_room: $("pvp-auto-room").checked,
-          watchdog: $("pvp-watchdog").checked,
+          auto_start_room: segValue("seg-pvp-autostart", "auto") === "auto",
+          auto_boot: isChip("chip-pvp-boot"),
+          auto_login: isChip("chip-pvp-login"),
+          auto_room: isChip("chip-pvp-room"),
+          watchdog: isChip("chip-pvp-watchdog"),
           post_action: $("pvp-post-action").value,
           tactic: $("pvp-tactic").value,
-          allow_slope_walk: $("pvp-slope-walk").checked,
-          allow_flight_escape: $("pvp-flight").checked,
-          use_props: $("pvp-props").checked,
-          use_ult: $("pvp-ult").checked,
-          ult_pierces_terrain: $("pvp-ult-pierce").checked,
+          allow_slope_walk: isChip("chip-pvp-slope-walk"),
+          allow_flight_escape: isChip("chip-pvp-flight"),
+          use_props: isChip("chip-pvp-props"),
+          use_ult: ultMode !== "off",
+          ult_pierces_terrain: ultMode === "pierce",
           weapon_crater_mode: $("pvp-crater-mode")?.value || "auto",
-          quick_flip: $("pvp-quick-flip").checked,
-          auto_popups: $("pvp-auto-popups").checked,
+          quick_flip: isChip("chip-pvp-flip"),
+          auto_popups: isChip("chip-pvp-popups"),
         },
       });
       renderPvpStats(true, null, null);
@@ -2126,9 +2235,7 @@
   });
 
   // AFK controls
-  $("afk-use-sniper").addEventListener("change", syncAfkStrategyInputs);
   $("afk-turn-action").addEventListener("change", syncAfkStrategyInputs);
-  $("afk-respect-quota").addEventListener("change", syncAfkMatchLimitUi);
   $("afk-post-action").addEventListener("change", syncAfkMatchLimitUi);
   $("afk-max-matches").addEventListener("input", syncAfkMatchLimitUi);
 
@@ -2137,23 +2244,23 @@
       await invoke("start_afk_orchestrator", {
         req: {
           jobs,
-          auto_boot_emulator: $("afk-auto-boot").checked,
-          auto_launch_and_login: $("afk-auto-login").checked,
-          auto_daily_signin: $("afk-daily-signin").checked,
-          verify_and_equip_loadout: $("afk-verify-loadout").checked,
-          auto_enter_hall_create_room: $("afk-enter-room").checked,
-          watchdog_auto_heal: $("afk-watchdog").checked,
-          respect_daily_quota: $("afk-respect-quota").checked,
+          auto_boot_emulator: isChip("chip-afk-boot"),
+          auto_launch_and_login: isChip("chip-afk-login"),
+          auto_daily_signin: isChip("chip-afk-signin"),
+          verify_and_equip_loadout: isChip("chip-afk-loadout"),
+          auto_enter_hall_create_room: isChip("chip-afk-room"),
+          watchdog_auto_heal: isChip("chip-afk-watchdog"),
+          respect_daily_quota: segValue("seg-afk-quota-mode", "quota") === "quota",
           post_finish_action: $("afk-post-action").value,
           concurrent_multi_instance: !!concurrentMulti,
-          use_sniper_skill: $("afk-use-sniper").checked,
+          use_sniper_skill: segValue("seg-afk-sniper", "on") === "on",
           afk_turn_action: $("afk-turn-action").value,
           self_buff_taps: parseInt($("afk-buff-taps").value, 10) || 2,
           self_move_hold_ms: parseInt($("afk-move-ms").value, 10) || 0,
           self_fire_hold_ms: parseInt($("afk-hold-ms").value, 10) || 65,
           manual_max_matches: parseInt($("afk-max-matches").value, 10) || 0,
-          auto_dismiss_popups: $("afk-auto-popups").checked,
-          quick_flip_card: $("afk-quick-flip").checked,
+          auto_dismiss_popups: isChip("chip-afk-popups"),
+          quick_flip_card: isChip("chip-afk-flip"),
         },
       });
       renderAfkStats(true, null, null);

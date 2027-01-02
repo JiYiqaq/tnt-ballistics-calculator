@@ -1,6 +1,6 @@
 {
   "productName": "TNT 弹道计算器",
-  "version": "3.6.0",
+  "version": "3.6.1",
   "identifier": "com.jiyiqaq.tnt-ballistics-rust",
   "build": {
     "frontendDist": "../../frontend"

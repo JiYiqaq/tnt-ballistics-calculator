@@ -18,7 +18,7 @@
           </svg>
         </div>
         <span class="tb-title">TNT 弹道计算器</span>
-        <span id="lbl-version" class="tb-ver">v3.6.0</span>
+        <span id="lbl-version" class="tb-ver">v3.6.1</span>
       </div>
 
       <div class="tb-drag-spacer" data-tauri-drag-region>
@@ -274,13 +274,16 @@
                 <span class="hero-heading">AI 自动对战</span>
                 <span class="status-pill" id="pvp-hero-tag">零启动 · 保留当前高战装备</span>
               </div>
-              <div class="field-inline" style="gap:10px;">
+              <div class="field-inline" style="gap:8px;">
                 <span class="calc-lbl">连战局数</span>
                 <div class="unit-input" style="flex:0 0 106px;">
                   <input id="pvp-max-matches" type="number" min="0" max="999" value="1" style="height:26px;" title="默认 1 局（打完自动停止）；设为 0 持续连战" />
                   <span id="pvp-max-unit">局</span>
                 </div>
-                <label class="sw-inline"><input id="pvp-auto-start" class="sw-input" type="checkbox" checked /> 房间自动点【开始游戏】</label>
+                <div class="seg-group" id="seg-pvp-autostart" style="width:176px;">
+                  <button type="button" class="seg-btn active" data-val="auto" title="在房间内自动点击【开始游戏】">自动点开始</button>
+                  <button type="button" class="seg-btn" data-val="manual" title="停在房间等待你手动点【开始游戏】">手动点开始</button>
+                </div>
               </div>
             </div>
             <button id="btn-pvp-toggle" class="btn btn-primary btn-hero">
@@ -312,12 +315,16 @@
               </div>
 
               <div class="card">
-                <div class="section-title">零启动全自动进房流程</div>
-                <div class="sw-grid">
-                  <label class="sw-tile"><span class="sw-label">自动冷启动模拟器</span><input id="pvp-auto-boot" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile"><span class="sw-label">自动拉起填号登录</span><input id="pvp-auto-login" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile"><span class="sw-label">自动进厅建 1v1 房</span><input id="pvp-auto-room" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile"><span class="sw-label">闪退断线自愈续战</span><input id="pvp-watchdog" class="sw-input" type="checkbox" checked /></label>
+                <div class="section-title">启动与进房托管方式</div>
+                <div class="seg-group full" id="seg-pvp-launch" style="margin-bottom:6px;">
+                  <button type="button" class="seg-btn active" data-val="full" title="从桌面零启动：自动冷启模拟器、拉起登录、进厅建 1v1 房与断线自愈">零启动一条龙</button>
+                  <button type="button" class="seg-btn" data-val="takeover" title="已在房间或战斗中：跳过开机与登录建房，直接接管当前战局">当前画面接管</button>
+                </div>
+                <div class="chip-grid-4">
+                  <button type="button" id="chip-pvp-boot" class="chip-btn compact active" title="模拟器未开机时自动冷启动">冷启模拟器</button>
+                  <button type="button" id="chip-pvp-login" class="chip-btn compact active" title="自动拉起客户端并填号登录">自动登录</button>
+                  <button type="button" id="chip-pvp-room" class="chip-btn compact active" title="自动进入大厅创建 1v1 竞技房">自动建房</button>
+                  <button type="button" id="chip-pvp-watchdog" class="chip-btn compact active" title="闪退或掉线时自动重拉续战">断线自愈</button>
                 </div>
                 <div class="field-inline" style="margin-top:6px;">
                   <span class="lbl">收工动作</span>
@@ -330,14 +337,25 @@
               </div>
 
               <div class="card" style="flex:1;">
-                <div class="section-title">武器角度、斜坡走位与连招策略</div>
+                <div class="section-title">弹道战术、大招与连招策略</div>
                 <select id="pvp-tactic" hidden>
                   <option value="smart_siege">智能越障 + 破掩体</option>
                   <option value="high_lob">高抛吊射优先</option>
                 </select>
-                <div class="seg-group full" id="seg-pvp-tactic" style="margin-bottom:6px;">
-                  <button type="button" class="seg-btn active" data-val="smart_siege" title="优先武器允许角越障，薄底/悬空自动坑杀，厚障双+2强穿">智能越障 + 坑杀/破障</button>
-                  <button type="button" class="seg-btn" data-val="high_lob" title="武器扇区内高仰角灌顶 + 满体力连招">高抛吊射优先</button>
+                <div class="field-inline" style="margin-bottom:6px;">
+                  <span class="lbl">主战术</span>
+                  <div class="seg-group" id="seg-pvp-tactic" style="flex:1;">
+                    <button type="button" class="seg-btn active" data-val="smart_siege" title="优先武器允许角越障，薄底/悬空自动坑杀，厚障双+2强穿">智能越障 + 坑杀/破障</button>
+                    <button type="button" class="seg-btn" data-val="high_lob" title="武器扇区内高仰角灌顶 + 满体力连招">高抛吊射优先</button>
+                  </div>
+                </div>
+                <div class="field-inline" style="margin-bottom:6px;">
+                  <span class="lbl">满怒大招</span>
+                  <div class="seg-group" id="seg-pvp-ult-mode" style="flex:1;">
+                    <button type="button" class="seg-btn active" data-val="break_first" title="怒气满自动放大招，若前方有障则先用 22 打通再放">遇障先破障</button>
+                    <button type="button" class="seg-btn" data-val="pierce" title="仅装备穿墙/无视障碍类大招武器时选用，遇障也直接放大">穿墙直接放</button>
+                    <button type="button" class="seg-btn" data-val="off" title="保留怒气，不自动释放大招">不自动放大</button>
+                  </div>
                 </div>
                 <div class="field-inline" style="margin-bottom:6px;" title="决定如何权衡【双增伤打血】与【+2/+2+2/三叉 挖坑坑杀】；默认按实战弹坑前后掩码差分自动在线学习当前武器挖坑深浅与形状">
                   <span class="lbl">武器弹坑</span>
@@ -348,16 +366,15 @@
                     <option value="light_dps">浅小坑纯输出（几乎挖不动地形，全程优先双增伤）</option>
                   </select>
                 </div>
-                <div class="sw-stack">
-                  <label class="sw-tile compact" title="武器允许角度受限、被挡或脚下薄底濒危将掉虚空时，自动左右走位找斜坡或厚实掩体自救"><span class="sw-label">角度受限/被挡/脚下薄底濒危时自动走位自救</span><input id="pvp-slope-walk" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile compact" title="遇不可破坏障碍、深坑卡位或脚下随时坠崖且走不出时，自动用【飞行】安全换位到厚实地基"><span class="sw-label">死角/濒危防被坑自动用【飞行】撤到厚地基</span><input id="pvp-flight" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile compact" title="实底/不可破地基/残血优先双增伤打血；敌方立于可破薄底或悬崖边自动切 +2/+2+2/三叉 坑杀；被掩体挡住自动 +2 破障"><span class="sw-label">智能连招：实底双增伤 · 可坑杀/破障自动 +2</span><input id="pvp-props" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile compact" title="怒气满自动释放大招（有障碍物先用 22 打通，无障再放）"><span class="sw-label">怒气满自动放大招（遇障先 22 打通）</span><input id="pvp-ult" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile compact" title="仅装备穿墙/无视障碍类大招武器时开启"><span class="sw-label">当前武器大招可穿墙（遇障也直接放大招）</span><input id="pvp-ult-pierce" class="sw-input" type="checkbox" /></label>
+                <div class="chip-grid-3">
+                  <button type="button" id="chip-pvp-slope-walk" class="chip-btn active" title="角度受限、被挡或脚下薄底濒危时，自动广域走位找斜坡或厚实掩体">广域走位自救</button>
+                  <button type="button" id="chip-pvp-flight" class="chip-btn active" title="死角、不可破障碍或脚下濒危且走不出时，用【飞行】撤向厚地基">飞行撤离避坑</button>
+                  <button type="button" id="chip-pvp-props" class="chip-btn active" title="实底/残血优先双增伤，可坑杀/破障自动切 +2/+2+2/三叉">智能增伤/+2</button>
                 </div>
                 <div class="misc-row">
-                  <label class="sw-inline"><input id="pvp-auto-popups" class="sw-input" type="checkbox" checked /> 自动关结算弹窗</label>
-                  <label class="sw-inline" style="margin-left:10px;"><input id="pvp-quick-flip" class="sw-input" type="checkbox" checked /> 赛后翻牌加速</label>
+                  <span class="lbl">结算辅助</span>
+                  <button type="button" id="chip-pvp-popups" class="chip-btn compact active" style="flex:1;">自动关结算弹窗</button>
+                  <button type="button" id="chip-pvp-flip" class="chip-btn compact active" style="flex:1;">赛后翻牌加速</button>
                 </div>
               </div>
             </div>
@@ -437,15 +454,28 @@
               </div>
 
               <div class="card">
-                <div class="section-title">自动化流程模块</div>
-                <div class="sw-grid">
-                  <label class="sw-tile"><span class="sw-label">自动冷启动模拟器</span><input id="afk-auto-boot" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile"><span class="sw-label">自动拉起填号登录</span><input id="afk-auto-login" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile"><span class="sw-label">战前核对换挂机装</span><input id="afk-verify-loadout" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile"><span class="sw-label">自动进厅建 1v1 房</span><input id="afk-enter-room" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile"><span class="sw-label">闪退断线自愈续刷</span><input id="afk-watchdog" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile"><span class="sw-label">刷满配额自动停止</span><input id="afk-respect-quota" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile span-2"><span class="sw-label">签到本自动双签（进城一签 + 满配额回主页二签）</span><input id="afk-daily-signin" class="sw-input" type="checkbox" checked /></label>
+                <div class="section-title">启动与挂机流程控制</div>
+                <div class="field-inline" style="margin-bottom:6px;">
+                  <span class="lbl">启动方式</span>
+                  <div class="seg-group" id="seg-afk-launch" style="flex:1;">
+                    <button type="button" class="seg-btn active" data-val="full" title="从桌面自动开机、登录、签到、换装、建房与断线自愈">零启动一条龙</button>
+                    <button type="button" class="seg-btn" data-val="takeover" title="跳过开机与登录，直接从当前已登录游戏接管">当前画面接管</button>
+                  </div>
+                </div>
+                <div class="field-inline" style="margin-bottom:6px;">
+                  <span class="lbl">目标模式</span>
+                  <div class="seg-group" id="seg-afk-quota-mode" style="flex:1;">
+                    <button type="button" class="seg-btn active" data-val="quota" title="刷满账号今日配额自动停止或切下一账号">按每日配额停</button>
+                    <button type="button" class="seg-btn" data-val="manual" title="忽略每日配额，按下方手动局数或无限循环挂机">手动局数 / 无限</button>
+                  </div>
+                </div>
+                <div class="chip-grid-3">
+                  <button type="button" id="chip-afk-signin" class="chip-btn compact active" title="登录进城首次签到 + 满配额回主页二次签到">签到本双签</button>
+                  <button type="button" id="chip-afk-loadout" class="chip-btn compact active" title="战前自动核对并穿戴挂机/掉落装备，轻装降血">战前换挂机装</button>
+                  <button type="button" id="chip-afk-room" class="chip-btn compact active" title="自动进入游戏大厅创建 1v1 竞技房间">自动建 1v1 房</button>
+                  <button type="button" id="chip-afk-boot" class="chip-btn compact active" title="模拟器未启动时自动冷启动">冷启模拟器</button>
+                  <button type="button" id="chip-afk-login" class="chip-btn compact active" title="自动拉起游戏客户端并填号登录">自动填号登录</button>
+                  <button type="button" id="chip-afk-watchdog" class="chip-btn compact active" title="闪退或掉线时看门狗自动重拉续刷">断线自愈续刷</button>
                 </div>
                 <div class="field-inline" style="margin-top:6px;">
                   <span class="lbl">收工动作</span>
@@ -466,7 +496,11 @@
                   <option value="pass_turn">直接按 PASS 跳过回合</option>
                 </select>
                 <div class="field-inline" style="margin-bottom:6px;">
-                  <label class="sw-inline" title="神枪手就绪时优先锁敌；关闭后跳过神枪手步骤"><input id="afk-use-sniper" class="sw-input" type="checkbox" checked /> 用神枪手</label>
+                  <span class="lbl">神枪手</span>
+                  <div class="seg-group" id="seg-afk-sniper" style="width:166px; flex-shrink:0;">
+                    <button type="button" class="seg-btn active" data-val="on" title="神枪手就绪时优先锁敌">优先用</button>
+                    <button type="button" class="seg-btn" data-val="off" title="跳过神枪手步骤，直接执行冷却打法">不用</button>
+                  </div>
                   <div class="seg-group" id="seg-afk-action" style="flex:1;">
                     <button type="button" class="seg-btn active" data-val="self_damage" title="血杯增伤扣血速结">增伤自杀</button>
                     <button type="button" class="seg-btn" data-val="dig_bury" title="+2 + ×3 技能砸脚下自埋">2+3 挖坑</button>
@@ -494,13 +528,13 @@
 
                 <div class="field-inline">
                   <span id="afk-matches-lbl" class="lbl">配额局数</span>
-                  <div id="afk-quota-pill" class="quota-pill" title="已勾选【刷满配额自动停止】，目标局数由当前私服/账号每日配额自动接管">共 15 局 (按配额)</div>
+                  <div id="afk-quota-pill" class="quota-pill" title="当前按账号每日配额自动停，可在上方切换为手动局数">共 15 局 (按配额)</div>
                   <div id="afk-matches-input-wrap" class="unit-input" style="display:none;">
                     <input id="afk-max-matches" type="number" min="0" max="999" value="0" title="0 表示无限循环" />
                     <span id="afk-max-unit">局</span>
                   </div>
-                  <label class="sw-inline" style="margin-left:4px;"><input id="afk-auto-popups" class="sw-input" type="checkbox" checked /> 关弹窗</label>
-                  <label class="sw-inline"><input id="afk-quick-flip" class="sw-input" type="checkbox" checked /> 翻牌加速</label>
+                  <button type="button" id="chip-afk-popups" class="chip-btn compact active" style="margin-left:auto;">关弹窗</button>
+                  <button type="button" id="chip-afk-flip" class="chip-btn compact active">翻牌加速</button>
                 </div>
               </div>
             </div>
@@ -743,14 +777,30 @@
             </div>
 
             <span class="s-lbl">全局热键</span>
-            <label class="sw-inline"><input id="set-global-hk" class="sw-input" type="checkbox" checked /> 启用全局热键（F2 开关实时识别、F3 手动框选、F4 启停/急停挂机、F6 切敌）</label>
+            <div class="field-inline">
+              <div class="seg-group" id="seg-set-hk" style="width:168px; flex-shrink:0;">
+                <button type="button" class="seg-btn active" data-val="on">开启热键</button>
+                <button type="button" class="seg-btn" data-val="off">关闭</button>
+              </div>
+              <span class="set-hint">F2 识别 · F3 框选 · F4 启停/急停 · F6 切敌</span>
+            </div>
 
             <span class="s-lbl">迷你浮窗</span>
-            <label class="sw-inline"><input id="set-auto-hud" class="sw-input" type="checkbox" checked /> 开启实时识别时自动显示迷你浮窗（仅显示角度与力度，不挡游戏画面）</label>
+            <div class="field-inline">
+              <div class="seg-group" id="seg-set-hud" style="width:168px; flex-shrink:0;">
+                <button type="button" class="seg-btn active" data-val="on">自动显隐</button>
+                <button type="button" class="seg-btn" data-val="off">手动控制</button>
+              </div>
+              <span class="set-hint">开启实时识别时自动联动浮窗，仅显角度与力度</span>
+            </div>
 
             <span class="s-lbl">诊断与反馈</span>
             <div class="field-inline">
-              <label class="sw-inline" style="flex:1;"><input id="set-record" class="sw-input" type="checkbox" checked /> 后台记录最近 100 局对局与 10 次辅助会话（超限自动删最早）</label>
+              <div class="seg-group" id="seg-set-record" style="width:168px; flex-shrink:0;">
+                <button type="button" class="seg-btn active" data-val="on">记录 100 局</button>
+                <button type="button" class="seg-btn" data-val="off">关闭录制</button>
+              </div>
+              <div class="top-spacer"></div>
               <button id="btn-set-feedback" class="btn btn-sm">导出反馈包</button>
               <button id="btn-open-datadir" class="btn btn-sm">数据目录</button>
             </div>
@@ -833,7 +883,10 @@
           </div>
 
           <div class="field-inline" style="margin-top:10px;">
-            <label class="sw-inline"><input id="va-enabled" class="sw-input" type="checkbox" checked /> 参与批量轮刷</label>
+            <div class="seg-group" id="seg-va-enabled" style="width:168px;">
+              <button type="button" class="seg-btn active" data-val="on">参与轮刷</button>
+              <button type="button" class="seg-btn" data-val="off">暂停该号</button>
+            </div>
             <div class="top-spacer"></div>
             <button id="btn-va-save" class="btn btn-primary btn-sm">保存 / 更新账号</button>
             <button id="btn-va-reset" class="btn btn-sm">清零今日已刷</button>
@@ -891,12 +944,12 @@
         </div>
 
         <div class="card">
-          <div class="section-title">战前背包必检与自动穿戴项（按服独立生效）</div>
-          <div class="sw-grid">
-            <label class="sw-tile"><span class="sw-label">禁忌血杯（扣自己血宝物）</span><input id="sv-eq-chalice" class="sw-input" type="checkbox" checked /></label>
-            <label class="sw-tile"><span class="sw-label">手持类武器（神枪手前置）</span><input id="sv-eq-handheld" class="sw-input" type="checkbox" checked /></label>
-            <label class="sw-tile"><span class="sw-label">探索镜片（结算给物品）</span><input id="sv-eq-monocle" class="sw-input" type="checkbox" checked /></label>
-            <label class="sw-tile"><span class="sw-label">蔚蓝之星（Q7专属掉落装）</span><input id="sv-eq-azure" class="sw-input" type="checkbox" /></label>
+          <div class="section-title">战前背包必检与自动穿戴项（按服独立生效，点按切换）</div>
+          <div class="chip-grid-2">
+            <button type="button" id="chip-sv-chalice" class="chip-btn left active">禁忌血杯（扣自己血宝物）</button>
+            <button type="button" id="chip-sv-handheld" class="chip-btn left active">手持类武器（神枪手前置）</button>
+            <button type="button" id="chip-sv-monocle" class="chip-btn left active">探索镜片（结算给物品）</button>
+            <button type="button" id="chip-sv-azure" class="chip-btn left">蔚蓝之星（Q7专属掉落装）</button>
           </div>
           <div class="custom-eq-row">
             <div id="sv-custom-eq-wrap" class="custom-eq-list">附加新服专属装备模板：无</div>
@@ -922,7 +975,7 @@
       </div>
       <div class="modal-body">
         <div style="font-size:12px; color:var(--ink-2);">
-          同一模拟器实例内的多个账号会自动按顺序切号轮刷；分配到不同模拟器实例的任务可勾选【不同模拟器实例同时多开并发挂机】。
+          同一模拟器实例内的多个账号会自动按顺序切号轮刷；分配到不同模拟器实例的任务可在下方切换【多实例并发】。
         </div>
 
         <div class="field-inline" style="flex-wrap:wrap;">
@@ -953,7 +1006,10 @@
         </div>
       </div>
       <div class="modal-footer">
-        <label class="sw-inline" style="margin-right:auto;"><input id="batch-concurrent" class="sw-input" type="checkbox" /> 不同模拟器实例同时多开并发挂机</label>
+        <div class="seg-group" id="seg-batch-multi" style="width:228px; margin-right:auto;">
+          <button type="button" class="seg-btn active" data-val="seq">顺序切号轮刷</button>
+          <button type="button" class="seg-btn" data-val="concurrent">多实例同时并发</button>
+        </div>
         <button id="btn-batch-run" class="btn btn-primary">立即启动队列</button>
         <button class="btn close-modal">取消</button>
       </div>
