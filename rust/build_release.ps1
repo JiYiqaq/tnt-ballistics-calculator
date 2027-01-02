@@ -45,8 +45,10 @@ if (-not $ortDll) {
 }
 
 $onnxModel = Join-Path $repoRoot "assets\tnt_minimap_seg.onnx"
+$worldOnnxModel = Join-Path $repoRoot "assets\tnt_world_terrain.onnx"
 $tplDir = Join-Path $repoRoot "assets\templates\common"
 if (-not (Test-Path $onnxModel -PathType Leaf)) { throw "Missing ONNX model: $onnxModel" }
+if (-not (Test-Path $worldOnnxModel -PathType Leaf)) { throw "Missing World Terrain ONNX model: $worldOnnxModel" }
 if (-not (Test-Path $tplDir -PathType Container)) { throw "Missing UI templates dir: $tplDir" }
 
 # 1. Build Release binary
@@ -72,7 +74,8 @@ $manualText = @"
 一、目录内容说明（零 Python 依赖，解压整个文件夹即用）
 - TNT弹道计算器.exe                原生 Tauri v2 + Win32 桌面主程序
 - onnxruntime.dll                 ONNX Runtime 推理动态库 (CPUExecutionProvider)
-- assets/tnt_minimap_seg.onnx     小地图地形与顶棚语义分割模型 (3.94 MB)
+- assets/tnt_minimap_seg.onnx     小地图地形与顶棚语义分割模型 (82图 / 3.94 MB)
+- assets/tnt_world_terrain.onnx   主画面广域地表轮廓与坡度分割模型 (3.94 MB)
 - assets/templates/common/*.png   界面与背包装备识别模板 (22 张)
 - 使用说明.txt                    本说明文件
 
@@ -121,6 +124,7 @@ $exeDst = Join-Path $distAppDir "TNT弹道计算器.exe"
 Copy-Item $builtExe $exeDst -Force
 Copy-Item $ortDll (Join-Path $distAppDir "onnxruntime.dll") -Force
 Copy-Item $onnxModel (Join-Path $distAppDir "assets\tnt_minimap_seg.onnx") -Force
+Copy-Item $worldOnnxModel (Join-Path $distAppDir "assets\tnt_world_terrain.onnx") -Force
 Copy-Item (Join-Path $tplDir "*.png") (Join-Path $distAppDir "assets\templates\common") -Force
 [System.IO.File]::WriteAllText((Join-Path $distAppDir "使用说明.txt"), $manualText, $utf8NoBom)
 

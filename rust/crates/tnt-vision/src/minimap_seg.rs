@@ -21,7 +21,7 @@ pub const MODEL_W: usize = 320;
 const IM_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IM_INV_STD: [f32; 3] = [1.0 / 0.229, 1.0 / 0.224, 1.0 / 0.225];
 
-struct CountingSemaphore {
+pub(crate) struct CountingSemaphore {
     limit: usize,
     active: Mutex<usize>,
     cvar: Condvar,
@@ -36,7 +36,7 @@ impl CountingSemaphore {
         }
     }
 
-    fn acquire(&self) -> SemaphoreGuard<'_> {
+    pub(crate) fn acquire(&self) -> SemaphoreGuard<'_> {
         let mut guard = self.active.lock().unwrap();
         while *guard >= self.limit {
             guard = self.cvar.wait(guard).unwrap();
@@ -46,7 +46,7 @@ impl CountingSemaphore {
     }
 }
 
-struct SemaphoreGuard<'a> {
+pub(crate) struct SemaphoreGuard<'a> {
     sem: &'a CountingSemaphore,
 }
 
@@ -225,20 +225,23 @@ pub fn resolve_ort_dylib_path() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Build `(1, 6, 192, 320)` flat NCHW float32 tensor `[RGB_norm, CoordX, CoordY, PixelArtSharpness]`
-/// matching `tnt_calc/minimap_seg.py::build_6ch_input_f32` bit-for-bit.
-pub fn build_6ch_input_f32(crop_rgb_01: &RgbF32) -> Vec<f32> {
+/// Build `(1, 6, target_h, target_w)` flat NCHW float32 tensor `[RGB_norm, CoordX, CoordY, PixelArtSharpness]`.
+pub fn build_6ch_input_f32_sized(
+    crop_rgb_01: &RgbF32,
+    target_h: usize,
+    target_w: usize,
+) -> Vec<f32> {
     let mut clamped = crop_rgb_01.clone();
     for v in &mut clamped.data {
         *v = v.clamp(0.0, 1.0);
     }
-    let f = resize_rgb_bilinear(&clamped, MODEL_H, MODEL_W);
-    let plane = MODEL_H * MODEL_W;
+    let f = resize_rgb_bilinear(&clamped, target_h, target_w);
+    let plane = target_h * target_w;
     let mut out = vec![0.0f32; 6 * plane];
 
     let pixel_clamped = |y: isize, x: isize| -> [f32; 3] {
-        let yy = y.clamp(0, (MODEL_H - 1) as isize) as usize;
-        let xx = x.clamp(0, (MODEL_W - 1) as isize) as usize;
+        let yy = y.clamp(0, (target_h - 1) as isize) as usize;
+        let xx = x.clamp(0, (target_w - 1) as isize) as usize;
         f.pixel(yy, xx)
     };
     let max_abs_diff = |a: [f32; 3], b: [f32; 3]| -> f32 {
@@ -248,13 +251,13 @@ pub fn build_6ch_input_f32(crop_rgb_01: &RgbF32) -> Vec<f32> {
             .max((a[2] - b[2]).abs())
     };
 
-    for y in 0..MODEL_H {
-        let coord_y = -1.0 + 2.0 * (y as f32) / ((MODEL_H - 1) as f32);
+    for y in 0..target_h {
+        let coord_y = -1.0 + 2.0 * (y as f32) / ((target_h - 1).max(1) as f32);
         let yi = y as isize;
-        for x in 0..MODEL_W {
-            let coord_x = -1.0 + 2.0 * (x as f32) / ((MODEL_W - 1) as f32);
+        for x in 0..target_w {
+            let coord_x = -1.0 + 2.0 * (x as f32) / ((target_w - 1).max(1) as f32);
             let xi = x as isize;
-            let idx = y * MODEL_W + x;
+            let idx = y * target_w + x;
             let p = f.pixel(y, x);
             out[idx] = (p[0] - IM_MEAN[0]) * IM_INV_STD[0];
             out[plane + idx] = (p[1] - IM_MEAN[1]) * IM_INV_STD[1];
@@ -277,6 +280,67 @@ pub fn build_6ch_input_f32(crop_rgb_01: &RgbF32) -> Vec<f32> {
     }
     out
 }
+
+/// Build `(1, 6, 192, 320)` flat NCHW float32 tensor `[RGB_norm, CoordX, CoordY, PixelArtSharpness]`
+/// matching `tnt_calc/minimap_seg.py::build_6ch_input_f32` bit-for-bit.
+pub fn build_6ch_input_f32(crop_rgb_01: &RgbF32) -> Vec<f32> {
+    build_6ch_input_f32_sized(crop_rgb_01, MODEL_H, MODEL_W)
+}
+
+pub(crate) type SharedSessionBundle = (Arc<Mutex<Session>>, Option<Arc<CountingSemaphore>>, usize);
+
+/// Build an ORT `Session` reusing the process-global `ort::Environment`, thread config, and
+/// multi-instance concurrency semaphore from `minimap_seg`.
+pub(crate) fn build_shared_ort_session(
+    model_path: &std::path::Path,
+) -> Result<SharedSessionBundle, String> {
+    let mut st = state_lock()
+        .lock()
+        .map_err(|_| "ort_state_lock_poisoned".to_string())?;
+    if st.env.is_none() {
+        let env_res: Result<Environment, String> = if let Some(dylib_path) = resolve_ort_dylib_path() {
+            ort::init_from(&dylib_path)
+                .map_err(|e| format!("{e}"))
+                .and_then(|b| b.with_name("tnt_minimap_seg").build().map_err(|e| format!("{e}")))
+        } else {
+            ort::init()
+                .with_name("tnt_minimap_seg")
+                .build()
+                .map_err(|e| format!("{e}"))
+        };
+        let env = env_res.map_err(|e| format!("ort_init_error: {e}"))?;
+        env.set_log_level(ort::logging::LogLevel::Error);
+        st.env = Some(env);
+    }
+    let env = st.env.as_ref().unwrap();
+    let intra_threads = compute_intra_threads(st.concurrent_instances);
+    let sess = (|| -> Result<Session, String> {
+        let builder = Session::builder(env).map_err(|e| format!("{e}"))?;
+        let builder = builder
+            .with_optimization_level(GraphOptimizationLevel::All)
+            .map_err(|e| format!("{e}"))?;
+        let builder = builder
+            .with_intra_threads(intra_threads)
+            .map_err(|e| format!("{e}"))?;
+        let mut builder = builder
+            .with_inter_threads(1)
+            .map_err(|e| format!("{e}"))?;
+        builder
+            .commit_from_file(model_path)
+            .map_err(|e| format!("{e}"))
+    })()
+    .map_err(|e| format!("ort_session_error: {e}"))?;
+    Ok((Arc::new(Mutex::new(sess)), st.infer_sem.clone(), intra_threads))
+}
+
+pub(crate) fn current_shared_sem_and_threads() -> (Option<Arc<CountingSemaphore>>, usize) {
+    if let Ok(st) = state_lock().lock() {
+        return (st.infer_sem.clone(), compute_intra_threads(st.concurrent_instances));
+    }
+    (None, compute_intra_threads(1))
+}
+
+pub(crate) type SharedSemaphore = CountingSemaphore;
 
 fn get_or_init_session() -> (Option<Arc<Mutex<Session>>>, Option<Arc<CountingSemaphore>>) {
     let mut st = match state_lock().lock() {

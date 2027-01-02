@@ -7,6 +7,7 @@ pub mod hud_battle;
 pub mod memory;
 pub mod planner;
 pub mod power_bar;
+pub mod world_walk;
 
 pub use dial_ocr::{read_angle_dial_state, read_dial_center_number, AngleDialState};
 pub use executor::{BallisticShotReport, BallisticTurnExecutor, BattleDevice};
@@ -34,6 +35,7 @@ pub use power_bar::{
     estimate_power_bar_state, estimate_power_bar_state_ex, PowerChargeCalibrator, POWER_BAR_ROI,
     REAL_POWER_BAR_ROI,
 };
+pub use world_walk::{plan_world_slope_walk, WorldWalkInput, WorldWalkPlan};
 
 // ---- 1920x1080 Calibrated Pure-Touch Battle HUD Coordinates ----
 pub const DIAL_CENTER_XY: (f64, f64) = (0.1453, 0.7963);

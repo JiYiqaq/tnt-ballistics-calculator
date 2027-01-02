@@ -1175,3 +1175,184 @@ fn v3_0_1_regressions_past_90_slope_flight_ult_guard_walk_reverse_and_full_bar()
         rep_walk.planned_angle_deg
     );
 }
+
+#[test]
+fn v3_2_0_wide_world_walk_multi_turn_full_stamina_investment_and_edge_safety() {
+    use tnt_ai::{plan_world_slope_walk, WorldWalkInput};
+    use tnt_vision::{WorldSurfacePoint, WorldSurfaceProfile};
+
+    let params = PhysicsParams::default();
+
+    // Build a flat clean minimap terrain (no ceiling/mountains) so post-walk angle sector governs reachability
+    let mut mm_mask = Mask2D::zeros(180, 300);
+    for y in 125..175 {
+        for x in 10..290 {
+            mm_mask.set(y, x, true);
+        }
+    }
+    let det = FrameDetection {
+        terrain_mask: Some(mm_mask),
+        terrain_scale: 1.0,
+        minimap_bounds: Some((10, 10, 290, 175)),
+        box_rect: Some([80.0, 40.0, 220.0, 140.0]),
+        box_width: Some(140.0),
+        box_height: Some(100.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        self_dot: Some(DotCandidate {
+            x: 200.0,
+            y: 120.0,
+            score: 12.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: Some(DotCandidate {
+            x: 90.0,
+            y: 120.0,
+            score: 12.0,
+            ring_ratio: 1.0,
+        }),
+        dx: Some(9.4),
+        dy: Some(0.0),
+        facing: Some(-1),
+        ..Default::default()
+    };
+
+    // Helper: build a wide WorldSurfaceProfile centered at foot_rx=0.50 (gx=192)
+    let build_profile = |slope_fn: &dyn Fn(f64) -> f64| -> WorldSurfaceProfile {
+        let mut pts = Vec::new();
+        for gx in 60..=324usize {
+            let srx = 0.03 + (gx as f64 / 384.0) * 0.94;
+            let dx_n = srx - 0.50;
+            let sl_r = slope_fn(dx_n);
+            pts.push(WorldSurfacePoint {
+                grid_x: gx,
+                surface_y: 100.0,
+                screen_rx: srx,
+                screen_ry: 0.65,
+                dx_screen_norm: dx_n,
+                dy_screen_norm: 0.0,
+                slope_deg_right: sl_r,
+                ground_thickness_px: 12.0,
+                cliff_margin_norm: (srx - 0.17).min(0.83 - srx).max(0.0),
+                is_hud_occluded: false,
+            });
+        }
+        WorldSurfaceProfile {
+            foot_grid_x: 192,
+            foot_surface_y: 100.0,
+            foot_screen_rx: 0.50,
+            foot_screen_ry: 0.65,
+            foot_slope_deg_right: slope_fn(0.0),
+            left_min_rx: 0.17,
+            right_max_rx: 0.83,
+            points: pts,
+        }
+    };
+
+    // Case 1: Stuck on steep >90° slope (`[104°..135°]` facing left, cur_slope_right = -40° -> facing left uphill = +40°).
+    // Close stops (|dx| < 0.10) stay steep (-40°), while walking RIGHT by +0.135 screen width (~81% stamina!)
+    // reaches a flat plateau (`slope_right = 0°` -> Δθ = -40° -> sector becomes `[64°..95°]`, unlocking clean shot!).
+    let prof_far_escape = build_profile(&|dx_n| if dx_n >= 0.125 { 0.0 } else { -40.0 });
+    let dial_steep = AngleDialState {
+        facing: Some("left".to_string()),
+        angle_deg: Some(104.0),
+        sector_min_deg: Some(104.0),
+        sector_max_deg: Some(135.0),
+        confidence: 1.0,
+    };
+    let opts = PlanOptions {
+        det: Some(&det),
+        facing_sign: Some(-1),
+        known_weapon_span_deg: Some(31.0),
+        ..Default::default()
+    };
+    let wplan1 = plan_world_slope_walk(&WorldWalkInput {
+        profile: &prof_far_escape,
+        det: &det,
+        dial: &dial_steep,
+        cur_plan: None,
+        dx: 9.4,
+        dy: 0.0,
+        wind_eff: 0.0,
+        req_facing_sign: -1,
+        cur_stamina: 1.0,
+        ult_ready: false,
+        ult_pierces_terrain: false,
+        stamina_per_norm_x: 6.0,
+        observed_weapon_span_deg: Some(31.0),
+        params: &params,
+        opts: &opts,
+    })
+    .expect("must invest full stamina to reach multi-turn unobstructed plateau!");
+    assert_eq!(wplan1.walk_dir, "right");
+    assert!(wplan1.unlocks_clean_shot, "must unlock clean unobstructed shot");
+    assert!(
+        wplan1.uses_full_stamina_investment && wplan1.estimated_stamina_cost >= 0.70,
+        "must willingly invest >=70% stamina for multi-turn clean vantage! cost={}",
+        wplan1.estimated_stamina_cost
+    );
+    assert!(
+        wplan1.predicted_sector_lo <= 70,
+        "predicted sector must drop below 70° onto flat plateau: [{}..{}]",
+        wplan1.predicted_sector_lo,
+        wplan1.predicted_sector_hi
+    );
+
+    // Case 2: Already on clean comfortable flat ground `[48°..78°]` -> must stay put (None)!
+    let dial_comfy = AngleDialState {
+        facing: Some("left".to_string()),
+        angle_deg: Some(62.0),
+        sector_min_deg: Some(48.0),
+        sector_max_deg: Some(78.0),
+        confidence: 1.0,
+    };
+    let cur_clean = plan_ballistic_turn(9.4, 0.0, 0.0, &dial_comfy, &params, &opts);
+    assert!(cur_clean.is_some());
+    let prof_flat = build_profile(&|_| 0.0);
+    let wplan_stay = plan_world_slope_walk(&WorldWalkInput {
+        profile: &prof_flat,
+        det: &det,
+        dial: &dial_comfy,
+        cur_plan: cur_clean.as_ref(),
+        dx: 9.4,
+        dy: 0.0,
+        wind_eff: 0.0,
+        req_facing_sign: -1,
+        cur_stamina: 1.0,
+        ult_ready: false,
+        ult_pierces_terrain: false,
+        stamina_per_norm_x: 6.0,
+        observed_weapon_span_deg: Some(30.0),
+        params: &params,
+        opts: &opts,
+    });
+    assert!(
+        wplan_stay.is_none(),
+        "already unobstructed & comfortable -> must NOT waste stamina walking!"
+    );
+
+    // Case 3: Both a close stop (+0.04) and a far stop (+0.14) unlock flat unobstructed ground -> prefer closer!
+    let prof_near_and_far = build_profile(&|dx_n| if dx_n >= 0.035 { 0.0 } else { -40.0 });
+    let wplan_near = plan_world_slope_walk(&WorldWalkInput {
+        profile: &prof_near_and_far,
+        det: &det,
+        dial: &dial_steep,
+        cur_plan: None,
+        dx: 9.4,
+        dy: 0.0,
+        wind_eff: 0.0,
+        req_facing_sign: -1,
+        cur_stamina: 1.0,
+        ult_ready: false,
+        ult_pierces_terrain: false,
+        stamina_per_norm_x: 6.0,
+        observed_weapon_span_deg: Some(31.0),
+        params: &params,
+        opts: &opts,
+    })
+    .expect("must find clean near plateau");
+    assert!(
+        wplan_near.target_dx_screen_norm.abs() < 0.07,
+        "when near stop already unlocks clean shot, must pick closer stop to save stamina: dx={}",
+        wplan_near.target_dx_screen_norm
+    );
+}

@@ -12,8 +12,11 @@ use tnt_core::physics::{solve_force_for_angle, PhysicsParams, ShotBranch, ShotSo
 use tnt_platform::adb_driver::AdbDriver;
 use tnt_platform::frame::RgbFrame;
 use tnt_vision::{
-    apply_inworld_hp_fusion, check_trajectory_obstruction, detect_battle_chat_open,
-    detect_battle_info_rows, detect_inworld_hp_bars_both, FrameDetection, InWorldHpBar,
+    apply_inworld_hp_fusion, build_world_hud_occlusion_mask, check_trajectory_obstruction,
+    detect_battle_chat_open, detect_battle_info_rows, detect_inworld_hp_bars_both,
+    estimate_foot_norm_from_hp_bar, estimate_world_camera_scroll_norm_x,
+    extract_world_surface_profile, is_camera_clamped_at_edge, is_world_terrain_onnx_available,
+    predict_world_terrain_probs, should_tap_own_name_to_center, FrameDetection, InWorldHpBar,
     ObstructionResult,
 };
 
@@ -38,6 +41,7 @@ use crate::planner::{
 use crate::power_bar::{
     estimate_power_bar_state, estimate_power_bar_state_ex, PowerChargeCalibrator,
 };
+use crate::world_walk::{plan_world_slope_walk, WorldWalkInput};
 use crate::{
     BTN_ANGLE_DOWN, BTN_ANGLE_UP, BTN_BATTLE_INFO_TOGGLE, BTN_CHAT_TOGGLE, BTN_FACE_LEFT,
     BTN_FACE_RIGHT, BTN_FIRE, BTN_FLIGHT_SKILL, BTN_ULTIMATE_RAGE,
@@ -115,6 +119,10 @@ pub struct BallisticTurnExecutor<'a, D: BattleDevice> {
     analyze_fn: Option<AnalyzeCallback<'a>>,
     memory_store: Option<&'a BattleMemoryStore>,
     ms_per_deg: f64,
+    /// Online-calibrated walking speed in full-screen normalized width per millisecond (`~0.0375 / 300ms`).
+    walk_norm_x_per_ms: f64,
+    /// Online-calibrated stamina fraction consumed per 1.0 full-screen width walked (`~6.0`).
+    stamina_per_norm_x: f64,
     last_self_hp_bar: Option<InWorldHpBar>,
 }
 
@@ -140,6 +148,8 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             analyze_fn: None,
             memory_store: None,
             ms_per_deg,
+            walk_norm_x_per_ms: 0.000125,
+            stamina_per_norm_x: 6.0,
             last_self_hp_bar: None,
         }
     }
@@ -409,6 +419,436 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         0.0
     }
 
+    /// Ensure our own character is visible in the main viewport before running wide-band terrain analysis.
+    /// Respects map-edge camera clamping: skips tapping our own Battle Info row if the camera is already
+    /// pinned against the map's left/right border, and taps AT MOST ONCE per turn.
+    fn ensure_self_visible_in_main_viewport(
+        &mut self,
+        mut frame: RgbFrame,
+        mut det: FrameDetection,
+        match_team: &str,
+    ) -> (RgbFrame, FrameDetection) {
+        if !should_tap_own_name_to_center(&det, self.last_self_hp_bar.as_ref()) {
+            return (frame, det);
+        }
+        let (lc, rc) = is_camera_clamped_at_edge(&det);
+        if let Some(ref sb) = self.last_self_hp_bar {
+            if (sb.body_rx < 0.25 && lc) || (sb.body_rx > 0.75 && rc) {
+                return (frame, det);
+            }
+        }
+
+        let mut rows = detect_battle_info_rows(&frame);
+        if rows.is_empty() {
+            self.driver
+                .tap_norm(BTN_BATTLE_INFO_TOGGLE.0, BTN_BATTLE_INFO_TOGGLE.1);
+            if !self.sleep_check(0.40) {
+                return (frame, det);
+            }
+            if let Some(f_open) = self.grab(None) {
+                frame = f_open;
+                rows = detect_battle_info_rows(&frame);
+            }
+        }
+        // Row 0 in TNT's top-right Battle Info panel is always the local player's own name row
+        if let Some(self_row) = rows
+            .iter()
+            .find(|r| r.team == match_team)
+            .or_else(|| rows.first())
+            .cloned()
+        {
+            self.log("🎯 点击右上战斗信息己方名字行，将主画面镜头居中锁定自己以扫描广域地形...");
+            self.driver.tap_norm(self_row.tap_rx, self_row.ry);
+            if self.sleep_check(0.45) {
+                if let Some(f_pan) = self.grab(None) {
+                    frame = f_pan;
+                    if self.analyze_fn.is_some() {
+                        let raw_d = (self.analyze_fn.as_mut().unwrap())(&frame);
+                        det = self.enrich_detection(&frame, raw_d, match_team);
+                    } else {
+                        let (iw_b, iw_r) =
+                            detect_inworld_hp_bars_both(&frame, None, None, false, false);
+                        self.last_self_hp_bar = if match_team == "blue" { iw_b } else { iw_r };
+                    }
+                }
+            }
+        }
+        (frame, det)
+    }
+
+    /// Main-screen wide-band multi-step walk planner + segmented closed-loop executor.
+    /// Returns `(handled_by_world_planner, frame, det, dial, plan, dx, dy, wind_eff, moved_dir)`.
+    /// When `handled_by_world_planner == true`, the caller trusts its decision (including deliberate
+    /// stay-put) instead of falling back to the coarse minimap walker.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn maybe_reposition_world_wide(
+        &mut self,
+        mut frame: RgbFrame,
+        mut det: FrameDetection,
+        mut dial: AngleDialState,
+        mut plan: Option<BallisticShotPlan>,
+        mut dx: f64,
+        mut dy: f64,
+        mut wind_eff: f64,
+        mut req_facing_sign: i32,
+        req_facing: &str,
+        match_team: &str,
+        indestructible_zones: &[IndestructibleZone],
+        blocked_angle_bands: &[BlockedAngleBand],
+        turn_t0: Instant,
+    ) -> (
+        bool,
+        RgbFrame,
+        FrameDetection,
+        AngleDialState,
+        Option<BallisticShotPlan>,
+        f64,
+        f64,
+        f64,
+        Option<String>,
+    ) {
+        if !is_world_terrain_onnx_available() {
+            return (false, frame, det, dial, plan, dx, dy, wind_eff, None);
+        }
+        // Only spend latency on world-terrain inference when current position is actually suboptimal
+        let cur_past_90 = is_forward_sector_past_vertical(&dial, self.observed_weapon_span_deg);
+        let (raw_lo_chk, raw_hi_chk) =
+            resolve_raw_sector_bounds(&dial, self.observed_weapon_span_deg)
+                .unwrap_or_else(|| resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg));
+        let already_clean_and_comfy = plan.as_ref().is_some_and(|p| {
+            let margin = (p.target_angle_deg - raw_lo_chk).min(raw_hi_chk - p.target_angle_deg);
+            !p.is_dig_shot
+                && !p.indestructible_blocked
+                && !p.obstruction.ceiling_blocked
+                && !p.obstruction.out_of_bounds
+                && !cur_past_90
+                && margin >= 4
+                && raw_hi_chk <= 84
+                && p.target_force <= 88.0
+        });
+        if already_clean_and_comfy {
+            return (true, frame, det, dial, plan, dx, dy, wind_eff, None);
+        }
+
+        // Smart at-most-once camera centering (skips click if already centered or edge-clamped!)
+        let (f_c, d_c) = self.ensure_self_visible_in_main_viewport(frame, det, match_team);
+        frame = f_c;
+        det = d_c;
+
+        let Some(self_bar) = self.last_self_hp_bar.clone() else {
+            return (false, frame, det, dial, plan, dx, dy, wind_eff, None);
+        };
+        let (foot_rx, foot_ry) = estimate_foot_norm_from_hp_bar(&self_bar);
+        let Some((solid_p, surf_p)) =
+            predict_world_terrain_probs(&frame, Some(&det), Some((foot_rx, foot_ry)))
+        else {
+            return (false, frame, det, dial, plan, dx, dy, wind_eff, None);
+        };
+        let valid_hud = build_world_hud_occlusion_mask();
+        let Some(profile) =
+            extract_world_surface_profile(&solid_p, &surf_p, &valid_hud, foot_rx, foot_ry, &det)
+        else {
+            return (false, frame, det, dial, plan, dx, dy, wind_eff, None);
+        };
+
+        let cur_stamina = read_inworld_stamina_ratio(&frame, Some(&self_bar)).unwrap_or(1.0);
+        if cur_stamina < 0.14 {
+            return (true, frame, det, dial, plan, dx, dy, wind_eff, None);
+        }
+        let ult_ready = self.cfg.use_ultimate && detect_ultimate_ready(&frame).0;
+
+        let opts_plan = PlanOptions {
+            det: Some(&det),
+            trident_max_dx: self.cfg.trident_max_dx,
+            tactic_style: &self.cfg.tactic_style,
+            known_weapon_span_deg: self.observed_weapon_span_deg,
+            thick_obstacle_units: self.cfg.thick_obstacle_units,
+            indestructible_zones,
+            blocked_angle_bands,
+            facing_sign: Some(req_facing_sign),
+            angle_bounds_override: None,
+        };
+        let wplan_opt = plan_world_slope_walk(&WorldWalkInput {
+            profile: &profile,
+            det: &det,
+            dial: &dial,
+            cur_plan: plan.as_ref(),
+            dx,
+            dy,
+            wind_eff,
+            req_facing_sign,
+            cur_stamina,
+            ult_ready,
+            ult_pierces_terrain: self.cfg.ult_pierces_terrain,
+            stamina_per_norm_x: self.stamina_per_norm_x,
+            observed_weapon_span_deg: self.observed_weapon_span_deg,
+            params: &self.params,
+            opts: &opts_plan,
+        });
+
+        let Some(wplan) = wplan_opt else {
+            // Main-screen wide-band planner explicitly concluded staying put beats walking!
+            return (true, frame, det, dial, plan, dx, dy, wind_eff, None);
+        };
+
+        self.log(&format!(
+            "🗺️ {} (阵位分 {:.1} → {:.1})",
+            wplan.reason, wplan.stay_score, wplan.best_score
+        ));
+
+        let walk_dir = wplan.walk_dir.as_str();
+        let btn_walk = if walk_dir == "right" {
+            BTN_FACE_RIGHT
+        } else {
+            BTN_FACE_LEFT
+        };
+        let dir_cn = if walk_dir == "right" { "右▶" } else { "左◀" };
+
+        let mut remaining_dx = wplan.target_dx_screen_norm.abs();
+        let mut walked_total = 0.0f64;
+        let mut moved_dir: Option<String> = None;
+        let mut stall_cnt = 0usize;
+        let walk_t0 = Instant::now();
+        let max_walk_s = if wplan.uses_full_stamina_investment {
+            4.8
+        } else {
+            3.6
+        };
+        let max_segments: usize = if wplan.uses_full_stamina_investment { 6 } else { 4 };
+
+        for seg_idx in 0..max_segments {
+            if self.is_stopped() || remaining_dx <= 0.012 {
+                break;
+            }
+            // Hard 15-second turn clock guard: never burn past ~7.8s elapsed so dial servo + fire never time out!
+            if walk_t0.elapsed().as_secs_f64() >= max_walk_s
+                || turn_t0.elapsed().as_secs_f64() >= 7.8
+            {
+                self.log("⏱ 走位时间达到护栏上限，提前收步锁角开火防 15s 超时");
+                break;
+            }
+
+            let raw_ms = (remaining_dx / self.walk_norm_x_per_ms).round();
+            let seg_ms = raw_ms.clamp(160.0, 520.0) as i32;
+            self.set_state(
+                "BALLISTIC_SLOPE",
+                &format!(
+                    "主画面多步走位 ({dir_cn} 第{}段 {seg_ms}ms)",
+                    seg_idx + 1
+                ),
+                &format!(
+                    "目标改角 {:+.0}° → [{}°..{}°]",
+                    wplan.predicted_delta_deg,
+                    wplan.predicted_sector_lo,
+                    wplan.predicted_sector_hi
+                ),
+            );
+
+            let frame_before = frame.clone();
+            let box_before = det.box_rect;
+            let bar_before = self.last_self_hp_bar.clone();
+            let stam_before = read_inworld_stamina_ratio(&frame, bar_before.as_ref());
+
+            self.driver.touch_hold_norm(btn_walk.0, btn_walk.1, seg_ms);
+            moved_dir = Some(walk_dir.to_string());
+            if !self.sleep_check((self.cfg.step_delay_s * 0.75).max(0.14)) {
+                break;
+            }
+
+            let Some(f_seg) = self.grab(None) else {
+                break;
+            };
+            frame = f_seg;
+            if self.analyze_fn.is_some() {
+                let raw_d = (self.analyze_fn.as_mut().unwrap())(&frame);
+                det = self.enrich_detection(&frame, raw_d, match_team);
+                if let Some(d_dx) = det.dx.filter(|&v| v > 0.05) {
+                    dx = d_dx;
+                }
+                if let Some(d_dy) = det.dy {
+                    dy = d_dy;
+                }
+                if let Some(f) = det.facing.filter(|&v| v == -1 || v == 1) {
+                    req_facing_sign = f;
+                }
+                let w_dir = det.wind_dir.filter(|&v| (-1..=1).contains(&v)).unwrap_or(0);
+                let w_mag = det.wind_mag.unwrap_or(0.0);
+                wind_eff = round_n(w_dir as f64 * w_mag * req_facing_sign as f64, 2);
+            } else {
+                let (iw_b, iw_r) = detect_inworld_hp_bars_both(&frame, None, None, false, false);
+                self.last_self_hp_bar = if match_team == "blue" { iw_b } else { iw_r };
+            }
+
+            // Measure true horizontal world walk distance via bar displacement + parallax-free camera scroll!
+            // Minimap `box_rect` moves at exact 100% foreground world speed (zero sky/castle parallax lag!);
+            // falls back to main-screen NCC visual odometry when `box_rect` is temporarily absent.
+            let bar_after = self.last_self_hp_bar.clone();
+            let stam_after = read_inworld_stamina_ratio(&frame, bar_after.as_ref());
+            let mut seg_dx = (seg_ms as f64) * self.walk_norm_x_per_ms;
+            if let (Some(ref b1), Some(ref b2)) = (&bar_before, &bar_after) {
+                let bar_dx = b2.body_rx - b1.body_rx;
+                let cam_dx_mm = match (box_before, det.box_rect) {
+                    (Some([x1a, _, x2a, _]), Some([x1b, _, x2b, _])) => {
+                        let bw = (0.5 * ((x2a - x1a) + (x2b - x1b))).max(20.0);
+                        let delta_mm = 0.5 * ((x1b - x1a) + (x2b - x2a));
+                        let cam_n = (delta_mm / bw) * 0.94;
+                        if cam_n.abs() <= 0.35 {
+                            Some(cam_n)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let cam_dx = cam_dx_mm.unwrap_or_else(|| {
+                    estimate_world_camera_scroll_norm_x(&frame_before, &frame, b1.body_rx)
+                        .filter(|&(_, ncc)| ncc >= 0.65)
+                        .map(|(c, _)| c)
+                        .unwrap_or(0.0)
+                });
+                let signed_dx = bar_dx + cam_dx;
+                let expected_sign = if walk_dir == "right" { 1.0 } else { -1.0 };
+                let progress = (signed_dx * expected_sign).max(0.0);
+                seg_dx = progress;
+
+                // Online speed & stamina-rate self-calibration
+                if progress >= 0.012 && seg_ms >= 180 {
+                    let obs_speed = progress / seg_ms as f64;
+                    self.walk_norm_x_per_ms =
+                        (0.65 * self.walk_norm_x_per_ms + 0.35 * obs_speed).clamp(0.00005, 0.00035);
+                }
+                if let (Some(sb), Some(sa)) = (stam_before, stam_after) {
+                    let drop = sb - sa;
+                    if drop >= 0.04 && progress >= 0.014 {
+                        let obs_rate = drop / progress;
+                        self.stamina_per_norm_x =
+                            (0.65 * self.stamina_per_norm_x + 0.35 * obs_rate).clamp(2.2, 12.0);
+                    }
+                }
+            }
+
+            walked_total += seg_dx;
+            remaining_dx = (remaining_dx - seg_dx).max(0.0);
+
+            if stam_after.is_some_and(|s| s < 0.06) {
+                self.log("⚡ 本回合体力已全部投入战略换位，立即停步锁角发射（平A/必杀）");
+                break;
+            }
+            if seg_dx < 0.005 {
+                stall_cnt += 1;
+                if stall_cnt >= 2 || (seg_ms >= 350 && seg_dx < 0.003) {
+                    self.log("🧱 检测到分段走位遇微地形阻挡或体力耗尽，提前停步");
+                    break;
+                }
+            } else {
+                stall_cnt = 0;
+            }
+
+            // Early-stop check when walking toward the enemy (already facing enemy -> 0 extra turn taps!)
+            if walk_dir == req_facing {
+                let d_chk = read_angle_dial_state(&frame);
+                if d_chk.facing.as_deref() == Some(req_facing)
+                    && (d_chk.sector_min_deg.is_some() || d_chk.angle_deg.is_some())
+                {
+                    dial = d_chk;
+                    let opts_now = PlanOptions {
+                        det: Some(&det),
+                        trident_max_dx: self.cfg.trident_max_dx,
+                        tactic_style: &self.cfg.tactic_style,
+                        known_weapon_span_deg: self.observed_weapon_span_deg,
+                        thick_obstacle_units: self.cfg.thick_obstacle_units,
+                        indestructible_zones,
+                        blocked_angle_bands,
+                        facing_sign: Some(req_facing_sign),
+                        angle_bounds_override: None,
+                    };
+                    let p_now = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts_now);
+                    if let Some(pn) = p_now {
+                        if !pn.is_dig_shot
+                            && !pn.indestructible_blocked
+                            && !pn.obstruction.ceiling_blocked
+                            && !pn.obstruction.out_of_bounds
+                            && pn.target_force <= 90.0
+                        {
+                            self.log(&format!(
+                                "✅ 第 {} 段走位后已提前解锁无障直击（实测 {}° / {:.1}力），提前收步省体力！",
+                                seg_idx + 1,
+                                pn.target_angle_deg,
+                                pn.target_force
+                            ));
+                            plan = Some(pn);
+                            return (true, frame, det, dial, plan, dx, dy, wind_eff, moved_dir);
+                        }
+                    }
+                }
+            }
+        }
+
+        // If we walked backwards away from the enemy, tap once to turn back toward the enemy
+        if moved_dir.is_some() && walk_dir != req_facing && !self.is_stopped() {
+            let btn_face = if req_facing == "right" {
+                BTN_FACE_RIGHT
+            } else {
+                BTN_FACE_LEFT
+            };
+            self.driver
+                .touch_hold_norm(btn_face.0, btn_face.1, self.cfg.turn_nudge_ms.max(60));
+            if self.sleep_check((self.cfg.step_delay_s * 0.75).max(0.14)) {
+                if let Some(f_back) = self.grab(None) {
+                    frame = f_back;
+                    if self.analyze_fn.is_some() {
+                        let raw_d = (self.analyze_fn.as_mut().unwrap())(&frame);
+                        det = self.enrich_detection(&frame, raw_d, match_team);
+                        if let Some(d_dx) = det.dx.filter(|&v| v > 0.05) {
+                            dx = d_dx;
+                        }
+                        if let Some(d_dy) = det.dy {
+                            dy = d_dy;
+                        }
+                        if let Some(f) = det.facing.filter(|&v| v == -1 || v == 1) {
+                            req_facing_sign = f;
+                        }
+                        let w_dir = det.wind_dir.filter(|&v| (-1..=1).contains(&v)).unwrap_or(0);
+                        let w_mag = det.wind_mag.unwrap_or(0.0);
+                        wind_eff = round_n(w_dir as f64 * w_mag * req_facing_sign as f64, 2);
+                    }
+                }
+            }
+        }
+
+        // Final real-angle-dial read & ballistic replan after multi-step relocation
+        let d_final = read_angle_dial_state(&frame);
+        if d_final.facing.is_some() || d_final.angle_deg.is_some() {
+            dial = d_final;
+            if let (Some(lo), Some(hi)) = (dial.sector_min_deg, dial.sector_max_deg) {
+                let span = hi - lo;
+                if (6.0..=70.0).contains(&span) {
+                    self.observed_weapon_span_deg = Some(round_n(span, 1));
+                }
+            }
+        }
+        let opts_final = PlanOptions {
+            det: Some(&det),
+            trident_max_dx: self.cfg.trident_max_dx,
+            tactic_style: &self.cfg.tactic_style,
+            known_weapon_span_deg: self.observed_weapon_span_deg,
+            thick_obstacle_units: self.cfg.thick_obstacle_units,
+            indestructible_zones,
+            blocked_angle_bands,
+            facing_sign: Some(req_facing_sign),
+            angle_bounds_override: None,
+        };
+        plan = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts_final);
+        let (new_lo, new_hi) = resolve_raw_sector_bounds(&dial, self.observed_weapon_span_deg)
+            .unwrap_or_else(|| resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg));
+        self.log(&format!(
+            "📐 主画面多步走位完成（实走 {:.1}% 屏宽），实测扇区 [{new_lo}°..{new_hi}°] (距={dx:.1}, 高={dy:+.1})",
+            walked_total * 100.0
+        ));
+
+        (true, frame, det, dial, plan, dx, dy, wind_eff, moved_dir)
+    }
+
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn maybe_reposition_on_slope(
         &mut self,
@@ -424,6 +864,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         match_team: &str,
         indestructible_zones: &[IndestructibleZone],
         blocked_angle_bands: &[BlockedAngleBand],
+        turn_t0: Instant,
     ) -> (
         RgbFrame,
         FrameDetection,
@@ -436,6 +877,34 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
     ) {
         if !self.cfg.allow_slope_walk {
             return (frame, det, dial, plan, dx, dy, wind_eff, None);
+        }
+
+        // Primary path (v3.2.0): wide-band main-screen ONNX terrain + multi-turn positional planner!
+        let (handled, f_w, d_w, dl_w, p_w, dx_w, dy_w, we_w, md_w) = self
+            .maybe_reposition_world_wide(
+                frame,
+                det,
+                dial,
+                plan,
+                dx,
+                dy,
+                wind_eff,
+                req_facing_sign,
+                req_facing,
+                match_team,
+                indestructible_zones,
+                blocked_angle_bands,
+                turn_t0,
+            );
+        frame = f_w;
+        det = d_w;
+        dial = dl_w;
+        plan = p_w;
+        dx = dx_w;
+        dy = dy_w;
+        wind_eff = we_w;
+        if handled {
+            return (frame, det, dial, plan, dx, dy, wind_eff, md_w);
         }
 
         let need_delta = self.compute_needed_slope_angle_delta(
@@ -747,6 +1216,10 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
 
             let mut slots = classify_skill_bar_slots(&frame);
             let stam_now = read_inworld_stamina_ratio(&frame, self.last_self_hp_bar.as_ref());
+            if walked_this_turn && stam_now.is_some_and(|s| s < 0.18) {
+                // Full-stamina strategic relocation spent stamina; fire plain attack immediately without wasted prop taps
+                return (frame, props_used, ult_used);
+            }
             let full_stamina_fast_pair =
                 !walked_this_turn && stam_now.is_none_or(|s| s >= 0.75);
             let mut trident_used = false;
@@ -2108,6 +2581,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 match_team,
                 &active_indestr,
                 &active_bands,
+                turn_t0,
             );
             frame = f_s;
             det = d_s;

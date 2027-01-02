@@ -433,3 +433,125 @@ fn project_enemy_handles_border_merged_dot_and_mid_pan_guard() {
         "mid-pan sole dot outside box must not hallucinate border dot"
     );
 }
+
+#[test]
+fn v3_2_0_world_onnx_real_frame_e2e_replay() {
+    use std::path::PathBuf;
+    use tnt_ai::{
+        plan_ballistic_turn, plan_world_slope_walk, read_angle_dial_state, PlanOptions,
+        WorldWalkInput,
+    };
+    use tnt_core::physics::PhysicsParams;
+    use tnt_vision::{
+        analyze_battle_frame, build_world_hud_occlusion_mask, detect_inworld_hp_bars_both,
+        estimate_foot_norm_from_hp_bar, extract_world_surface_profile,
+        is_world_terrain_onnx_available, predict_world_terrain_probs, RgbF32,
+    };
+
+    if !is_world_terrain_onnx_available() {
+        return;
+    }
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+        .unwrap();
+    let sample_cases = [
+        (
+            "dist/battle_logs/auto_matches/auto_match_20261229_211122_885_130/frames/f002_t01_pvp_start.jpg",
+            "blue",
+        ),
+        (
+            "dist/battle_logs/auto_matches/auto_match_20261229_193755_498_72/frames/f005_t02_pvp_start.jpg",
+            "blue",
+        ),
+        (
+            "dist/battle_logs/auto_matches/auto_match_20261231_125127_189_30/frames/f005_t02_pvp_start.jpg",
+            "blue",
+        ),
+    ];
+
+    let params = PhysicsParams::default();
+    let valid_hud = build_world_hud_occlusion_mask();
+    let mut replayed = 0usize;
+
+    for (rel, team) in sample_cases {
+        let p = repo_root.join(rel);
+        if !p.is_file() {
+            continue;
+        }
+        let img = image::open(&p).expect("decode real match jpg").to_rgb8();
+        let frame = RgbFrame {
+            width: img.width(),
+            height: img.height(),
+            data: img.into_raw(),
+        };
+        let game_f32 = RgbF32::from_u8_frame(&frame);
+        let (det, _, _) = analyze_battle_frame(
+            &game_f32,
+            params.units_per_screen,
+            team,
+            0,
+            None,
+            false,
+        );
+        let (b_bar, r_bar) = detect_inworld_hp_bars_both(&frame, None, None, false, false);
+        let self_bar = if team == "blue" { b_bar } else { r_bar };
+        let Some(bar) = self_bar else {
+            continue;
+        };
+        let (foot_rx, foot_ry) = estimate_foot_norm_from_hp_bar(&bar);
+        let (solid_p, surf_p) =
+            predict_world_terrain_probs(&frame, Some(&det), Some((foot_rx, foot_ry)))
+                .expect("7ch world ONNX inference must succeed on real 1080p match frame");
+        let prof = extract_world_surface_profile(
+            &solid_p,
+            &surf_p,
+            &valid_hud,
+            foot_rx,
+            foot_ry,
+            &det,
+        )
+        .expect("surface profile must trace continuous ground on real match frame");
+        assert!(
+            prof.points.len() >= 15,
+            "expected multi-step walkable surface span on {rel}, got {}",
+            prof.points.len()
+        );
+
+        let dial = read_angle_dial_state(&frame);
+        let dx = det.dx.unwrap_or(10.0);
+        let dy = det.dy.unwrap_or(0.0);
+        let f_sgn = det.facing.unwrap_or(1);
+        let w_eff = det.wind_dir.unwrap_or(0) as f64 * det.wind_mag.unwrap_or(0.0) * f_sgn as f64;
+        let opts = PlanOptions {
+            det: Some(&det),
+            facing_sign: Some(f_sgn),
+            ..Default::default()
+        };
+        let cur_plan = plan_ballistic_turn(dx, dy, w_eff, &dial, &params, &opts);
+        let _wplan = plan_world_slope_walk(&WorldWalkInput {
+            profile: &prof,
+            det: &det,
+            dial: &dial,
+            cur_plan: cur_plan.as_ref(),
+            dx,
+            dy,
+            wind_eff: w_eff,
+            req_facing_sign: f_sgn,
+            cur_stamina: 1.0,
+            ult_ready: false,
+            ult_pierces_terrain: false,
+            stamina_per_norm_x: 6.0,
+            observed_weapon_span_deg: Some(30.0),
+            params: &params,
+            opts: &opts,
+        });
+        replayed += 1;
+    }
+    if repo_root.join(sample_cases[0].0).is_file() {
+        assert!(replayed >= 2, "expected real local frames to replay cleanly");
+    }
+}

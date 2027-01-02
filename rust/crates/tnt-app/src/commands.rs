@@ -212,10 +212,16 @@ pub struct FeedbackExportDto {
 
 fn current_onnx_dto() -> OnnxStatusDto {
     let (available, detail) = get_onnx_seg_status();
+    let world_ok = tnt_vision::is_world_terrain_onnx_available();
+    let provider = if available && world_ok {
+        "CPUExecutionProvider (小地图 + 主画面跨视角双 ONNX 引擎)"
+    } else {
+        "CPUExecutionProvider (onnxruntime.dll 动态加载)"
+    };
     OnnxStatusDto {
         available,
         model_path: resolve_model_path().map(|p| p.to_string_lossy().into_owned()),
-        provider: "CPUExecutionProvider (onnxruntime.dll 动态加载)".to_string(),
+        provider: provider.to_string(),
         error: if available { String::new() } else { detail },
     }
 }

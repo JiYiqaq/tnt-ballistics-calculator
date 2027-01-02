@@ -686,3 +686,139 @@ fn test_volcano_red_power_bar_wind_plume_and_countdown_plume_guard() {
         "golden clock wind magnitude mismatch: {wg:?}"
     );
 }
+
+#[test]
+fn test_world_terrain_hud_mask_edge_clamp_visual_odometry_and_surface_profile() {
+    use tnt_vision::{
+        build_world_hud_occlusion_mask, estimate_world_camera_scroll_norm_x,
+        extract_world_surface_profile, is_camera_clamped_at_edge, is_world_terrain_onnx_available,
+        predict_world_terrain_probs, reset_world_session_for_tests, screen_norm_to_world_grid,
+        should_tap_own_name_to_center, GridF32, InWorldHpBar, WORLD_MODEL_H, WORLD_MODEL_W,
+    };
+
+    // 1. Fixed HUD occlusion mask covers minimap, angle dial, skill bar & fire button, leaves center open
+    let valid = build_world_hud_occlusion_mask();
+    let (mx, my) = screen_norm_to_world_grid(0.12, 0.22);
+    assert!(!valid.get(my as usize, mx as usize), "top-left minimap must be HUD-occluded");
+    let (dx, dy) = screen_norm_to_world_grid(0.145, 0.78);
+    assert!(!valid.get(dy as usize, dx as usize), "bottom-left Angle Dial must be HUD-occluded");
+    let (fx, fy) = screen_norm_to_world_grid(0.88, 0.80);
+    assert!(!valid.get(fy as usize, fx as usize), "bottom-right Fire button must be HUD-occluded");
+    let (cx, cy) = screen_norm_to_world_grid(0.50, 0.55);
+    assert!(valid.get(cy as usize, cx as usize), "center playable viewport must be visible");
+
+    // 2. Map-edge camera clamping prevents useless own-name clicks at left/right map boundaries
+    let mut det = FrameDetection {
+        minimap_bounds: Some((10, 10, 310, 180)),
+        box_rect: Some([12.0, 40.0, 132.0, 130.0]), // pinned against left border mx1=10!
+        ..Default::default()
+    };
+    assert_eq!(is_camera_clamped_at_edge(&det), (true, false));
+
+    let bar_left = InWorldHpBar {
+        team: "blue".to_string(),
+        body_rx: 0.14,
+        body_ry: 0.58,
+        bar_rx: 0.154,
+        bar_ry: 0.68,
+        span_ratio: 1.0,
+        score: 5.0,
+    };
+    assert!(
+        !should_tap_own_name_to_center(&det, Some(&bar_left)),
+        "must NOT click own name when camera is already clamped at left map edge!"
+    );
+    // If camera still has panning room on the left (`bx1=90 >> mx1=10`), DO click own name
+    det.box_rect = Some([90.0, 40.0, 210.0, 130.0]);
+    assert!(should_tap_own_name_to_center(&det, Some(&bar_left)));
+    // Missing self HP bar always triggers centering
+    assert!(should_tap_own_name_to_center(&det, None));
+
+    // 3. Visual odometry accurately tracks horizontal camera scroll (`cam_move_norm_x`)
+    let mut f1 = RgbFrame::filled(640, 360, [40, 65, 100]);
+    let mut f2 = RgbFrame::filled(640, 360, [40, 65, 100]);
+    let shift_px: isize = -32; // world shifts left 32px -> camera panned RIGHT by +32/640 = +0.050
+    for y in 180..290 {
+        for x in 0..640usize {
+            let pat = (((x * 17 + y * 5) % 97) as u8).saturating_add(40);
+            let i1 = (y * 640 + x) * 3;
+            f1.data[i1] = pat;
+            f1.data[i1 + 1] = pat.saturating_sub(20);
+            f1.data[i1 + 2] = 60;
+            let x2 = x as isize + shift_px;
+            if (0..640).contains(&x2) {
+                let i2 = (y * 640 + x2 as usize) * 3;
+                f2.data[i2] = pat;
+                f2.data[i2 + 1] = pat.saturating_sub(20);
+                f2.data[i2 + 2] = 60;
+            }
+        }
+    }
+    let (cam_dx, ncc) = estimate_world_camera_scroll_norm_x(&f1, &f2, 0.50).expect("vo must succeed");
+    assert!(ncc > 0.90, "visual odometry ncc too low: {ncc}");
+    assert!(
+        (cam_dx - 0.050).abs() < 0.008,
+        "camera scroll mismatch: got {cam_dx}, expected ~0.050"
+    );
+
+    // 4. Synthetic wide-band surface extraction: flat center, uphill slope to right (+25°), cliff drop on far left
+    let mut solid = GridF32::zeros(WORLD_MODEL_H, WORLD_MODEL_W);
+    let mut surf = GridF32::zeros(WORLD_MODEL_H, WORLD_MODEL_W);
+    for x in 80..350 {
+        let sy = if x < 210 {
+            105.0
+        } else {
+            // Rise gently to the right: -0.45 grid_y per grid_x (~24 deg uphill facing right)
+            (105.0 - 0.45 * (x - 210) as f64).max(40.0)
+        };
+        let yi = sy.round() as usize;
+        for y in yi..WORLD_MODEL_H {
+            solid.set(y, x, 0.95);
+        }
+        if yi < WORLD_MODEL_H {
+            surf.set(yi, x, 0.92);
+        }
+    }
+    let profile = extract_world_surface_profile(&solid, &surf, &valid, 0.50, 0.612, &det)
+        .expect("surface profile must be extracted");
+    assert!(profile.points.len() > 120, "must trace wide continuous terrain");
+    // Left cliff at x=80 must stop crawl near x=80 (never fall into void x < 75!)
+    let min_gx = profile.points.iter().map(|p| p.grid_x).min().unwrap();
+    assert!(min_gx >= 78, "cliff guard failed: min_gx={min_gx}");
+    // Right uphill ramp slope should be ~+24° facing right
+    let ramp_pt = profile
+        .points
+        .iter()
+        .find(|p| p.grid_x == 260)
+        .expect("ramp point at x=260 must exist");
+    assert!(
+        (ramp_pt.slope_deg_right - 24.5).abs() < 3.5,
+        "expected ~24.5° ramp slope, got {}",
+        ramp_pt.slope_deg_right
+    );
+
+    // 5. Cross-view minimap prior projection + real `tnt_world_terrain.onnx` runtime parity check
+    // With `box_rect = [90, 40, 210, 130]` (`by1=40, bh=90`), `foot_ry=0.61` projects to `mm_y ≈ 95`
+    let mut mm_tmask = Mask2D::zeros(180, 320);
+    for y in 95..175 {
+        for x in 10..310 {
+            mm_tmask.set(y, x, true);
+        }
+    }
+    det.terrain_mask = Some(mm_tmask);
+    det.terrain_scale = 1.0;
+    let prior = tnt_vision::build_minimap_prior_world_grid(&det, Some((0.50, 0.61)))
+        .expect("minimap prior grid must be projected");
+    assert_eq!((prior.height, prior.width), (WORLD_MODEL_H, WORLD_MODEL_W));
+    assert!(prior.get(15, 192) < 0.10, "upper sky must be low prior");
+    assert!(prior.get(130, 192) > 0.85, "lower ground must be high prior");
+
+    reset_world_session_for_tests();
+    if is_world_terrain_onnx_available() {
+        let (sp, ep) = predict_world_terrain_probs(&f1, Some(&det), Some((0.50, 0.61)))
+            .expect("world 7ch ONNX inference must succeed");
+        assert_eq!((sp.height, sp.width), (WORLD_MODEL_H, WORLD_MODEL_W));
+        assert_eq!((ep.height, ep.width), (WORLD_MODEL_H, WORLD_MODEL_W));
+        assert!(sp.data.iter().all(|&v| (0.0..=1.0).contains(&v)));
+    }
+}
