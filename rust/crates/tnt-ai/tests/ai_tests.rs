@@ -6,15 +6,17 @@ use std::collections::VecDeque;
 
 use tnt_ai::{
     classify_skill_bar_slots, compute_minimap_fingerprint, detect_flight_skill_ready,
-    detect_ultimate_ready, estimate_power_bar_state, estimate_power_bar_state_ex,
-    evaluate_previous_shot, fingerprint_hamming, get_flight_physics_params,
+    detect_power_bar_cap, detect_self_debuffs, detect_ultimate_ready, estimate_power_bar_state,
+    estimate_power_bar_state_ex, evaluate_previous_shot,
+    evaluate_tactical_attack_decision_with_buffs, fingerprint_hamming, get_flight_physics_params,
     is_forward_sector_past_vertical, plan_ballistic_turn, plan_flight_escape,
-    plan_over_vertical_wind_shot, plan_reverse_ballistic_turn, read_angle_dial_state,
-    read_enemy_hp_ratio_with_source, read_top_hud_hp_ratios, resolve_raw_sector_bounds,
-    resolve_reverse_world_angle_bounds, AngleDialState, BallisticTurnConfig,
-    BallisticTurnExecutor, BattleDevice, BattleMemoryStore, IndestructibleZone, MatchMemory,
-    PlanOptions, PowerChargeCalibrator, ShotOutcomeSnapshot, BTN_FACE_LEFT, BTN_FACE_RIGHT,
-    BTN_FIRE, BTN_FLIGHT_SKILL, BTN_ULTIMATE_RAGE, DIAL_CENTER_XY, SKILL_SLOT_XYS,
+    plan_flight_escape_with_world_capped, plan_over_vertical_wind_shot,
+    plan_reverse_ballistic_turn, read_angle_dial_state, read_enemy_hp_ratio_with_source,
+    read_top_hud_hp_ratios, resolve_raw_sector_bounds, resolve_reverse_world_angle_bounds,
+    AngleDialState, BallisticTurnConfig, BallisticTurnExecutor, BattleDevice, BattleMemoryStore,
+    FlightTakeoffMode, IndestructibleZone, MatchMemory, PitDropTier, PlanOptions,
+    PowerChargeCalibrator, ShotOutcomeSnapshot, WeaponCraterProfile, BTN_FACE_LEFT, BTN_FACE_RIGHT,
+    BTN_FIRE, BTN_FLIGHT_SKILL, BTN_PASS_TURN, BTN_ULTIMATE_RAGE, DIAL_CENTER_XY, SKILL_SLOT_XYS,
 };
 use tnt_core::physics::PhysicsParams;
 use tnt_platform::frame::RgbFrame;
@@ -2250,4 +2252,479 @@ fn v3_4_1_indestructible_floor_bridge_span_migration_and_cross_match_persistence
 
     let _ = std::fs::remove_dir_all(&tmp_root);
     let _ = std::fs::remove_dir_all(&mig_root);
+}
+
+#[test]
+fn v3_5_0_debuff_detection_power_cap_50_shield_counterplay_stealth_and_pass() {
+    let params = PhysicsParams::default();
+
+    // 1. Power-bar 50-cap visual detector (yellow-black 50-barrier + 45° diagonal hazard stripes)
+    let mut f_clean = blank_frame(1280, 720, [24, 34, 48]);
+    draw_power_bar_16_9(&mut f_clean, 0.0, Some(62.0));
+    assert_eq!(detect_power_bar_cap(&f_clean), None, "normal power bar must not trigger cap");
+    assert_eq!(detect_self_debuffs(&f_clean).active_red_count, 0);
+
+    let mut f_cap = f_clean.clone();
+    let w = f_cap.width as usize;
+    let h = f_cap.height as usize;
+    // Draw alternating yellow & black vertical caution post at x=0.494..0.498, y=0.914..0.955
+    let bx1 = (0.494 * w as f64) as usize;
+    let bx2 = (0.498 * w as f64) as usize;
+    let by1 = (0.914 * h as f64) as usize;
+    let by2 = (0.955 * h as f64) as usize;
+    for y in by1..by2 {
+        let is_yel = ((y - by1) / 4) % 2 == 0;
+        let col = if is_yel { [240u8, 210, 25] } else { [20u8, 20, 20] };
+        for x in bx1..bx2 {
+            let p = (y * w + x) * 3;
+            f_cap.data[p..p + 3].copy_from_slice(&col);
+        }
+    }
+    // Draw 45° upper-right diagonal hazard stripes across 50..100 right half
+    let rx1 = (0.508 * w as f64) as usize;
+    let rx2 = (0.718 * w as f64) as usize;
+    for y in by1..by2 {
+        for x in rx1..rx2 {
+            let stripe = ((x + y) / 6) % 2 == 0;
+            let col = if stripe { [35u8, 35, 40] } else { [150u8, 165, 175] };
+            let p = (y * w + x) * 3;
+            f_cap.data[p..p + 3].copy_from_slice(&col);
+        }
+    }
+    assert_eq!(
+        detect_power_bar_cap(&f_cap),
+        Some(50.0),
+        "yellow-black 50 barrier + diagonal stripes must detect PowerCap50"
+    );
+
+    // 2. Crimson-bordered status strip DEBUFF classification (S1=Rooted, S2=SkillsSealed)
+    let draw_red_box = |fr: &mut RgbFrame, slot_idx: usize, fill_fn: &dyn Fn(usize, usize) -> [u8; 3]| {
+        let fw = fr.width as usize;
+        let fh = fr.height as usize;
+        let x1 = ((0.8110 - slot_idx as f64 * 0.0452) * fw as f64).round() as usize;
+        let x2 = ((0.8505 - slot_idx as f64 * 0.0452) * fw as f64).round() as usize;
+        let y1 = (0.625 * fh as f64).round() as usize;
+        let y2 = (0.699 * fh as f64).round() as usize;
+        for y in y1..y2 {
+            for x in x1..x2 {
+                let on_rim = y < y1 + 3 || y >= y2 - 3 || x < x1 + 3 || x >= x2 - 3;
+                let col = if on_rim {
+                    [195u8, 52, 48]
+                } else {
+                    fill_fn(x - x1, y - y1)
+                };
+                let p = (y * fw + x) * 3;
+                fr.data[p..p + 3].copy_from_slice(&col);
+            }
+        }
+    };
+    let mut f_deb = f_cap.clone();
+    // S1: Rooted (green vines ~10% + dark shadows ~12% over beige skin)
+    draw_red_box(&mut f_deb, 0, &|lx, ly| {
+        if (lx + ly) % 10 == 0 {
+            [45, 165, 55] // green vine
+        } else if (lx * 3 + ly) % 8 == 0 {
+            [35, 35, 35] // dark shadow
+        } else {
+            [180, 140, 115] // skin tone
+        }
+    });
+    // S2: SkillsSealed (purple magic circle + pink chains)
+    draw_red_box(&mut f_deb, 1, &|lx, ly| {
+        if (lx + ly) % 4 == 0 {
+            [145, 55, 195] // purple
+        } else if (lx + ly) % 4 == 1 {
+            [235, 115, 205] // pink
+        } else {
+            [150, 105, 110]
+        }
+    });
+    let deb = detect_self_debuffs(&f_deb);
+    assert_eq!(deb.power_cap, Some(50.0));
+    assert!(deb.active_red_count >= 2, "deb={deb:?}");
+    assert!(deb.rooted, "green vine + dark shadow DEBUFF must classify as rooted: {deb:?}");
+    assert!(deb.flight_blocked, "rooted must also block flight");
+    assert!(deb.skills_sealed, "purple+pink DEBUFF must classify as skills_sealed: {deb:?}");
+
+    // 3. Planner & Flight escape strictly obey max_force_override = Some(49.5)
+    let dial_mid = AngleDialState {
+        facing: Some("right".to_string()),
+        angle_deg: Some(50.0),
+        sector_min_deg: Some(25.0),
+        sector_max_deg: Some(75.0),
+        confidence: 1.0,
+    };
+    let capped_plan = plan_ballistic_turn(
+        6.5,
+        0.0,
+        0.0,
+        &dial_mid,
+        &params,
+        &PlanOptions {
+            facing_sign: Some(1),
+            max_force_override: Some(49.5),
+            ..Default::default()
+        },
+    )
+    .expect("dx=6.5 must be reachable <=49.5 force via mid/low angle");
+    assert!(
+        capped_plan.target_force <= 49.5,
+        "PowerCap50 plan must stay <= 49.5 force, got {}",
+        capped_plan.target_force
+    );
+
+    // Flight escape under cap=49.5 must never emit force > 49.5
+    let mut mask_f = Mask2D::zeros(180, 300);
+    for x in 10..=290 {
+        for y in 120..=168 {
+            mask_f.set(y, x, true);
+        }
+    }
+    let det_f = FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([20.0, 30.0, 164.0, 111.0]),
+        box_width: Some(144.0),
+        box_height: Some(81.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        terrain_mask: Some(mask_f.clone()),
+        terrain_scale: 1.0,
+        self_dot: Some(DotCandidate {
+            x: 60.0,
+            y: 117.0,
+            score: 10.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: Some(DotCandidate {
+            x: 240.0,
+            y: 117.0,
+            score: 10.0,
+            ring_ratio: 1.0,
+        }),
+        dx: Some(15.0),
+        dy: Some(0.0),
+        facing: Some(1),
+        ..Default::default()
+    };
+    let modes_r = [FlightTakeoffMode {
+        char_facing_sign: 1,
+        flight_dir_sign: 1,
+        world_angle_lo: 35,
+        world_angle_hi: 75,
+        use_reverse_takeoff: false,
+    }];
+    let eval_ok = |_d: &FrameDetection, _dx: f64, _dy: f64, _w: f64, _f: i32| (true, 26.0, Some(50));
+    if let Some(fp_cap) = plan_flight_escape_with_world_capped(
+        &det_f,
+        0.0,
+        &modes_r,
+        1,
+        &params,
+        &[],
+        Some(&eval_ok),
+        20.0,
+        false,
+        true,
+        false,
+        &[],
+        None,
+        Some(49.5),
+    ) {
+        assert!(
+            fp_cap.target_force <= 49.5,
+            "capped flight must never exceed 49.5 force, got {}",
+            fp_cap.target_force
+        );
+    }
+
+    // 4. Enemy Sacred Shield / Frozen detection: real crater right at enemy feet + 0 HP drop
+    //    must classify as `enemy_shielded_or_frozen` and MUST NOT blacklist the valid angle band!
+    let mut pre_mask = Mask2D::zeros(180, 300);
+    for x in 10..=290 {
+        for y in 100..=165 {
+            pre_mask.set(y, x, true);
+        }
+    }
+    let mut post_mask = pre_mask.clone();
+    // Carve an unmistakable 12x10 crater right under enemy (x=200, y=100..110)
+    for y in 100..=110 {
+        for x in 194..=206 {
+            post_mask.set(y, x, false);
+        }
+    }
+    let det_post = FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([60.0, 30.0, 204.0, 111.0]),
+        box_width: Some(144.0),
+        box_height: Some(81.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        terrain_mask: Some(post_mask),
+        terrain_scale: 1.0,
+        ..Default::default()
+    };
+    let e_nx = (200.0 - 10.0) / 280.0;
+    let e_ny = (98.0 - 10.0) / 160.0;
+    let snap_shield = ShotOutcomeSnapshot {
+        turn_idx: 1,
+        angle_deg: 65.0,
+        force: 56.0,
+        facing_sign: 1,
+        dx: 8.5,
+        dy: 0.0,
+        wind_eff: 0.0,
+        was_dig_shot: false,
+        enemy_hp_before: Some(0.95),
+        self_xy_norm: Some((0.25, 0.55)),
+        enemy_xy_norm: Some((e_nx, e_ny)),
+        shells_fired: 1,
+        units_per_screen: 12.0,
+        pre_terrain_mask: Some(pre_mask),
+        pre_minimap_bounds: Some((10, 10, 290, 170)),
+        pre_terrain_scale: 1.0,
+        ..Default::default()
+    };
+    let mut f_zero_dmg = blank_frame(1280, 720, [20, 30, 42]);
+    draw_top_hud_hp(&mut f_zero_dmg, 0.90, 0.95);
+    let mut mm_shield = MatchMemory::default();
+    let ev_sh = evaluate_previous_shot(
+        &snap_shield,
+        &f_zero_dmg,
+        &det_post,
+        "blue",
+        &mut mm_shield,
+        None,
+    );
+    assert_eq!(ev_sh.outcome, "enemy_shielded_or_frozen");
+    assert!(
+        mm_shield.blocked_angle_bands.is_empty(),
+        "direct hit into shield/freeze must NOT blacklist valid angle band!"
+    );
+    assert!(mm_shield.enemy_mitigation_turns >= 2 && mm_shield.enemy_mitigation_streak >= 1);
+
+    // 5. Tactical BUFF counterplay: pit-drop bypasses low-HP shield/revive; thick grounded earth holds burst
+    let thin_void = tnt_vision::TerrainFoundationAnalysis {
+        floor_thickness_u: 1.4,
+        void_drop_u: 5.0,
+        true_void_to_bottom: true,
+        has_lower_shelf: false,
+        grounded_to_bottom: false,
+        cliff_edge_dist_u: 2.0,
+        cliff_side: 0,
+        in_narrow_shaft: false,
+        under_solid_ratio: 0.7,
+    };
+    let crater = WeaponCraterProfile::default();
+    let dec_pit = evaluate_tactical_attack_decision_with_buffs(
+        Some(&thin_void),
+        false,
+        &crater,
+        Some(0.24), // low HP (24%) normally skips pit-drop, EXCEPT under shield/revive mitigation!
+        8.0,
+        70,
+        false,
+        0.0,
+        0.65,
+        false,
+        true,
+    );
+    assert_eq!(
+        dec_pit.pit_tier,
+        PitDropTier::InstantKill1Turn,
+        "void pit-drop bypasses Bird Feather/Luna Revive/Sacred Shield -> must prioritize even at 24% HP"
+    );
+
+    let thick_ground = tnt_vision::TerrainFoundationAnalysis {
+        floor_thickness_u: 5.5,
+        void_drop_u: 0.0,
+        true_void_to_bottom: false,
+        has_lower_shelf: false,
+        grounded_to_bottom: true,
+        cliff_edge_dist_u: 6.0,
+        cliff_side: 0,
+        in_narrow_shaft: false,
+        under_solid_ratio: 0.95,
+    };
+    let dec_hold = evaluate_tactical_attack_decision_with_buffs(
+        Some(&thick_ground),
+        false,
+        &crater,
+        Some(0.85),
+        8.0,
+        65,
+        false,
+        0.0,
+        0.65,
+        false,
+        true,
+    );
+    assert!(dec_hold.hold_heavy_burst_for_mitigation);
+    assert_eq!(dec_hold.prop_queue, vec!["damage_boost".to_string()]);
+
+    // 6. Executor under PowerCap50: fires <= 49.5 AND skips calibrator update so calibrator stays uncorrupted!
+    let mut f_exec_cap = f_cap.clone();
+    draw_synthetic_dial(&mut f_exec_cap, "right", 45.0, 25.0, 75.0);
+    draw_top_hud_hp(&mut f_exec_cap, 1.0, 0.90);
+    let mut f_exec_post = f_exec_cap.clone();
+    draw_power_bar_16_9(&mut f_exec_post, 0.0, Some(38.0));
+    let det_cap = FrameDetection {
+        box_rect: Some([20.0, 20.0, 140.0, 88.0]),
+        box_width: Some(120.0),
+        box_height: Some(68.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        self_dot: Some(DotCandidate {
+            x: 50.0,
+            y: 60.0,
+            score: 10.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: Some(DotCandidate {
+            x: 115.0,
+            y: 60.0,
+            score: 10.0,
+            ring_ratio: 1.0,
+        }),
+        dx: Some(6.5),
+        dy: Some(0.0),
+        facing: Some(1),
+        wind_dir: Some(0),
+        wind_mag: Some(0.0),
+        ..Default::default()
+    };
+    let mut dev_cap = MockDevice {
+        frames: VecDeque::from([f_exec_post.clone()]),
+        fallback: f_exec_post,
+        taps: Vec::new(),
+        holds: Vec::new(),
+    };
+    let mut cal_cap = PowerChargeCalibrator::default();
+    let cfg_cap = BallisticTurnConfig {
+        step_delay_s: 0.01,
+        use_all_in_props: false,
+        use_ultimate: false,
+        allow_slope_walk: false,
+        allow_flight_escape: false,
+        ..Default::default()
+    };
+    let rep_cap = {
+        let mut exec = BallisticTurnExecutor::new(&mut dev_cap, params, &mut cal_cap, cfg_cap);
+        exec.execute_turn(f_exec_cap, det_cap, "blue", None)
+    };
+    assert!(rep_cap.fired);
+    assert!(
+        rep_cap.planned_force.is_some_and(|f| f <= 49.5),
+        "PowerCap50 turn must clamp force <= 49.5, got {:?}",
+        rep_cap.planned_force
+    );
+    assert_eq!(
+        cal_cap.samples, 0,
+        "PowerCap50 turn must skip calibrator update so bounced power bars never corrupt OLS slope"
+    );
+
+    // 7. Executor tactical PASS when completely unreachable under PowerCap50 (dx=12.0) + PASS visible
+    let mut f_pass = f_cap.clone();
+    draw_synthetic_dial(&mut f_pass, "right", 45.0, 25.0, 75.0);
+    draw_top_hud_hp(&mut f_pass, 1.0, 0.90);
+    let det_pass = FrameDetection {
+        box_rect: Some([20.0, 20.0, 140.0, 88.0]),
+        box_width: Some(120.0),
+        box_height: Some(68.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        self_dot: Some(DotCandidate {
+            x: 30.0,
+            y: 60.0,
+            score: 10.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: Some(DotCandidate {
+            x: 150.0,
+            y: 60.0,
+            score: 10.0,
+            ring_ratio: 1.0,
+        }),
+        dx: Some(12.0),
+        dy: Some(0.0),
+        facing: Some(1),
+        pass_visible: Some(true),
+        ..Default::default()
+    };
+    let mut dev_pass = MockDevice {
+        frames: VecDeque::new(),
+        fallback: f_pass.clone(),
+        taps: Vec::new(),
+        holds: Vec::new(),
+    };
+    let mut cal_pass = PowerChargeCalibrator::default();
+    let cfg_pass = BallisticTurnConfig {
+        step_delay_s: 0.01,
+        use_all_in_props: false,
+        use_ultimate: false,
+        allow_slope_walk: false,
+        allow_flight_escape: false,
+        ..Default::default()
+    };
+    let rep_pass = {
+        let mut exec = BallisticTurnExecutor::new(&mut dev_pass, params, &mut cal_pass, cfg_pass);
+        exec.execute_turn(f_pass, det_pass, "blue", None)
+    };
+    assert!(rep_pass.fired && rep_pass.pass_used);
+    assert!(
+        dev_pass
+            .taps
+            .iter()
+            .any(|&(x, y)| (x - BTN_PASS_TURN.0).abs() < 1e-3 && (y - BTN_PASS_TURN.1).abs() < 1e-3),
+        "unreachable PowerCap50 turn must tap BTN_PASS_TURN to conserve stamina and build +0.9 rage"
+    );
+
+    // 8. Enemy invisibility persistence: enemy_dot=None + alive HP recalls mm.last_enemy_dot!
+    let mut f_inv = blank_frame(1280, 720, [20, 30, 42]);
+    draw_synthetic_dial(&mut f_inv, "right", 45.0, 25.0, 75.0);
+    draw_top_hud_hp(&mut f_inv, 1.0, 0.85);
+    let det_inv = FrameDetection {
+        box_rect: Some([20.0, 20.0, 140.0, 88.0]),
+        box_width: Some(120.0),
+        box_height: Some(68.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        self_dot: Some(DotCandidate {
+            x: 50.0,
+            y: 60.0,
+            score: 10.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: None, // vanished under Stealth!
+        dx: None,
+        dy: None,
+        facing: None,
+        ..Default::default()
+    };
+    let mut mm_inv = MatchMemory {
+        last_enemy_dot: Some(DotCandidate {
+            x: 120.0,
+            y: 60.0,
+            score: 10.0,
+            ring_ratio: 1.0,
+        }),
+        ..Default::default()
+    };
+    let mut dev_inv = MockDevice {
+        frames: VecDeque::new(),
+        fallback: f_inv.clone(),
+        taps: Vec::new(),
+        holds: Vec::new(),
+    };
+    let mut cal_inv = PowerChargeCalibrator::default();
+    let cfg_inv = BallisticTurnConfig {
+        step_delay_s: 0.01,
+        use_all_in_props: false,
+        use_ultimate: true, // even with ult enabled, should suppress on invisible enemy!
+        allow_slope_walk: false,
+        allow_flight_escape: false,
+        ..Default::default()
+    };
+    let rep_inv = {
+        let mut exec = BallisticTurnExecutor::new(&mut dev_inv, params, &mut cal_inv, cfg_inv);
+        exec.execute_turn(f_inv, det_inv, "blue", Some(&mut mm_inv))
+    };
+    assert!(rep_inv.fired, "must synthesize and fire at last confirmed enemy location");
+    assert_eq!(mm_inv.enemy_invisible_turns, 1);
+    assert!(rep_inv.dx.is_some_and(|d| (d - 7.0).abs() < 0.2));
+    assert!(!rep_inv.ultimate_used, "must hold Ultimate when firing at invisible enemy");
 }

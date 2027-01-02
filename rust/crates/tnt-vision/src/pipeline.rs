@@ -714,6 +714,38 @@ pub fn populate_detection_terrain(
     det.terrain_scale = mm_scale;
 }
 
+/// Detect whether an in-world character HP bar has been horizontally clamped inward
+/// by the game client near the left/right screen boundary so the player can still read it.
+pub fn is_hp_bar_edge_clamped(
+    bar: &InWorldHpBar,
+    det: &FrameDetection,
+    existing_dot: Option<&DotCandidate>,
+) -> bool {
+    if bar.span_ratio < 0.78 || bar.bar_rx <= 0.205 || bar.bar_rx >= 0.795 {
+        return true;
+    }
+    if let (Some([bx1, _, bx2, _]), Some((mm_x1, _, mm_x2, _))) =
+        (det.box_rect, det.minimap_bounds)
+    {
+        let bw = (bx2 - bx1).max(1.0);
+        let left_clamped = (bx1 - mm_x1 as f64) <= (bw * 0.08).max(4.0);
+        let right_clamped = (mm_x2 as f64 - bx2) <= (bw * 0.08).max(4.0);
+        if (left_clamped && bar.bar_rx < 0.245) || (right_clamped && bar.bar_rx > 0.755) {
+            return true;
+        }
+        if let Some(d) = existing_dot {
+            let u = (d.x - bx1) / bw;
+            if !(0.19..=0.81).contains(&u) {
+                let proj_rx = 0.03 + 0.94 * u.clamp(0.0, 1.0);
+                if (bar.body_rx - proj_rx).abs() >= 0.030 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Fuse detected in-world segmented HP bars with an existing `FrameDetection`.
 pub fn apply_inworld_hp_fusion(
     det: &mut FrameDetection,
@@ -758,16 +790,22 @@ pub fn apply_inworld_hp_fusion(
             };
             let is_enemy = iw_enemy_raw.is_some_and(|e| std::ptr::eq(e, bar));
             let min_synth = if is_enemy { 3.35 } else { 3.20 };
+            let bar_edge_clamped = is_hp_bar_edge_clamped(bar, det, team_dots.first());
             let proj_x = bx1_o + bar.body_rx * bw_o;
             let proj_y = by1_o + (bar.body_ry + 0.055).min(1.0) * bh_o;
             if !team_dots.is_empty() {
+                let eff_rad = if bar_edge_clamped {
+                    anchor_rad * 1.45
+                } else {
+                    anchor_rad
+                };
                 if let Some((near_idx, near_dist)) = team_dots
                     .iter()
                     .enumerate()
                     .map(|(i, d)| (i, (d.x - proj_x).hypot(d.y - proj_y)))
                     .min_by(|a, b| a.1.total_cmp(&b.1))
                 {
-                    if near_dist <= anchor_rad {
+                    if near_dist <= eff_rad {
                         let ap = (team_dots[near_idx].x, team_dots[near_idx].y);
                         team_dots.sort_by(|a, b| {
                             let sa = a.score + if (a.x, a.y) == ap { 3.0 } else { 0.0 };
@@ -777,7 +815,7 @@ pub fn apply_inworld_hp_fusion(
                         if det.inworld_fusion_source.is_empty() {
                             det.inworld_fusion_source = "inworld_anchor".to_string();
                         }
-                    } else if bar.score >= min_synth && box_aspect_valid {
+                    } else if bar.score >= min_synth && box_aspect_valid && !bar_edge_clamped {
                         let top_d = &team_dots[0];
                         let top_in_box = (bx1_o - 8.0) <= top_d.x
                             && top_d.x <= (bx2_o + 8.0)
@@ -878,6 +916,8 @@ pub fn apply_inworld_hp_fusion(
         let dy_iw = (is.body_ry - ie.body_ry) * (units_per_screen.max(1.0) / va);
         let facing_iw = if ie.body_rx >= is.body_rx { 1 } else { -1 };
         let hud_clipped = is.span_ratio < 0.72 || ie.span_ratio < 0.72;
+        let edge_clamped = is_hp_bar_edge_clamped(is, det, det.self_dot.as_ref())
+            || is_hp_bar_edge_clamped(ie, det, det.enemy_dot.as_ref());
         let strong_mm_far = det.dx.is_some_and(|d| d >= 5.5)
             && det
                 .enemy_dot
@@ -886,7 +926,12 @@ pub fn apply_inworld_hp_fusion(
             && dx_iw < 3.0
             && (is.score < 3.5 || ie.score < 3.5);
         if dx_iw >= 0.15 && !strong_mm_far {
-            if hud_clipped && det.dx.is_some_and(|d| (dx_iw - d).abs() > 0.45) {
+            if edge_clamped && det.dx.is_some() {
+                if det.dy.is_none_or(|d_mm| (dy_iw - d_mm).abs() <= 1.8) {
+                    det.dy = Some(dy_iw);
+                }
+                det.inworld_fusion_source = "inworld_edge_guarded".to_string();
+            } else if hud_clipped && det.dx.is_some_and(|d| (dx_iw - d).abs() > 0.45) {
                 det.dy = Some(dy_iw);
                 det.inworld_fusion_source = "inworld_hybrid".to_string();
             } else {

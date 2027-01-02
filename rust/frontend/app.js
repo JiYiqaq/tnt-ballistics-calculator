@@ -851,7 +851,7 @@
     btn.innerHTML = running
       ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 急停 AI 对战 <kbd>F4</kbd>`
       : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 一键全自动 AI 对战 <kbd>F4</kbd>`;
-    btn.className = running ? "btn btn-primary btn-hero" : "btn btn-danger btn-hero";
+    btn.className = running ? "btn btn-danger btn-hero" : "btn btn-primary btn-hero";
 
     if (st) {
       const lbl = $("pvp-state-label");

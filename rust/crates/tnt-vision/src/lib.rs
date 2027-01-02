@@ -44,8 +44,9 @@ pub use minimap_seg::{
     reset_session_for_tests, resolve_model_path, resolve_ort_dylib_path, MODEL_H, MODEL_W,
 };
 pub use pipeline::{
-    analyze_battle_frame, analyze_rois, apply_inworld_hp_fusion, populate_detection_terrain,
-    reassign_team_on_detection, AnalyzeRoisOptions, FrameDetection, TemporalSmoother,
+    analyze_battle_frame, analyze_rois, apply_inworld_hp_fusion, is_hp_bar_edge_clamped,
+    populate_detection_terrain, reassign_team_on_detection, AnalyzeRoisOptions, FrameDetection,
+    TemporalSmoother,
 };
 pub use scene::{
     classify_game_scene, classify_rois_scene, detect_pass_button, infer_self_team, scene_label,
@@ -58,12 +59,13 @@ pub use templates::{
 pub use wind::{detect_wind, WindDetection};
 pub use world_terrain::{
     build_minimap_prior_world_grid, build_world_hud_occlusion_mask,
-    check_world_flight_takeoff_clearance, crop_world_roi_rgb_f32, estimate_foot_norm_from_hp_bar,
-    estimate_world_camera_scroll_norm_x, extract_world_surface_profile,
-    get_world_terrain_onnx_status, is_camera_clamped_at_edge, is_world_terrain_onnx_available,
-    predict_world_terrain_probs, reset_world_session_for_tests, resolve_world_model_path,
-    screen_norm_to_world_grid, should_tap_own_name_to_center, world_grid_to_screen_norm,
-    WorldFlightClearance, WorldFlightTakeoffContext, WorldSurfacePoint, WorldSurfaceProfile,
+    check_world_flight_takeoff_clearance, crop_world_roi_rgb_f32, detect_yellow_turn_arrow_norm,
+    estimate_foot_norm_from_hp_bar, estimate_world_camera_scroll_norm_x,
+    extract_world_surface_profile, get_world_terrain_onnx_status, is_camera_clamped_at_edge,
+    is_world_terrain_onnx_available, predict_world_terrain_probs, reset_world_session_for_tests,
+    resolve_unclamped_self_foot_norm, resolve_world_model_path, screen_norm_to_world_grid,
+    should_tap_own_name_to_center, world_grid_to_screen_norm, WorldFlightClearance,
+    WorldFlightTakeoffContext, WorldSurfacePoint, WorldSurfaceProfile,
     FLIGHT_LAUNCH_Y_OFFSET_FROM_FOOT, FOOT_Y_OFFSET_FROM_BAR, WORLD_MODEL_H, WORLD_MODEL_W,
     WORLD_ROI,
 };

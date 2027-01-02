@@ -108,6 +108,8 @@ pub struct PlanOptions<'a> {
     pub angle_bounds_override: Option<(i32, i32)>,
     /// True when aiming for an enemy void pit-drop -> prefers steep vertical high-lob drill trajectories!
     pub prefer_high_lob_drill: bool,
+    /// Optional hard force ceiling (e.g. `Some(49.5)` under `力度制约50` DEBUFF so shots never bounce back).
+    pub max_force_override: Option<f64>,
 }
 
 impl<'a> Default for PlanOptions<'a> {
@@ -123,6 +125,7 @@ impl<'a> Default for PlanOptions<'a> {
             facing_sign: None,
             angle_bounds_override: None,
             prefer_high_lob_drill: false,
+            max_force_override: None,
         }
     }
 }
@@ -821,15 +824,17 @@ pub fn plan_ballistic_turn(
     let mut dig_candidates: Vec<(f64, f64, bool, i32, ShotSolution, ObstructionResult)> = Vec::new();
     let mut blocked_angles: Vec<i32> = Vec::new();
 
+    let max_f = opts.max_force_override.unwrap_or(98.5).clamp(12.0, 98.5);
     for ang in a_lo..=a_hi {
         if ang <= 2 && dy >= -0.08 {
             continue;
         }
-        let Some(sol) = solve_force_for_angle(dx, dy, wind_eff, ang as f64, params, 98.5, false, None)
+        let Some(sol) =
+            solve_force_for_angle(dx, dy, wind_eff, ang as f64, params, max_f, false, None)
         else {
             continue;
         };
-        if !(4.0..=98.5).contains(&sol.force) {
+        if !(4.0..=max_f).contains(&sol.force) {
             continue;
         }
         let obs = if let Some(ref ds) = det_shell {

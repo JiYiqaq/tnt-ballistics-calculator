@@ -14,25 +14,26 @@ use tnt_platform::frame::RgbFrame;
 use tnt_vision::{
     analyze_terrain_foundation, apply_inworld_hp_fusion, build_world_hud_occlusion_mask,
     check_trajectory_obstruction, detect_battle_chat_open, detect_battle_info_rows,
-    detect_inworld_hp_bars_both, estimate_foot_norm_from_hp_bar,
-    estimate_world_camera_scroll_norm_x, extract_world_surface_profile, is_camera_clamped_at_edge,
-    is_world_terrain_onnx_available, predict_world_terrain_probs, should_tap_own_name_to_center,
+    detect_inworld_hp_bars_both, estimate_world_camera_scroll_norm_x,
+    extract_world_surface_profile, is_camera_clamped_at_edge, is_world_terrain_onnx_available,
+    predict_world_terrain_probs, resolve_unclamped_self_foot_norm, should_tap_own_name_to_center,
     FrameDetection, InWorldHpBar, ObstructionResult, WorldFlightTakeoffContext,
 };
 
 use crate::dial_ocr::{read_angle_dial_state, AngleDialState};
 use crate::hud_battle::{
-    classify_skill_bar_slots, detect_flight_skill_ready, detect_ultimate_ready,
-    read_inworld_stamina_ratio, SkillSlotState,
+    classify_skill_bar_slots, detect_flight_skill_ready, detect_self_debuffs,
+    detect_ultimate_ready, find_tracking_prop_slot, read_inworld_stamina_ratio, SelfDebuffState,
+    SkillSlotState,
 };
 use crate::memory::{
     compute_minimap_fingerprint, evaluate_previous_shot, measure_solid_ratio_at_norm,
-    minimap_point_to_norm, plan_flight_escape_with_world, read_enemy_hp_ratio_with_source,
+    minimap_point_to_norm, plan_flight_escape_with_world_capped, read_enemy_hp_ratio_with_source,
     BattleMemoryStore, BlockedAngleBand, FlightEscapePlan, FlightTakeoffMode, IndestructibleZone,
     MatchMemory, ShotOutcomeSnapshot,
 };
 use crate::pit_strategy::{
-    assess_self_void_danger, estimate_shells_fired, evaluate_tactical_attack_decision,
+    assess_self_void_danger, estimate_shells_fired, evaluate_tactical_attack_decision_with_buffs,
     is_floor_indestructible_at_norm, PitDropTier, SelfVoidDanger, TacticalAttackDecision,
     WeaponCraterProfile,
 };
@@ -49,7 +50,7 @@ use crate::power_bar::{
 use crate::world_walk::{plan_world_slope_walk, WorldWalkInput};
 use crate::{
     BTN_ANGLE_DOWN, BTN_ANGLE_UP, BTN_BATTLE_INFO_TOGGLE, BTN_CHAT_TOGGLE, BTN_FACE_LEFT,
-    BTN_FACE_RIGHT, BTN_FIRE, BTN_FLIGHT_SKILL, BTN_ULTIMATE_RAGE,
+    BTN_FACE_RIGHT, BTN_FIRE, BTN_FLIGHT_SKILL, BTN_PASS_TURN, BTN_ULTIMATE_RAGE,
 };
 
 #[inline]
@@ -94,7 +95,9 @@ pub struct BallisticShotReport {
     pub props_used: Vec<String>,
     pub ultimate_used: bool,
     pub flight_used: bool,
+    pub pass_used: bool,
     pub reverse_facing: bool,
+    pub debuff_tags: Vec<String>,
     pub prev_shot_outcome: String,
     pub repositioned_dir: Option<String>,
     pub stamina_ratio: Option<f64>,
@@ -129,6 +132,7 @@ pub struct BallisticTurnExecutor<'a, D: BattleDevice> {
     /// Online-calibrated stamina fraction consumed per 1.0 full-screen width walked (`~6.0`).
     stamina_per_norm_x: f64,
     last_self_hp_bar: Option<InWorldHpBar>,
+    active_debuffs: SelfDebuffState,
 }
 
 impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
@@ -156,7 +160,38 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             walk_norm_x_per_ms: 0.000125,
             stamina_per_norm_x: 6.0,
             last_self_hp_bar: None,
+            active_debuffs: SelfDebuffState::default(),
         }
+    }
+
+    #[inline]
+    fn active_max_force(&self) -> Option<f64> {
+        self.active_debuffs.power_cap.map(|c| (c - 0.5).max(15.0))
+    }
+
+    #[inline]
+    fn power_calibrator_safe(&self) -> bool {
+        self.active_debuffs.power_cap.is_none() && !self.active_debuffs.power_uncontrolled
+    }
+
+    /// Guard against blank/whiteout/VFX-flash frames where main-screen ONNX segments no real terrain.
+    fn world_terrain_has_playable_solid(
+        sp: &tnt_vision::GridF32,
+        valid_hud: &tnt_vision::Mask2D,
+    ) -> bool {
+        let mut valid_px = 0usize;
+        let mut solid_px = 0usize;
+        for y in 0..sp.height {
+            for x in 0..sp.width {
+                if valid_hud.get(y, x) {
+                    valid_px += 1;
+                    if sp.get(y, x) >= 0.50 {
+                        solid_px += 1;
+                    }
+                }
+            }
+        }
+        valid_px > 0 && (solid_px as f64 / valid_px as f64) >= 0.04
     }
 
     pub fn with_stop_flag(mut self, flag: Arc<AtomicBool>) -> Self {
@@ -368,6 +403,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             facing_sign,
             angle_bounds_override: None,
             prefer_high_lob_drill: false,
+            max_force_override: self.active_max_force(),
         };
         if let Some(hypo_plan) = plan_ballistic_turn(dx, dy, wind_eff, &hypo_dial, &self.params, &opts) {
             let unlocks_from_unreachable = cur_plan.is_none();
@@ -403,6 +439,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             return (70 - a_lo).clamp(-30, -14) as f64;
         }
         if cur_plan.is_none() {
+            let max_f = self.active_max_force().unwrap_or(98.5);
             if let Some((phys_ang, _)) = best_range_angle_in_sector(
                 dx,
                 dy,
@@ -410,7 +447,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 (a_lo - 35).max(-36),
                 (a_hi + 35).min(86),
                 &self.params,
-                98.5,
+                max_f,
             ) {
                 if phys_ang < a_lo {
                     return (phys_ang - a_lo).max(-24) as f64;
@@ -554,27 +591,31 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         frame = f_c;
         det = d_c;
 
-        let Some(self_bar) = self.last_self_hp_bar.clone() else {
-            return (false, frame, det, dial, plan, dx, dy, wind_eff, None);
-        };
-        let (foot_rx, foot_ry) = estimate_foot_norm_from_hp_bar(&self_bar);
-        let Some((solid_p, surf_p)) =
-            predict_world_terrain_probs(&frame, Some(&det), Some((foot_rx, foot_ry)))
+        let Some((foot_rx, foot_ry)) =
+            resolve_unclamped_self_foot_norm(&frame, &det, self.last_self_hp_bar.as_ref())
         else {
             return (false, frame, det, dial, plan, dx, dy, wind_eff, None);
         };
         let valid_hud = build_world_hud_occlusion_mask();
+        let Some((solid_p, surf_p)) =
+            predict_world_terrain_probs(&frame, Some(&det), Some((foot_rx, foot_ry)))
+                .filter(|(sp, _)| Self::world_terrain_has_playable_solid(sp, &valid_hud))
+        else {
+            return (false, frame, det, dial, plan, dx, dy, wind_eff, None);
+        };
         let Some(profile) =
             extract_world_surface_profile(&solid_p, &surf_p, &valid_hud, foot_rx, foot_ry, &det)
         else {
             return (false, frame, det, dial, plan, dx, dy, wind_eff, None);
         };
 
-        let cur_stamina = read_inworld_stamina_ratio(&frame, Some(&self_bar)).unwrap_or(1.0);
+        let cur_stamina =
+            read_inworld_stamina_ratio(&frame, self.last_self_hp_bar.as_ref()).unwrap_or(1.0);
         if cur_stamina < 0.14 {
             return (true, frame, det, dial, plan, dx, dy, wind_eff, None);
         }
-        let ult_ready = self.cfg.use_ultimate && detect_ultimate_ready(&frame).0;
+        let ult_ready =
+            self.cfg.use_ultimate && !self.active_debuffs.ult_sealed && detect_ultimate_ready(&frame).0;
 
         let opts_plan = PlanOptions {
             det: Some(&det),
@@ -587,6 +628,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             facing_sign: Some(req_facing_sign),
             angle_bounds_override: None,
             prefer_high_lob_drill: false,
+            max_force_override: self.active_max_force(),
         };
         let wplan_opt = plan_world_slope_walk(&WorldWalkInput {
             profile: &profile,
@@ -793,6 +835,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                         facing_sign: Some(req_facing_sign),
                         angle_bounds_override: None,
                         prefer_high_lob_drill: false,
+                        max_force_override: self.active_max_force(),
                     };
                     let p_now = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts_now);
                     if let Some(pn) = p_now {
@@ -870,6 +913,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             facing_sign: Some(req_facing_sign),
             angle_bounds_override: None,
             prefer_high_lob_drill: false,
+            max_force_override: self.active_max_force(),
         };
         plan = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts_final);
         let (new_lo, new_hi) = resolve_raw_sector_bounds(&dial, self.observed_weapon_span_deg)
@@ -909,6 +953,10 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         Option<String>,
     ) {
         if !self.cfg.allow_slope_walk {
+            return (frame, det, dial, plan, dx, dy, wind_eff, None);
+        }
+        if self.active_debuffs.rooted {
+            self.log("🌿 己方处于【根须缠绕】禁移状态，跳过走位规划直接计算当前立足点弹道");
             return (frame, det, dial, plan, dx, dy, wind_eff, None);
         }
 
@@ -1107,6 +1155,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 facing_sign: Some(req_facing_sign),
                 angle_bounds_override: None,
                 prefer_high_lob_drill: false,
+                max_force_override: self.active_max_force(),
             };
             plan = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts);
             let (new_lo, new_hi) = resolve_raw_sector_bounds(&dial, self.observed_weapon_span_deg)
@@ -1184,11 +1233,30 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         max_prop_budget_s: Option<f64>,
         allow_ultimate: bool,
         allow_props: bool,
+        enemy_is_invisible: bool,
     ) -> (RgbFrame, Vec<String>, bool) {
         let mut props_used: Vec<String> = Vec::new();
         let mut ult_used = false;
         let tap_gap = (self.cfg.step_delay_s * 0.7).clamp(0.01, 0.14);
         let path_blocked = plan.is_dig_shot || plan.obstruction.blocked;
+
+        // 0. Enemy Stealth counterplay: Tracking Prop (`跟踪弹`) locks directly onto invisible enemies!
+        if enemy_is_invisible && !self.active_debuffs.props_sealed {
+            let cur_slots = classify_skill_bar_slots(&frame);
+            if let Some(trk_slot) = find_tracking_prop_slot(&frame, &cur_slots) {
+                self.set_state("BALLISTIC_PROP", "反隐身 · 激活跟踪弹", "直接锁敌穿透隐身");
+                self.log(&format!(
+                    "🎯 检测到敌方隐身且背包第 {} 格存在【跟踪弹】，优先激活跟踪弹锁定隐身目标！",
+                    trk_slot.index + 1
+                ));
+                self.driver.tap_norm(trk_slot.xy.0, trk_slot.xy.1);
+                props_used.push("跟踪弹".to_string());
+                let _ = self.sleep_check(tap_gap);
+                if let Some(f_trk) = self.grab(None) {
+                    frame = f_trk;
+                }
+            }
+        }
 
         // 1. Ultimate check
         let mut holding_ult_for_obstacle = false;
@@ -1543,6 +1611,9 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         if !self.cfg.allow_flight_escape {
             return None;
         }
+        if self.active_debuffs.rooted || self.active_debuffs.flight_blocked {
+            return None;
+        }
         let trapped_void_danger =
             self_void_danger == SelfVoidDanger::Critical && !can_win_this_turn;
         if !trapped_void_danger
@@ -1689,6 +1760,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         let tactic_style = self.cfg.tactic_style.clone();
         let thick_u = self.cfg.thick_obstacle_units;
 
+        let max_flight_force = self.active_max_force();
         let eval_land = |det_land: &FrameDetection,
                          new_dx: f64,
                          new_dy: f64,
@@ -1713,6 +1785,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 facing_sign: Some(new_facing),
                 angle_bounds_override: None,
                 prefer_high_lob_drill: false,
+                max_force_override: None,
             };
             let Some(p_next) =
                 plan_ballistic_turn(new_dx, new_dy, new_weff, &sim_dial, &params, &opts)
@@ -1765,12 +1838,18 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
 
         // 2. Run on-demand 7-ch cross-view main-screen terrain segmentation to strictly guard
         //    near-field takeoff obstacles (walls, ship-wheel spokes, pit lips, overhead eaves)!
+        //    Only trust main-screen takeoff verification when ONNX actually segmented playable
+        //    terrain (>= 4% solid pixels inside valid HUD ROI), preventing blank/VFX-flash
+        //    frames from relaxing the minimap near-field wall guard.
         let valid_hud = build_world_hud_occlusion_mask();
-        let mut world_probs_and_foot = self.last_self_hp_bar.as_ref().and_then(|bar| {
-            let (frx, fry) = estimate_foot_norm_from_hp_bar(bar);
-            predict_world_terrain_probs(&frame, Some(&det), Some((frx, fry)))
-                .map(|(sp, ep)| (sp, ep, frx, fry))
-        });
+        let mut world_probs_and_foot =
+            resolve_unclamped_self_foot_norm(&frame, &det, self.last_self_hp_bar.as_ref()).and_then(
+                |(frx, fry)| {
+                    predict_world_terrain_probs(&frame, Some(&det), Some((frx, fry)))
+                        .filter(|(sp, _)| Self::world_terrain_has_playable_solid(sp, &valid_hud))
+                        .map(|(sp, ep)| (sp, ep, frx, fry))
+                },
+            );
 
         let min_flight_score = if sector_trapped_backward || trapped_void_danger {
             16.0
@@ -1796,7 +1875,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 foot_ry: fry,
                 viewport_aspect: aspect,
             };
-            plan_flight_escape_with_world(
+            plan_flight_escape_with_world_capped(
                 &det,
                 wind_eff,
                 &takeoff_modes,
@@ -1810,9 +1889,10 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 sector_trapped_backward,
                 failed_flights,
                 Some(&wctx),
+                max_flight_force,
             )
         } else {
-            plan_flight_escape_with_world(
+            plan_flight_escape_with_world_capped(
                 &det,
                 wind_eff,
                 &takeoff_modes,
@@ -1826,6 +1906,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 sector_trapped_backward,
                 failed_flights,
                 None,
+                max_flight_force,
             )
         };
 
@@ -1894,7 +1975,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                                 foot_ry: pt.screen_ry,
                                 viewport_aspect: aspect,
                             };
-                            if let Some(cand_fp) = plan_flight_escape_with_world(
+                            if let Some(cand_fp) = plan_flight_escape_with_world_capped(
                                 &det_shift,
                                 wind_eff,
                                 &shifted_modes,
@@ -1908,6 +1989,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                                 sector_trapped_backward,
                                 failed_flights,
                                 Some(&wctx_s),
+                                max_flight_force,
                             ) {
                                 let step_score = cand_fp.score - adx * 120.0;
                                 if best_step.is_none_or(|b| step_score > b.1) {
@@ -1951,17 +2033,24 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                                     }
                                     if detect_flight_skill_ready(&frame).0 {
                                         takeoff_modes = build_takeoff_modes(&dial, None);
-                                        world_probs_and_foot =
-                                            self.last_self_hp_bar.as_ref().and_then(|bar| {
-                                                let (frx, fry) =
-                                                    estimate_foot_norm_from_hp_bar(bar);
-                                                predict_world_terrain_probs(
-                                                    &frame,
-                                                    Some(&det),
-                                                    Some((frx, fry)),
+                                        world_probs_and_foot = resolve_unclamped_self_foot_norm(
+                                            &frame,
+                                            &det,
+                                            self.last_self_hp_bar.as_ref(),
+                                        )
+                                        .and_then(|(frx, fry)| {
+                                            predict_world_terrain_probs(
+                                                &frame,
+                                                Some(&det),
+                                                Some((frx, fry)),
+                                            )
+                                            .filter(|(sp2, _)| {
+                                                Self::world_terrain_has_playable_solid(
+                                                    sp2, &valid_hud,
                                                 )
-                                                .map(|(sp2, ep2)| (sp2, ep2, frx, fry))
-                                            });
+                                            })
+                                            .map(|(sp2, ep2)| (sp2, ep2, frx, fry))
+                                        });
                                         if let Some((ref sp2, _, frx2, fry2)) =
                                             world_probs_and_foot
                                         {
@@ -1972,7 +2061,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                                                 foot_ry: fry2,
                                                 viewport_aspect: aspect,
                                             };
-                                            fplan_opt = plan_flight_escape_with_world(
+                                            fplan_opt = plan_flight_escape_with_world_capped(
                                                 &det,
                                                 wind_eff,
                                                 &takeoff_modes,
@@ -1986,6 +2075,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                                                 sector_trapped_backward,
                                                 failed_flights,
                                                 Some(&wctx2),
+                                                max_flight_force,
                                             );
                                         }
                                     }
@@ -2106,8 +2196,10 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             if let Some(f_after) = self.grab(None) {
                 let (_, pm_raw, anchored) = estimate_power_bar_state_ex(&f_after);
                 actual_mark = if anchored { pm_raw } else { None };
-                self.calibrator
-                    .observe_actual_force(fplan.target_force, hold_ms, actual_mark, pre_mark);
+                if self.power_calibrator_safe() {
+                    self.calibrator
+                        .observe_actual_force(fplan.target_force, hold_ms, actual_mark, pre_mark);
+                }
             }
         }
         Some((frame, fplan, final_world_ang, hold_ms, pre_mark, actual_mark))
@@ -2364,6 +2456,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 facing_sign: Some(req_facing_sign),
                 angle_bounds_override: None,
                 prefer_high_lob_drill: false,
+                max_force_override: self.active_max_force(),
             };
             rev_plan = plan_reverse_ballistic_turn(dx, dy, wind_eff, &dial_back, &self.params, &opts);
         }
@@ -2653,6 +2746,62 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         let active_crater =
             WeaponCraterProfile::resolve_for_mode(&self.cfg.weapon_crater_mode, &learned_crater);
 
+        // 0d. Self DEBUFF detection (power-bar 50 cap, crimson status strip, HUD dim cross-check)
+        self.active_debuffs = detect_self_debuffs(&frame);
+        rep.debuff_tags = self.active_debuffs.tags.clone();
+        if self.active_debuffs.has_tactical_debuff() && !self.active_debuffs.tags.is_empty() {
+            self.log(&format!(
+                "⚠ 检测到己方异常状态（DEBUFF）：[{}] — 自动启用针对性战术适配",
+                self.active_debuffs.summary()
+            ));
+        }
+
+        // 0e. Enemy Stealth/Invisibility persistence: if enemy vanished from minimap while still alive,
+        // synthesize target from last confirmed enemy dot (up to 3 turns) and activate Tracking Prop / ×3!
+        let mut enemy_is_invisible = false;
+        if let Some(ref mut mm) = match_memory {
+            if det.enemy_dot.is_none()
+                && enemy_hp_before.is_none_or(|hp| hp > 0.005)
+                && mm.enemy_invisible_turns < 3
+            {
+                if let (Some(prev_ed), Some(sd), Some(bw)) = (
+                    mm.last_enemy_dot.clone(),
+                    det.self_dot.as_ref(),
+                    det.box_width.filter(|&w| w > 16.0),
+                ) {
+                    let ppu_x = bw / self.params.units_per_screen.max(1.0);
+                    let mut ppu_y = ppu_x;
+                    if let (Some(bh), Some(va)) = (det.box_height, det.viewport_aspect) {
+                        if bh > 12.0 && (1.1..=2.6).contains(&va) {
+                            let cy = bh / (self.params.units_per_screen / va).max(1.0);
+                            if 0.55 * ppu_x <= cy && cy <= 1.50 * ppu_x {
+                                ppu_y = cy;
+                            }
+                        }
+                    }
+                    let dx_px = prev_ed.x - sd.x;
+                    let dy_px = sd.y - prev_ed.y;
+                    det.enemy_dot = Some(prev_ed);
+                    det.facing = Some(if dx_px >= 0.0 { 1 } else { -1 });
+                    det.dx = Some(dx_px.abs() / ppu_x.max(1e-3));
+                    det.dy = Some(dy_px / ppu_y.max(1e-3));
+                    mm.enemy_invisible_turns += 1;
+                    enemy_is_invisible = true;
+                    self.log(&format!(
+                        "👁 敌方存活但小地图坐标消失（疑似开启【隐身】第 {} 回合），锁回上次坐标并优先使用跟踪弹/三叉反隐！",
+                        mm.enemy_invisible_turns
+                    ));
+                }
+            } else if det.enemy_dot.is_some() {
+                mm.enemy_invisible_turns = 0;
+            }
+        }
+        let enemy_high_mitigation = match_memory.as_deref().is_some_and(|m| {
+            m.enemy_mitigation_turns > 0
+                || m.enemy_mitigation_streak >= 1
+                || m.enemy_healed_streak >= 2
+        }) || self.active_debuffs.atk_down;
+
         let slots_init = classify_skill_bar_slots(&frame);
         let (ult_ready_init, ult_glow_init) = detect_ultimate_ready(&frame);
         let cal_before = json!({
@@ -2727,6 +2876,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     facing_sign: Some(req_facing_sign),
                     angle_bounds_override: None,
                     prefer_high_lob_drill: false,
+                    max_force_override: self.active_max_force(),
                 };
                 let rev_pre =
                     plan_reverse_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts);
@@ -2838,7 +2988,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             .as_ref()
             .and_then(|ed| minimap_point_to_norm(Some((ed.x, ed.y)), det.minimap_bounds));
         let enemy_indestr_pre = is_floor_indestructible_at_norm(enemy_norm_pre, &active_indestr);
-        let pre_pit_decision = evaluate_tactical_attack_decision(
+        let pre_pit_decision = evaluate_tactical_attack_decision_with_buffs(
             enemy_found_pre.as_ref(),
             enemy_indestr_pre,
             &active_crater,
@@ -2849,6 +2999,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             0.0,
             self.cfg.thick_obstacle_units,
             false,
+            enemy_high_mitigation,
         );
         let prefer_pit_drill = pre_pit_decision.prefer_high_lob_drill;
 
@@ -2864,6 +3015,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 facing_sign: Some(req_facing_sign),
                 angle_bounds_override: None,
                 prefer_high_lob_drill: prefer_pit_drill,
+                max_force_override: self.active_max_force(),
             };
             plan = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts);
 
@@ -3065,11 +3217,65 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             }
         }
 
+        // 2c-a. Tactical PASS card (`PASS` 卡体力 + 涨 0.9 格怒气):
+        // When walk & flight escape both failed and we are completely deadlocked against an
+        // indestructible wall or strictly unreachable under `力度制约50`, PASS conserves stamina
+        // and builds +0.9 rage cleanly instead of slamming shells into steel or bouncing >50 force!
+        let trapped_no_way = (plan.as_ref().is_some_and(|p| p.indestructible_blocked)
+            && !(self.cfg.use_ultimate
+                && self.cfg.ult_pierces_terrain
+                && !self.active_debuffs.ult_sealed
+                && detect_ultimate_ready(&frame).0))
+            || (self.active_debuffs.power_cap.is_some() && plan.is_none() && dx > 7.5);
+        if trapped_no_way
+            && det.pass_visible == Some(true)
+            && !self.active_debuffs.ult_sealed
+            && post_walk_void_danger != SelfVoidDanger::Critical
+        {
+            self.set_state(
+                "BALLISTIC_PASS",
+                "战略 PASS 卡体力蓄怒",
+                "完全不可破障/限幅不可达 · 攒 +0.9 格怒气",
+            );
+            self.log(
+                "⏸ 当前弹道被不可破坏障碍死锁或受【力度制约50】完全不可达且无法走位/飞行脱困，点击【PASS】保留体力并白嫖 +0.9 格怒气！",
+            );
+            let (ok_pass, _) = self.driver.tap_norm(BTN_PASS_TURN.0, BTN_PASS_TURN.1);
+            if ok_pass {
+                rep.fired = true;
+                rep.pass_used = true;
+                rep.dx = Some(round_n(dx, 2));
+                rep.dy = Some(round_n(dy, 2));
+                rep.wind_eff = wind_eff;
+                rep.reason = "tactical_pass_rage_build".to_string();
+                rep.pre_fire_frame = Some(frame);
+                rep.telemetry = json!({
+                    "match_team": match_team,
+                    "dx": rep.dx,
+                    "dy": rep.dy,
+                    "wind_eff": wind_eff,
+                    "debuffs": rep.debuff_tags,
+                    "pass_used": true,
+                    "fired": true,
+                    "reason": rep.reason,
+                });
+                return rep;
+            }
+        }
+
         // 2c-b. Steep-slope past-90° rescue: if forward angles are physically unreachable
         // (entire dial sector > 88.5°, e.g. [104°..135°]), first check strong-tailwind blowback;
         // otherwise never fabricate a fake 86°/98.5-force shot or waste Ultimate/props!
-        let mut suppress_ultimate = false;
-        let mut suppress_props = false;
+        let mut suppress_ultimate = self.active_debuffs.ult_sealed
+            || self.active_debuffs.power_uncontrolled
+            || self.active_debuffs.accuracy_debuff
+            || enemy_is_invisible
+            || (self.active_debuffs.atk_down && enemy_hp_before.is_none_or(|hp| hp > 0.35));
+        let mut suppress_props = self.active_debuffs.skills_sealed;
+        if self.active_debuffs.power_cap.is_some() && plan.is_none() {
+            suppress_ultimate = true;
+            suppress_props = true;
+        }
         let sector_past_90 = is_forward_sector_past_vertical(&dial, self.observed_weapon_span_deg);
         if plan.is_none() && sector_past_90 {
             let wind_opts = PlanOptions {
@@ -3083,6 +3289,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 facing_sign: Some(req_facing_sign),
                 angle_bounds_override: None,
                 prefer_high_lob_drill: false,
+                max_force_override: self.active_max_force(),
             };
             if let Some(w_plan) =
                 plan_over_vertical_wind_shot(dx, dy, wind_eff, &dial, &self.params, &wind_opts)
@@ -3133,12 +3340,13 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             }
         }
 
-        // Extreme out-of-range fallback strictly inside weapon's sector
+        // Extreme out-of-range fallback strictly inside weapon's sector (respecting active PowerCap50!)
         let mut plan = plan.unwrap_or_else(|| {
+            let max_f = self.active_max_force().unwrap_or(98.5);
             let (w_lo, w_hi) = resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg);
             let (fb_ang, fb_force) =
-                best_range_angle_in_sector(dx, dy, wind_eff, w_lo, w_hi, &self.params, 98.5)
-                    .unwrap_or((if dy >= -1.2 { w_hi } else { w_lo }, 92.0));
+                best_range_angle_in_sector(dx, dy, wind_eff, w_lo, w_hi, &self.params, max_f)
+                    .unwrap_or((if dy >= -1.2 { w_hi } else { w_lo }, max_f.min(92.0)));
             let fb_sol = ShotSolution {
                 label: "极限强轰".to_string(),
                 angle_deg: fb_ang as f64,
@@ -3233,6 +3441,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     facing_sign: Some(req_facing_sign),
                     angle_bounds_override: None,
                     prefer_high_lob_drill: false,
+                    max_force_override: self.active_max_force(),
                 };
                 if let Some(rev_rescue) =
                     plan_reverse_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts)
@@ -3310,14 +3519,23 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 facing_sign: Some(req_facing_sign),
                 angle_bounds_override: None,
                 prefer_high_lob_drill: false,
+                max_force_override: self.active_max_force(),
             };
             let fb_plan = plan_ballistic_turn(dx, dy, wind_eff, &dial, &self.params, &opts)
                 .unwrap_or_else(|| {
+                    let max_f = self.active_max_force().unwrap_or(98.5);
                     let (w_lo, w_hi) =
                         resolve_allowed_angle_bounds(&dial, self.observed_weapon_span_deg);
-                    let (fb_ang, fb_force) =
-                        best_range_angle_in_sector(dx, dy, wind_eff, w_lo, w_hi, &self.params, 98.5)
-                            .unwrap_or((if dy >= -1.2 { w_hi } else { w_lo }, 92.0));
+                    let (fb_ang, fb_force) = best_range_angle_in_sector(
+                        dx,
+                        dy,
+                        wind_eff,
+                        w_lo,
+                        w_hi,
+                        &self.params,
+                        max_f,
+                    )
+                    .unwrap_or((if dy >= -1.2 { w_hi } else { w_lo }, max_f.min(92.0)));
                     let fb_sol = ShotSolution {
                         label: "极限强轰".to_string(),
                         angle_deg: fb_ang as f64,
@@ -3394,6 +3612,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             plan.tier_tag == "陡坡低力修坡" || plan.tier_tag == "陡坡受限保底";
         let is_planned_wind_curve =
             plan.tier_tag == "顺风回旋高抛" || plan.tier_tag == "顺风回旋破障";
+        let max_fire_f = self.active_max_force().unwrap_or(99.0);
         if let Some(fa) = final_ang {
             if !is_planned_slope_dig
                 && (fa - plan.target_angle_deg as f64).abs() >= 0.8
@@ -3405,11 +3624,11 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     wind_eff,
                     fa.round(),
                     &self.params,
-                    99.0,
+                    max_fire_f,
                     false,
                     None,
                 ) {
-                    if (4.0..=99.0).contains(&re_sol.force) {
+                    if (4.0..=max_fire_f).contains(&re_sol.force) {
                         fire_force = round_n(re_sol.force, 1);
                         rep.planned_force = Some(fire_force);
                         if det.terrain_mask.is_some()
@@ -3492,7 +3711,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                             fa_i,
                             fa_i,
                             &self.params,
-                            98.5,
+                            max_fire_f.min(98.5),
                         ) {
                             fire_force = round_n(best_f, 1);
                             rep.planned_force = Some(fire_force);
@@ -3556,7 +3775,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         let enemy_indestr_final =
             is_floor_indestructible_at_norm(enemy_norm_final, &active_indestr);
         let final_path_blocked = plan.is_dig_shot || plan.obstruction.blocked;
-        let final_tactical_decision = evaluate_tactical_attack_decision(
+        let mut final_tactical_decision = evaluate_tactical_attack_decision_with_buffs(
             enemy_found_final.as_ref(),
             enemy_indestr_final,
             &active_crater,
@@ -3569,7 +3788,78 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             plan.obstacle_thickness_units,
             self.cfg.thick_obstacle_units,
             false,
+            enemy_high_mitigation,
         );
+        if final_tactical_decision.hold_heavy_burst_for_mitigation {
+            suppress_ultimate = true;
+        }
+        // Under accuracy scatter, power-uncontrolled, or invisible enemy (without pit-drop),
+        // favor ×3 spread or lighter prop combo instead of burning double damage_boost blindly.
+        if (self.active_debuffs.accuracy_debuff
+            || self.active_debuffs.power_uncontrolled
+            || enemy_is_invisible)
+            && !final_path_blocked
+            && !final_tactical_decision.is_pit_drop_attempt
+        {
+            if dx <= 10.5 {
+                final_tactical_decision.prop_queue =
+                    vec!["trident".into(), "damage_boost".into()];
+            } else {
+                final_tactical_decision.prop_queue = vec!["damage_boost".into()];
+            }
+        }
+
+        // 4b. Angle-Break Aiming (`打前趴/后仰`): on clean, non-pit-drop, non-lethal mid/long-range shots
+        // over destructible terrain without accuracy/power DEBUFFs, apply a subtle +0.22u rear bias
+        // so the blast tilts the enemy's footing and disrupts their return firing sector!
+        let ach_ang_f = final_ang.unwrap_or(plan.target_angle_deg as f64);
+        if !final_path_blocked
+            && !final_tactical_decision.is_pit_drop_attempt
+            && !enemy_indestr_final
+            && !enemy_is_invisible
+            && !self.active_debuffs.accuracy_debuff
+            && !self.active_debuffs.power_uncontrolled
+            && !is_planned_slope_dig
+            && dx >= 5.5
+            && (48.0..=85.0).contains(&ach_ang_f)
+            && enemy_hp_before.is_none_or(|hp| hp > 0.35)
+        {
+            if let Some(ab_sol) = solve_force_for_angle(
+                dx + 0.22,
+                dy,
+                wind_eff,
+                ach_ang_f.round(),
+                &self.params,
+                max_fire_f - 1.5,
+                false,
+                None,
+            ) {
+                let ab_clear = det.terrain_mask.is_none()
+                    || !check_trajectory_obstruction(
+                        &det,
+                        &ab_sol,
+                        dx + 0.22,
+                        dy,
+                        wind_eff,
+                        &self.params,
+                        140,
+                        1,
+                        None,
+                    )
+                    .blocked;
+                if ab_clear && (ab_sol.force - fire_force).abs() <= 2.2 {
+                    fire_force = round_n(ab_sol.force, 1);
+                    rep.planned_force = Some(fire_force);
+                }
+            }
+        }
+        // Final hard power-cap clamp so we NEVER exceed 50 under `力度制约50` and bounce back!
+        if let Some(cap_f) = self.active_max_force() {
+            if fire_force > cap_f {
+                fire_force = round_n(cap_f, 1);
+                rep.planned_force = Some(fire_force);
+            }
+        }
 
         let est_hold_s = self.calibrator.hold_ms_for_force(fire_force) as f64 / 1000.0;
         let rem_prop_budget_s =
@@ -3582,14 +3872,18 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             Some(rem_prop_budget_s),
             !suppress_ultimate,
             !suppress_props,
+            enemy_is_invisible,
         );
         frame = f_pr;
         rep.props_used = props_used.clone();
         rep.ultimate_used = ult_used;
 
-        // Persist ONLY high-confidence confirmed geometry
+        // Persist ONLY high-confidence confirmed geometry (including last_enemy_dot for stealth recall!)
         if let Some(ref mut mm) = match_memory {
-            if det.dx.is_some() && det.facing.is_some_and(|f| f == -1 || f == 1) {
+            if !enemy_is_invisible
+                && det.dx.is_some()
+                && det.facing.is_some_and(|f| f == -1 || f == 1)
+            {
                 let self_ok = det
                     .self_dot
                     .as_ref()
@@ -3607,6 +3901,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     }
                     if let Some(ref ed) = det.enemy_dot {
                         mm.last_enemy_xy = Some((ed.x, ed.y));
+                        mm.last_enemy_dot = Some(ed.clone());
                     }
                 }
             }
@@ -3719,7 +4014,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             });
         }
 
-        // 6. Post-shot crimson marker readout & online calibrator update
+        // 6. Post-shot crimson marker readout & online calibrator update (skipped under PowerCap50 / PowerUncontrolled!)
         if self.sleep_check((self.cfg.step_delay_s * 1.4).max(0.32)) {
             if let Some(f_after) = self.grab(det.inworld_enemy_norm) {
                 let (_, pm_raw, anchored) = estimate_power_bar_state_ex(&f_after);
@@ -3727,8 +4022,10 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 let pm = if anchored { pm_raw } else { None };
                 rep.post_shot_frame = Some(f_after);
                 rep.actual_power_mark = pm;
-                self.calibrator
-                    .observe_actual_force(fire_force, hold_ms, pm, pre_shot_mark);
+                if self.power_calibrator_safe() {
+                    self.calibrator
+                        .observe_actual_force(fire_force, hold_ms, pm, pre_shot_mark);
+                }
             }
         }
 
@@ -3797,6 +4094,10 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             "ultimate_glow_before": round_n(ult_glow_init, 3),
             "ultimate_used": ult_used,
             "flight_used": false,
+            "pass_used": false,
+            "debuffs": rep.debuff_tags,
+            "enemy_is_invisible": enemy_is_invisible,
+            "enemy_high_mitigation": enemy_high_mitigation,
             "reverse_facing": plan.use_reverse_facing,
             "prev_shot_outcome": rep.prev_shot_outcome,
             "indestructible_zones_count": active_indestr.len(),

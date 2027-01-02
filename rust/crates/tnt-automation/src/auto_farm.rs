@@ -12,9 +12,9 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map};
 use tnt_ai::{
-    classify_skill_bar_slots, detect_ultimate_ready, estimate_power_bar_state_ex,
-    BallisticTurnConfig, BallisticTurnExecutor, BattleMemoryStore, MatchMemory,
-    PowerChargeCalibrator,
+    classify_skill_bar_slots, detect_self_debuffs, detect_ultimate_ready,
+    estimate_power_bar_state_ex, BallisticTurnConfig, BallisticTurnExecutor, BattleMemoryStore,
+    MatchMemory, PowerChargeCalibrator,
 };
 use tnt_core::physics::PhysicsParams;
 use tnt_core::profiles::{get_exe_dir, get_rust_user_data_dir};
@@ -2861,7 +2861,12 @@ impl FarmerWorker {
         if combat_slots.iter().any(|s| s.available) {
             return true;
         }
-        detect_ultimate_ready(frame).0
+        if detect_ultimate_ready(frame).0 {
+            return true;
+        }
+        // Under 虚弱 / 封印技能 DEBUFFs, all 3 combat skill slots are dimmed on our active turn!
+        // Never stall the whole 15s turn thinking projectiles are still flying.
+        detect_self_debuffs(frame).skills_sealed
     }
 
     fn execute_ballistic_ai_turn(&mut self, frame: RgbFrame, mut det: FrameDetection) -> bool {
@@ -2983,7 +2988,9 @@ impl FarmerWorker {
 
         if rep.fired {
             self.update_stats(|s| {
-                if rep.flight_used {
+                if rep.pass_used {
+                    s.pass_turns += 1;
+                } else if rep.flight_used {
                     s.flight_escapes += 1;
                 } else {
                     s.ballistic_shots += 1;
@@ -2993,7 +3000,9 @@ impl FarmerWorker {
                 }
             });
             let n_extra = rep.props_used.iter().filter(|p| p.as_str() == "+2连发").count();
-            let (wait_s, max_wait_s) = if rep.flight_used {
+            let (wait_s, max_wait_s) = if rep.pass_used {
+                (2.2, 6.5)
+            } else if rep.flight_used {
                 (4.2, 10.5)
             } else if rep.ultimate_used {
                 (6.5, 14.5)

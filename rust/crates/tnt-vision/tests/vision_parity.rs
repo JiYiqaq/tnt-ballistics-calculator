@@ -984,3 +984,129 @@ fn test_terrain_foundation_void_vs_grounded_shelf_and_cliff() {
     assert!(f_shaft.in_narrow_shaft, "narrow shaft walls must be detected: {f_shaft:?}");
     assert!(f_shaft.true_void_to_bottom, "shaft over void must keep true_void_to_bottom=true");
 }
+
+#[test]
+fn test_v350_map_edge_clamped_hp_bar_guard_and_unclamped_foot_anchor() {
+    use tnt_vision::{
+        apply_inworld_hp_fusion, is_hp_bar_edge_clamped, resolve_unclamped_self_foot_norm,
+        DotCandidate, FrameDetection, InWorldHpBar,
+    };
+
+    // Reproduce real right-edge frame (e.g. Match 143):
+    // minimap x=[10..290], viewport box pinned at right edge [146..290] (bw=144 -> 12 px/unit).
+    // Self red dot stands at far right x=282.8 (u=0.95 -> true screen rx=0.95),
+    // Enemy blue dot stands at x=160.4 (u=0.10 -> true dx = 122.4/12 = 10.2 units).
+    // Game client clamps self HP bar inward to bar_rx=0.855 (body_rx=0.841) so level badge stays readable!
+    let mut det = FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([146.0, 20.0, 290.0, 101.0]),
+        box_width: Some(144.0),
+        box_height: Some(81.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        red_dots: vec![DotCandidate {
+            x: 282.8,
+            y: 42.0,
+            score: 11.0,
+            ring_ratio: 0.95,
+        }],
+        blue_dots: vec![DotCandidate {
+            x: 160.4,
+            y: 62.0,
+            score: 11.0,
+            ring_ratio: 0.95,
+        }],
+        ..Default::default()
+    };
+
+    let iw_red_clamped = InWorldHpBar {
+        team: "red".to_string(),
+        body_rx: 0.841,
+        body_ry: 0.240,
+        bar_rx: 0.855,
+        bar_ry: 0.338,
+        span_ratio: 0.98,
+        score: 4.1,
+    };
+    let iw_blue_mid = InWorldHpBar {
+        team: "blue".to_string(),
+        body_rx: 0.120,
+        body_ry: 0.450,
+        bar_rx: 0.134,
+        bar_ry: 0.548,
+        span_ratio: 0.96,
+        score: 4.0,
+    };
+
+    assert!(
+        is_hp_bar_edge_clamped(&iw_red_clamped, &det, det.red_dots.first()),
+        "right-edge inward-clamped HP bar must be detected"
+    );
+
+    apply_inworld_hp_fusion(
+        &mut det,
+        Some(&iw_blue_mid),
+        Some(&iw_red_clamped),
+        "red",
+        0,
+        12.0,
+        None,
+    );
+    assert_eq!(det.inworld_fusion_source, "inworld_edge_guarded");
+    // Minimap true dx is (282.8 - 160.4) / 12.0 = 10.20 (NOT corrupted inward to (0.841 - 0.120)*12 = 8.65!)
+    assert!(
+        det.dx.is_some_and(|d| (d - 10.20).abs() < 0.25),
+        "edge-clamped HP bar must NOT pull minimap dx inward! got dx={:?}",
+        det.dx
+    );
+
+    // Build a 1280x720 frame with active stage [0..1] and a bright golden turn arrow at x=0.945 above self
+    let mut frame = RgbFrame::filled(1280, 720, [52, 68, 92]);
+    let ax = (0.945 * 1280.0) as usize;
+    let ay = (0.145 * 720.0) as usize;
+    for dy in 0..10 {
+        let half = (10 - dy) / 2;
+        for dx_i in 0..=(half * 2) {
+            let x = ax.saturating_sub(half) + dx_i;
+            let y = ay + dy;
+            let p = (y * 1280 + x) * 3;
+            frame.data[p] = 248;
+            frame.data[p + 1] = 212;
+            frame.data[p + 2] = 35;
+        }
+    }
+
+    let (foot_rx, _) =
+        resolve_unclamped_self_foot_norm(&frame, &det, Some(&iw_red_clamped))
+            .expect("must resolve unclamped foot norm");
+    assert!(
+        foot_rx >= 0.91,
+        "unclamped self foot_rx must track true right-edge character (~0.95) instead of clamped HP bar (0.841), got {foot_rx:.4}"
+    );
+
+    // Centered non-clamped bar must preserve exact bar.body_rx
+    let iw_centered = InWorldHpBar {
+        team: "red".to_string(),
+        body_rx: 0.512,
+        body_ry: 0.480,
+        bar_rx: 0.526,
+        bar_ry: 0.578,
+        span_ratio: 1.0,
+        score: 4.2,
+    };
+    let mut det_center = det.clone();
+    det_center.box_rect = Some([70.0, 20.0, 214.0, 101.0]);
+    det_center.self_dot = Some(DotCandidate {
+        x: 143.7,
+        y: 62.0,
+        score: 11.0,
+        ring_ratio: 0.95,
+    });
+    assert!(!is_hp_bar_edge_clamped(
+        &iw_centered,
+        &det_center,
+        det_center.self_dot.as_ref()
+    ));
+    let (cfx, _) = resolve_unclamped_self_foot_norm(&frame, &det_center, Some(&iw_centered))
+        .expect("centered foot norm");
+    assert!((cfx - 0.512).abs() < 1e-4);
+}

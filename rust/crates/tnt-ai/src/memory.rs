@@ -392,7 +392,7 @@ pub struct ShotEvaluationResult {
 pub struct FlightTakeoffMode {
     /// Character facing direction on screen (`+1` right, `-1` left).
     pub char_facing_sign: i32,
-    /// Horizontal world direction the paper-plane actually travels (`+1` right, `-1` left).
+    /// Horizontal world direction the TNT Flight trajectory actually travels (`+1` right, `-1` left).
     pub flight_dir_sign: i32,
     /// Equivalent world launch angle range `[lo, hi]` in degrees (`15..=86`).
     pub world_angle_lo: i32,
@@ -452,6 +452,21 @@ pub struct MatchMemory {
     pub failed_flights: Vec<FailedFlight>,
     #[serde(default)]
     pub weapon_crater: WeaponCraterProfile,
+    /// Last confirmed enemy minimap dot (used to maintain lock when enemy activates Stealth/隐身).
+    #[serde(default)]
+    pub last_enemy_dot: Option<DotCandidate>,
+    /// Consecutive turns where enemy was invisible / missing from minimap while alive.
+    #[serde(default)]
+    pub enemy_invisible_turns: u32,
+    /// Remaining turns to treat enemy as shielded / high-mitigation (`圣盾 / 献祭·命 / 坚韧 / 冰冻`).
+    #[serde(default)]
+    pub enemy_mitigation_turns: u32,
+    /// Consecutive turns with verified hit but zero/tiny damage (triggers pit-drop & burst-hold priority).
+    #[serde(default)]
+    pub enemy_mitigation_streak: u32,
+    /// Consecutive turns where enemy healed (sustain/bloodsuck/Angel Heart -> boosts pit-drop priority).
+    #[serde(default)]
+    pub enemy_healed_streak: u32,
 }
 
 pub fn minimap_point_to_norm(
@@ -1022,6 +1037,7 @@ pub fn evaluate_previous_shot(
     // 2. Online weapon crater profiling & apples-to-apples floor erosion check
     let mut crater_note = String::new();
     let mut candidate_indestr_floor: Option<(f64, f64)> = None;
+    let mut direct_crater_at_enemy = false;
     if let (Some(ref prev_mask), Some(prev_bnds)) =
         (&last_shot.pre_terrain_mask, last_shot.pre_minimap_bounds)
     {
@@ -1041,6 +1057,9 @@ pub fn evaluate_previous_shot(
             ) {
                 let shells = last_shot.shells_fired.max(1);
                 if area_u2 >= 0.10 && depth_u >= 0.14 {
+                    if !last_shot.was_dig_shot {
+                        direct_crater_at_enemy = true;
+                    }
                     if let Some(store) = memory_store {
                         match_memory.weapon_crater =
                             store.observe_weapon_crater(depth_u, width_u, shells);
@@ -1155,6 +1174,22 @@ pub fn evaluate_previous_shot(
         match_memory.shots_evaluated += 1;
         match_memory.shots_hit += 1;
         match_memory.consec_zero_dmg_digs = 0;
+        match_memory.enemy_healed_streak = 0;
+        if hp_drop < 0.045
+            && cur_hp > 0.05
+            && (last_shot.was_ultimate || last_shot.shells_fired >= 3)
+        {
+            match_memory.enemy_mitigation_streak += 1;
+            match_memory.enemy_mitigation_turns = match_memory.enemy_mitigation_turns.max(2);
+            crater_note.push_str("｜🛡 敌方承伤极低（疑似献祭·命高减伤/圣盾/免暴），提升坑杀优先级并防空大");
+        } else if hp_drop >= 0.09 {
+            match_memory.enemy_mitigation_streak = 0;
+            match_memory.enemy_mitigation_turns =
+                match_memory.enemy_mitigation_turns.saturating_sub(1);
+        } else {
+            match_memory.enemy_mitigation_turns =
+                match_memory.enemy_mitigation_turns.saturating_sub(1);
+        }
         // Confirmed HIT on enemy + zero erosion directly underneath -> indestructible floor proven!
         // Triple-verified (hit + multi-shell + zero floor erosion) -> persist immediately with
         // `confirmations = 2` (cross-match active from Turn 1 on future matches!) and trace the
@@ -1206,6 +1241,10 @@ pub fn evaluate_previous_shot(
 
     if hp_drop <= -0.020 {
         match_memory.consec_zero_dmg_digs = 0;
+        match_memory.enemy_healed_streak += 1;
+        if match_memory.enemy_healed_streak >= 2 {
+            match_memory.enemy_mitigation_turns = match_memory.enemy_mitigation_turns.max(2);
+        }
         return ShotEvaluationResult {
             outcome: "enemy_healed".to_string(),
             hp_drop: Some(hp_drop),
@@ -1305,6 +1344,22 @@ pub fn evaluate_previous_shot(
                     };
                 }
             }
+        } else if direct_crater_at_enemy {
+            // Case B0: Direct hit crater verified right at enemy's feet yet 0 HP lost!
+            // In TNT this proves enemy Sacred Shield (圣盾), Frozen 1st-hit immunity (冰冻破冰0伤),
+            // or invulnerability — DO NOT blacklist a valid ballistic angle band!
+            match_memory.consec_zero_dmg_digs = 0;
+            match_memory.enemy_mitigation_streak += 1;
+            match_memory.enemy_mitigation_turns = 2;
+            return ShotEvaluationResult {
+                outcome: "enemy_shielded_or_frozen".to_string(),
+                hp_drop: Some(hp_drop),
+                summary: format!(
+                    "🛡 敌方脚下已炸出实弹坑但 0 掉血（判定圣盾/冰冻破冰/无敌减伤），保留当前弹道角度不拉黑，下回合优先坑杀（无视护盾与复活）或省大招！{crater_note}"
+                ),
+                new_zone: None,
+                new_band: None,
+            };
         } else if let Some(self_xy) = last_shot.self_xy_norm {
             // Case B: Allegedly unobstructed shot yielded 0 damage
             match_memory.consec_zero_dmg_digs = 0;
@@ -1662,6 +1717,45 @@ pub fn plan_flight_escape_with_world<F>(
 where
     F: Fn(&FrameDetection, f64, f64, f64, i32) -> (bool, f64, Option<i32>),
 {
+    plan_flight_escape_with_world_capped(
+        det,
+        wind_eff,
+        modes,
+        req_facing_sign,
+        attack_params,
+        indestructible_zones,
+        eval_landing_fn,
+        min_improvement_score,
+        pit_escape,
+        allow_elev_escape,
+        sector_trapped_backward,
+        failed_flights,
+        world_ctx,
+        None,
+    )
+}
+
+/// Same as `plan_flight_escape_with_world` with an optional hard power-bar cap (`Some(49.5)` under `力度制约50`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_flight_escape_with_world_capped<F>(
+    det: &FrameDetection,
+    wind_eff: f64,
+    modes: &[FlightTakeoffMode],
+    req_facing_sign: i32,
+    attack_params: &PhysicsParams,
+    indestructible_zones: &[IndestructibleZone],
+    eval_landing_fn: Option<&F>,
+    min_improvement_score: f64,
+    pit_escape: bool,
+    allow_elev_escape: bool,
+    sector_trapped_backward: bool,
+    failed_flights: &[FailedFlight],
+    world_ctx: Option<&WorldFlightTakeoffContext<'_>>,
+    max_force_cap: Option<f64>,
+) -> Option<FlightEscapePlan>
+where
+    F: Fn(&FrameDetection, f64, f64, f64, i32) -> (bool, f64, Option<i32>),
+{
     let sd = det.self_dot.as_ref()?;
     let ed = det.enemy_dot.as_ref()?;
     let bw = det.box_width?;
@@ -1746,6 +1840,11 @@ where
             };
 
             for &force in &CAND_FORCES {
+                if let Some(cap) = max_force_cap {
+                    if force > cap {
+                        continue;
+                    }
+                }
                 // Stage 1: High-res 1080p main-screen near-field obstacle & clearance gate!
                 let mut world_clearance_bonus = 0.0f64;
                 let mut world_descent_hit_u: Option<f64> = None;

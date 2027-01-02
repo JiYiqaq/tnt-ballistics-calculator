@@ -199,6 +199,118 @@ pub fn estimate_foot_norm_from_hp_bar(bar: &InWorldHpBar) -> (f64, f64) {
     )
 }
 
+/// Locate the golden-yellow active-turn indicator triangle `▼` directly above our character
+/// around `(hint_rx, hint_ry - 0.12)`. Unlike the HP bar, this indicator never clamps inward at map edges.
+pub fn detect_yellow_turn_arrow_norm(
+    frame: &RgbFrame,
+    hint_rx: f64,
+    hint_ry: f64,
+) -> Option<(f64, f64)> {
+    let h = frame.height as usize;
+    let w = frame.width as usize;
+    if h < 240 || w < 420 || frame.data.len() < h * w * 3 {
+        return None;
+    }
+    let x1 = ((hint_rx - 0.055).clamp(0.02, 0.96) * w as f64) as usize;
+    let x2 = ((hint_rx + 0.055).clamp(0.04, 0.98) * w as f64) as usize;
+    let y1 = ((hint_ry - 0.24).clamp(0.05, 0.80) * h as f64) as usize;
+    let y2 = ((hint_ry - 0.03).clamp(0.08, 0.86) * h as f64) as usize;
+    if x2 <= x1 + 4 || y2 <= y1 + 4 {
+        return None;
+    }
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    let mut min_x = x2;
+    let mut max_x = x1;
+    let mut cnt = 0usize;
+    for y in y1..y2 {
+        for x in x1..x2 {
+            let p = (y * w + x) * 3;
+            let r = frame.data[p] as i16;
+            let g = frame.data[p + 1] as i16;
+            let b = frame.data[p + 2] as i16;
+            if r > 215 && g > 175 && b < 78 && (r - b) > 145 {
+                sum_x += x as f64;
+                sum_y += y as f64;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                cnt += 1;
+            }
+        }
+    }
+    if cnt < 16 {
+        return None;
+    }
+    let span_rx = (max_x.saturating_sub(min_x) + 1) as f64 / w as f64;
+    if span_rx > 0.052 {
+        return None;
+    }
+    Some((
+        (sum_x / cnt as f64) / w as f64,
+        (sum_y / cnt as f64) / h as f64,
+    ))
+}
+
+/// Resolve the true unclamped main-screen shoe-contact `(foot_rx, foot_ry)` of our own character.
+/// When our character stands near the left/right map edge, the client shifts the HP bar inward
+/// to keep it readable; this helper detects edge clamping and anchors `foot_rx` from the exact
+/// minimap viewport-box projection (refined by the overhead yellow turn arrow when visible).
+pub fn resolve_unclamped_self_foot_norm(
+    frame: &RgbFrame,
+    det: &FrameDetection,
+    self_bar: Option<&InWorldHpBar>,
+) -> Option<(f64, f64)> {
+    let proj_xy = det.self_dot.as_ref().zip(det.box_rect).and_then(|(sd, [bx1, by1, bx2, by2])| {
+        let bw = bx2 - bx1;
+        let bh = by2 - by1;
+        if bw < 16.0 || bh < 10.0 {
+            return None;
+        }
+        let u = (sd.x - bx1) / bw;
+        let v = (sd.y - by1) / bh;
+        if !(-0.04..=1.04).contains(&u) || !(-0.04..=1.04).contains(&v) {
+            return None;
+        }
+        let (sx1, sx2) = crate::hud::detect_active_stage_x_norm(frame);
+        let rx = (sx1 + u.clamp(0.0, 1.0) * (sx2 - sx1)).clamp(0.02, 0.98);
+        let ry = v.clamp(0.08, 0.88);
+        Some((rx, ry))
+    });
+
+    if let Some(bar) = self_bar {
+        let (bar_fx, bar_fy) = estimate_foot_norm_from_hp_bar(bar);
+        let edge_clamped = crate::pipeline::is_hp_bar_edge_clamped(bar, det, det.self_dot.as_ref());
+        if edge_clamped {
+            if let Some((proj_rx, proj_ry)) = proj_xy {
+                let mut fx = proj_rx;
+                if let Some((ax, _)) = detect_yellow_turn_arrow_norm(frame, proj_rx, proj_ry) {
+                    if (ax - proj_rx).abs() <= 0.035 {
+                        fx = 0.5 * (proj_rx + ax);
+                    }
+                }
+                let fy = if (bar_fy - (proj_ry + 0.035)).abs() > 0.14 {
+                    (proj_ry + 0.035).clamp(0.10, 0.88)
+                } else {
+                    bar_fy
+                };
+                return Some((fx.clamp(0.02, 0.98), fy));
+            }
+        }
+        return Some((bar_fx, bar_fy));
+    }
+
+    if let Some((proj_rx, proj_ry)) = proj_xy {
+        let mut fx = proj_rx;
+        if let Some((ax, _)) = detect_yellow_turn_arrow_norm(frame, proj_rx, proj_ry) {
+            if (ax - proj_rx).abs() <= 0.035 {
+                fx = 0.5 * (proj_rx + ax);
+            }
+        }
+        return Some((fx.clamp(0.02, 0.98), (proj_ry + 0.035).clamp(0.10, 0.86)));
+    }
+    None
+}
+
 /// Exact fixed battle-HUD exclusion mask on `(WORLD_MODEL_H, WORLD_MODEL_W)`.
 /// `true` = visible playable world; `false` = occluded by fixed battle UI buttons/minimap/dial.
 /// Matches `ml_workspace/22_sam2_label_world_terrain.py::build_world_valid_roi` bit-for-bit.

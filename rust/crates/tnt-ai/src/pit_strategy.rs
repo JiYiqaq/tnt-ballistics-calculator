@@ -335,6 +335,9 @@ pub struct TacticalAttackDecision {
     pub prefer_high_lob_drill: bool,
     /// True when this shot specifically targets pit-dropping the enemy (triggers indestructible-floor monitoring!).
     pub is_pit_drop_attempt: bool,
+    /// True when enemy shows strong shield/mitigation/reflection and pit-drop is unavailable -> hold Ultimate/all-in burst.
+    #[serde(default)]
+    pub hold_heavy_burst_for_mitigation: bool,
     pub reason: String,
 }
 
@@ -353,6 +356,37 @@ pub fn evaluate_tactical_attack_decision(
     thick_obstacle_units: f64,
     holding_ult_for_obstacle: bool,
 ) -> TacticalAttackDecision {
+    evaluate_tactical_attack_decision_with_buffs(
+        enemy_foundation,
+        enemy_floor_indestructible,
+        crater,
+        enemy_hp_ratio,
+        dx,
+        planned_angle_deg,
+        path_blocked,
+        obstacle_thickness_units,
+        thick_obstacle_units,
+        holding_ult_for_obstacle,
+        false,
+    )
+}
+
+/// Full tactical attack evaluator factoring enemy active shield/mitigation/sustain/revive states
+/// (in TNT, void pit-drop bypasses Sacred Shield, -70% DR, Bird Feather, Luna Revive, and Thorns reflection!).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_tactical_attack_decision_with_buffs(
+    enemy_foundation: Option<&TerrainFoundationAnalysis>,
+    enemy_floor_indestructible: bool,
+    crater: &WeaponCraterProfile,
+    enemy_hp_ratio: Option<f64>,
+    dx: f64,
+    planned_angle_deg: i32,
+    path_blocked: bool,
+    obstacle_thickness_units: f64,
+    thick_obstacle_units: f64,
+    holding_ult_for_obstacle: bool,
+    enemy_high_mitigation: bool,
+) -> TacticalAttackDecision {
     // 1. Path blocked by destructible obstacle -> breach wall first!
     if path_blocked {
         let is_thick = holding_ult_for_obstacle || obstacle_thickness_units >= thick_obstacle_units;
@@ -367,6 +401,7 @@ pub fn evaluate_tactical_attack_decision(
                 ],
                 prefer_high_lob_drill: false,
                 is_pit_drop_attempt: false,
+                hold_heavy_burst_for_mitigation: false,
                 reason: format!("弹道受厚障阻挡（厚 {obstacle_thickness_units:.2} 距）→ 双+2 强穿破障"),
             };
         }
@@ -380,6 +415,7 @@ pub fn evaluate_tactical_attack_decision(
             ],
             prefer_high_lob_drill: false,
             is_pit_drop_attempt: false,
+            hold_heavy_burst_for_mitigation: false,
             reason: format!("弹道受薄障阻挡（厚 {obstacle_thickness_units:.2} 距）→ +2+增伤 穿障"),
         };
     }
@@ -388,20 +424,38 @@ pub fn evaluate_tactical_attack_decision(
     let Some(ef) = enemy_foundation else {
         return TacticalAttackDecision {
             pit_tier: PitDropTier::NotFeasible,
-            prop_queue: vec!["damage_boost".into(), "damage_boost".into()],
+            prop_queue: if enemy_high_mitigation {
+                vec!["damage_boost".into()]
+            } else {
+                vec!["damage_boost".into(), "damage_boost".into()]
+            },
             prefer_high_lob_drill: false,
             is_pit_drop_attempt: false,
-            reason: "无敌方地基数据 → 默认双增伤打血".to_string(),
+            hold_heavy_burst_for_mitigation: enemy_high_mitigation,
+            reason: if enemy_high_mitigation {
+                "🛡 敌方疑似高减伤/圣盾且无地基数据 → 暂留满怒必杀，轻试探破盾".to_string()
+            } else {
+                "无敌方地基数据 → 默认双增伤打血".to_string()
+            },
         };
     };
 
     if enemy_floor_indestructible {
         return TacticalAttackDecision {
             pit_tier: PitDropTier::NotFeasible,
-            prop_queue: vec!["damage_boost".into(), "damage_boost".into()],
+            prop_queue: if enemy_high_mitigation {
+                vec!["damage_boost".into()]
+            } else {
+                vec!["damage_boost".into(), "damage_boost".into()]
+            },
             prefer_high_lob_drill: false,
             is_pit_drop_attempt: false,
-            reason: "🛡 敌方脚下地形已标记不可破坏 → 禁止盲目+2挖坑，改用双增伤强杀".to_string(),
+            hold_heavy_burst_for_mitigation: enemy_high_mitigation,
+            reason: if enemy_high_mitigation {
+                "🛡 敌方不可破坏地基且疑似高减伤/圣盾 → 保留满怒大招避免撞盾，单增伤稳打消耗".to_string()
+            } else {
+                "🛡 敌方脚下地形已标记不可破坏 → 禁止盲目+2挖坑，改用双增伤强杀".to_string()
+            },
         };
     }
 
@@ -410,10 +464,17 @@ pub fn evaluate_tactical_attack_decision(
     if !ef.true_void_to_bottom && !on_void_cliff {
         return TacticalAttackDecision {
             pit_tier: PitDropTier::NotFeasible,
-            prop_queue: vec!["damage_boost".into(), "damage_boost".into()],
+            prop_queue: if enemy_high_mitigation {
+                vec!["damage_boost".into()]
+            } else {
+                vec!["damage_boost".into(), "damage_boost".into()]
+            },
             prefer_high_lob_drill: false,
             is_pit_drop_attempt: false,
-            reason: if ef.has_lower_shelf {
+            hold_heavy_burst_for_mitigation: enemy_high_mitigation,
+            reason: if enemy_high_mitigation {
+                "🛡 敌方有厚地基且疑似高减伤/圣盾/冰冻 → 暂留必杀与双增伤防打盾亏伤害，单增伤消耗".to_string()
+            } else if ef.has_lower_shelf {
                 "敌方下方存在下层接盘平台（挖穿不会掉出图）→ 双增伤打血".to_string()
             } else {
                 format!(
@@ -424,13 +485,15 @@ pub fn evaluate_tactical_attack_decision(
         };
     }
 
-    // Low-HP enemy (<= 30%): 1-turn clean double damage_boost kills reliably without digging risk!
-    if enemy_hp_ratio.is_some_and(|hp| hp <= 0.30) {
+    // Low-HP enemy (<= 30%): 1-turn clean double damage_boost kills reliably UNLESS enemy has strong
+    // shield/mitigation/revive (void pit-drop bypasses Bird Feather, Luna Revive, Sacred Shield & -70% DR!).
+    if !enemy_high_mitigation && enemy_hp_ratio.is_some_and(|hp| hp <= 0.30) {
         return TacticalAttackDecision {
             pit_tier: PitDropTier::NotFeasible,
             prop_queue: vec!["damage_boost".into(), "damage_boost".into()],
             prefer_high_lob_drill: false,
             is_pit_drop_attempt: false,
+            hold_heavy_burst_for_mitigation: false,
             reason: format!(
                 "敌方残血 ({:.0}%)，直接双增伤收割比挖坑更稳",
                 enemy_hp_ratio.unwrap_or(0.0) * 100.0
@@ -467,8 +530,9 @@ pub fn evaluate_tactical_attack_decision(
             ],
             prefer_high_lob_drill: true,
             is_pit_drop_attempt: true,
+            hold_heavy_burst_for_mitigation: false,
             reason: format!(
-                "🕳 1回合秒坑机会！敌方薄地悬空（厚 {:.2} 距/底空 {:.1} 距），当前武器[{shape_lbl}] 单+2可掘 {:.2} 距 → +2+增伤 稳坑秒杀",
+                "🕳 1回合秒坑机会！敌方薄地悬空（厚 {:.2} 距/底空 {:.1} 距），当前武器[{shape_lbl}] 单+2可掘 {:.2} 距 → +2+增伤 稳坑秒杀（无视护盾/复活）",
                 ef.floor_thickness_u, ef.void_drop_u, d3
             ),
         };
@@ -490,8 +554,9 @@ pub fn evaluate_tactical_attack_decision(
             ],
             prefer_high_lob_drill: true,
             is_pit_drop_attempt: true,
+            hold_heavy_burst_for_mitigation: false,
             reason: format!(
-                "🕳 1回合广域削崖秒坑！敌方濒临空底崖边（厚 {:.2} 距/距崖 {:.2} 距），[{shape_lbl}] → +2+×3 撕碎落脚点",
+                "🕳 1回合广域削崖秒坑！敌方濒临空底崖边（厚 {:.2} 距/距崖 {:.2} 距），[{shape_lbl}] → +2+×3 撕碎落脚点（无视护盾/复活）",
                 ef.floor_thickness_u, ef.cliff_edge_dist_u
             ),
         };
@@ -508,18 +573,21 @@ pub fn evaluate_tactical_attack_decision(
             ],
             prefer_high_lob_drill: true,
             is_pit_drop_attempt: true,
+            hold_heavy_burst_for_mitigation: false,
             reason: format!(
-                "🕳 1回合秒坑机会！敌方悬空地基（厚 {:.2} 距/底空 {:.1} 距），[{shape_lbl}] 双+2可掘 {:.2} 距 → 双+2 垂直贯通直接坑杀",
+                "🕳 1回合秒坑机会！敌方悬空地基（厚 {:.2} 距/底空 {:.1} 距），[{shape_lbl}] 双+2可掘 {:.2} 距 → 双+2 垂直贯通直接坑杀（无视护盾/复活）",
                 ef.floor_thickness_u, ef.void_drop_u, d5
             ),
         };
     }
 
-    // Case B: 2-Turn Pit-Drop Setup against high-HP enemy (only if weapon actually digs meaningful pits!)
+    // Case B: 2-Turn Pit-Drop Setup against high-HP or shielded/mitigated/sustain enemy
+    let two_turn_mult = if enemy_high_mitigation { 1.75 } else { 1.55 };
+    let two_turn_hp_min = if enemy_high_mitigation { 0.32 } else { 0.50 };
     if ef.true_void_to_bottom
         && crater.depth_per_shell_u >= 0.45
-        && eff_floor_u <= d5 * 1.55
-        && enemy_hp_ratio.is_none_or(|hp| hp >= 0.50)
+        && eff_floor_u <= d5 * two_turn_mult
+        && enemy_hp_ratio.is_none_or(|hp| hp >= two_turn_hp_min)
     {
         return TacticalAttackDecision {
             pit_tier: PitDropTier::TwoTurnSetup,
@@ -531,23 +599,43 @@ pub fn evaluate_tactical_attack_decision(
             ],
             prefer_high_lob_drill: true,
             is_pit_drop_attempt: true,
-            reason: format!(
-                "⛏ 2回合连坑局！敌方高血量且脚下底空（厚 {:.2} 距，[{shape_lbl}] 双+2每回合掘 {:.2} 距）→ 双+2 先手挖深坑压制角度并铺垫下回合秒坑",
-                ef.floor_thickness_u, d5
-            ),
+            hold_heavy_burst_for_mitigation: false,
+            reason: if enemy_high_mitigation {
+                format!(
+                    "⛏ 破盾连坑局！敌方疑似高减伤/圣盾/续航且脚下底空（厚 {:.2} 距，[{shape_lbl}] 双+2每回合掘 {:.2} 距）→ 双+2 强掘绕过减伤与复活",
+                    ef.floor_thickness_u, d5
+                )
+            } else {
+                format!(
+                    "⛏ 2回合连坑局！敌方高血量且脚下底空（厚 {:.2} 距，[{shape_lbl}] 双+2每回合掘 {:.2} 距）→ 双+2 先手挖深坑压制角度并铺垫下回合秒坑",
+                    ef.floor_thickness_u, d5
+                )
+            },
         };
     }
 
     // Case C: Floor too thick or current weapon's crater too small -> pure Damage Boost DPS!
     TacticalAttackDecision {
         pit_tier: PitDropTier::NotFeasible,
-        prop_queue: vec!["damage_boost".into(), "damage_boost".into()],
+        prop_queue: if enemy_high_mitigation {
+            vec!["damage_boost".into()]
+        } else {
+            vec!["damage_boost".into(), "damage_boost".into()]
+        },
         prefer_high_lob_drill: false,
         is_pit_drop_attempt: false,
-        reason: format!(
-            "当前武器[{shape_lbl}]双+2最大掘深 {:.2} 距 < 敌方有效厚度 {:.2} 距（坑不动）→ 改用双增伤纯输出",
-            d5, eff_floor_u
-        ),
+        hold_heavy_burst_for_mitigation: enemy_high_mitigation,
+        reason: if enemy_high_mitigation {
+            format!(
+                "🛡 敌方疑似高减伤/圣盾且无法坑杀（[{shape_lbl}]最大掘深 {:.2} < {:.2} 距）→ 暂留大招避免亏爆发，单增伤消耗破盾",
+                d5, eff_floor_u
+            )
+        } else {
+            format!(
+                "当前武器[{shape_lbl}]双+2最大掘深 {:.2} 距 < 敌方有效厚度 {:.2} 距（坑不动）→ 改用双增伤纯输出",
+                d5, eff_floor_u
+            )
+        },
     }
 }
 
