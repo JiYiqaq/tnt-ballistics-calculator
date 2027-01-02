@@ -21,9 +21,9 @@ pub use memory::{
     get_flight_physics_params, measure_solid_ratio_at_norm, minimap_point_to_norm,
     plan_flight_escape, plan_flight_escape_with_modes, plan_flight_escape_with_world,
     read_enemy_hp_ratio, read_enemy_hp_ratio_with_source, read_top_hud_hp_ratios,
-    BattleMemoryStore, BlockedAngleBand, FailedFlight, FlightEscapePlan, FlightTakeoffMode,
-    IndestructibleZone, MatchMemory, ShotEvaluationResult, ShotOutcomeSnapshot, FLIGHT_DRAG_BASE,
-    FLIGHT_REF_UNITS_PER_SCREEN, FLIGHT_V_SCALE_BASE,
+    trace_contiguous_floor_span_norm, BattleMemoryStore, BlockedAngleBand, FailedFlight,
+    FlightEscapePlan, FlightTakeoffMode, IndestructibleZone, MatchMemory, ShotEvaluationResult,
+    ShotOutcomeSnapshot, FLIGHT_DRAG_BASE, FLIGHT_REF_UNITS_PER_SCREEN, FLIGHT_V_SCALE_BASE,
 };
 pub use pit_strategy::{
     assess_self_void_danger, estimate_shells_fired, evaluate_tactical_attack_decision,

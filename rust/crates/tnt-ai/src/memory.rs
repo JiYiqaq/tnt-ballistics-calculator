@@ -68,6 +68,15 @@ pub struct IndestructibleZone {
     pub ny: f64,
     #[serde(default = "default_zone_radius")]
     pub radius: f64,
+    /// Optional horizontal half-width (in normalized minimap width) for contiguous
+    /// horizontal indestructible floor/bridge decks (`0.0` falls back to circular `radius`).
+    #[serde(default)]
+    pub half_w: f64,
+    /// True when this zone represents a proven indestructible floor/bridge deck
+    /// (persists across matches from 1st triple-verified confirmation and acts as safe
+    /// void-proof footing rather than a forbidden landing wall during Flight Escape).
+    #[serde(default)]
+    pub is_floor: bool,
     #[serde(default = "default_confirmations")]
     pub confirmations: u32,
     #[serde(default)]
@@ -82,11 +91,202 @@ fn default_confirmations() -> u32 {
     1
 }
 
+impl Default for IndestructibleZone {
+    fn default() -> Self {
+        Self {
+            nx: 0.0,
+            ny: 0.0,
+            radius: default_zone_radius(),
+            half_w: 0.0,
+            is_floor: false,
+            confirmations: default_confirmations(),
+            last_seen_ts: 0.0,
+        }
+    }
+}
+
 impl IndestructibleZone {
+    /// Effective horizontal half-width of this zone in normalized minimap coordinates.
+    #[inline]
+    pub fn eff_half_w(&self) -> f64 {
+        self.half_w.max(self.radius).max(0.015)
+    }
+
+    /// Stadium/capsule containment check: when `half_w > radius`, covers the full contiguous
+    /// horizontal bridge span `[nx - half_w, nx + half_w]` with vertical half-thickness `radius`;
+    /// otherwise behaves identically to a circle of radius `radius`.
     pub fn contains_norm(&self, x_norm: f64, y_norm: f64, pad: f64) -> bool {
         let r = (self.radius + pad).max(0.015);
-        (x_norm - self.nx).hypot(y_norm - self.ny) <= r
+        if self.half_w > self.radius {
+            let core_hw = (self.half_w - self.radius).max(0.0);
+            let dx_excess = ((x_norm - self.nx).abs() - core_hw).max(0.0);
+            dx_excess.hypot(y_norm - self.ny) <= r
+        } else {
+            (x_norm - self.nx).hypot(y_norm - self.ny) <= r
+        }
     }
+
+    /// Merge another overlapping/adjacent zone into `self` (taking the horizontal interval union
+    /// when either zone is a horizontal floor/bridge deck).
+    pub fn merge_from(&mut self, other: &IndestructibleZone, now_ts: f64) {
+        let c_old = self.confirmations;
+        let w_old = c_old.min(6) as f64;
+        self.is_floor |= other.is_floor;
+        if self.is_floor || self.half_w > self.radius || other.half_w > other.radius {
+            let lo = (self.nx - self.eff_half_w())
+                .min(other.nx - other.eff_half_w())
+                .clamp(0.0, 1.0);
+            let hi = (self.nx + self.eff_half_w())
+                .max(other.nx + other.eff_half_w())
+                .clamp(0.0, 1.0);
+            self.nx = round_n(0.5 * (lo + hi), 4);
+            self.half_w = round_n((0.5 * (hi - lo)).clamp(self.radius, 0.44), 4);
+        } else {
+            self.nx = round_n((self.nx * w_old + other.nx) / (w_old + 1.0), 4);
+        }
+        self.ny = round_n((self.ny * w_old + other.ny) / (w_old + 1.0), 4);
+        self.radius = round_n(self.radius.max(other.radius), 4);
+        self.confirmations = (c_old + other.confirmations.max(1)).min(20);
+        self.last_seen_ts = now_ts;
+    }
+
+    /// True if two zones overlap or lie closely adjacent on the same slab/obstacle.
+    pub fn overlaps(&self, other: &IndestructibleZone, pad: f64) -> bool {
+        let dy_lim = (self.radius.max(other.radius) + pad).max(0.055);
+        if (self.ny - other.ny).abs() > dy_lim {
+            return false;
+        }
+        (self.nx - other.nx).abs() <= self.eff_half_w() + other.eff_half_w() + pad
+    }
+}
+
+/// Trace the contiguous horizontal floor/bridge deck directly under normalized enemy position
+/// `enemy_norm = (nx, ny)` on `det.terrain_mask`, returning `(nx_center, ny_center, half_w)`.
+/// Stops cleanly at void gaps, cliff edges, steep walls, or abrupt thickness changes (e.g.
+/// where a thin steel bridge joins a thick destructible dirt island).
+pub fn trace_contiguous_floor_span_norm(
+    det: &FrameDetection,
+    enemy_norm: (f64, f64),
+) -> Option<(f64, f64, f64)> {
+    let mask = det.terrain_mask.as_ref()?;
+    let (bx1, by1, bx2, by2) = det.minimap_bounds?;
+    let mm_w = (bx2.saturating_sub(bx1) as f64).max(1.0);
+    let mm_h = (by2.saturating_sub(by1) as f64).max(1.0);
+    let sc = if det.terrain_scale > 0.0 {
+        det.terrain_scale
+    } else {
+        1.0
+    };
+
+    let mh = mask.height as isize;
+    let mw = mask.width as isize;
+    let cx = ((bx1 as f64 + enemy_norm.0 * mm_w) * sc).round() as isize;
+    let cy = ((by1 as f64 + enemy_norm.1 * mm_h) * sc).round() as isize;
+    let x_min_b = (bx1 as f64 * sc).floor().max(0.0) as isize;
+    let x_max_b = ((bx2 as f64 * sc).ceil() as isize).min(mw - 1);
+    let y_min_b = (by1 as f64 * sc).floor().max(0.0) as isize;
+    let y_max_b = ((by2 as f64 * sc).ceil() as isize).min(mh - 1);
+    if cx < x_min_b || cx > x_max_b || cy < y_min_b || cy > y_max_b {
+        return None;
+    }
+
+    // Helper: measure (y_top, thick) of the slab near expected surface `y_ref` at column `x`
+    let probe_col = |x: isize, y_ref: isize, search_up: isize, search_dn: isize| -> Option<(isize, isize)> {
+        if x < x_min_b || x > x_max_b {
+            return None;
+        }
+        let y_lo = (y_ref - search_up).max(y_min_b);
+        let y_hi = (y_ref + search_dn).min(y_max_b);
+        let mut y_top = None;
+        for y in y_lo..=y_hi {
+            if mask.get(y as usize, x as usize) {
+                // Walk upward if we started inside the slab (up to 6*sc) to locate true top surface
+                let mut yt = y;
+                let up_lim = (y - (6.0 * sc).round().max(3.0) as isize).max(y_min_b);
+                while yt > up_lim && mask.get((yt - 1) as usize, x as usize) {
+                    yt -= 1;
+                }
+                y_top = Some(yt);
+                break;
+            }
+        }
+        let yt = y_top?;
+        let mut yb = yt;
+        let mut gap = 0isize;
+        let max_scan_dn = (yt + (48.0 * sc).round().max(24.0) as isize).min(y_max_b);
+        for y in (yt + 1)..=max_scan_dn {
+            if mask.get(y as usize, x as usize) {
+                yb = y;
+                gap = 0;
+            } else {
+                gap += 1;
+                if gap >= 2 {
+                    break;
+                }
+            }
+        }
+        Some((yt, yb - yt + 1))
+    };
+
+    // Anchor at enemy's column (allow small horizontal jitter ±2 px)
+    let search_dn0 = (16.0 * sc).round().max(8.0) as isize;
+    let search_up0 = (3.0 * sc).round().max(2.0) as isize;
+    let mut anchor = probe_col(cx, cy, search_up0, search_dn0);
+    if anchor.is_none() {
+        for dx in [1, -1, 2, -2] {
+            if let Some(a) = probe_col(cx + dx, cy, search_up0, search_dn0) {
+                anchor = Some(a);
+                break;
+            }
+        }
+    }
+    let (y_top0, thick0) = anchor?;
+
+    let max_reach_px = (0.34 * mm_w * sc).round().max(12.0) as isize;
+    let step_dy_lim = (4.0 * sc).round().max(2.0) as isize;
+    let total_dy_lim = (10.0 * sc).round().max(5.0) as isize;
+    let thick_tol = ((0.55 * thick0 as f64).max(6.0 * sc)).round() as isize;
+    let col_srch = (5.0 * sc).round().max(3.0) as isize;
+
+    let crawl_dir = |dir: isize| -> isize {
+        let mut best_x = cx;
+        let mut prev_yt = y_top0;
+        let mut miss_streak = 0isize;
+        for step in 1..=max_reach_px {
+            let x = cx + dir * step;
+            if x < x_min_b || x > x_max_b {
+                break;
+            }
+            if let Some((yt, th)) = probe_col(x, prev_yt, col_srch, col_srch) {
+                if (yt - prev_yt).abs() <= step_dy_lim
+                    && (yt - y_top0).abs() <= total_dy_lim
+                    && (th - thick0).abs() <= thick_tol
+                {
+                    best_x = x;
+                    prev_yt = yt;
+                    miss_streak = 0;
+                    continue;
+                }
+            }
+            miss_streak += 1;
+            if miss_streak >= 2 {
+                break;
+            }
+        }
+        best_x
+    };
+
+    let x_lo = crawl_dir(-1);
+    let x_hi = crawl_dir(1);
+
+    let nx_lo = ((x_lo as f64 / sc - bx1 as f64) / mm_w).clamp(0.0, 1.0);
+    let nx_hi = ((x_hi as f64 / sc - bx1 as f64) / mm_w).clamp(0.0, 1.0);
+    let nx_center = round_n(0.5 * (nx_lo + nx_hi), 4);
+    let half_w = round_n((0.5 * (nx_hi - nx_lo)).clamp(0.062, 0.36), 4);
+    let y_slab_mid = y_top0 as f64 + (thick0 as f64).min(12.0 * sc) * 0.45;
+    let ny_center = round_n(((y_slab_mid / sc - by1 as f64) / mm_h).clamp(0.0, 1.0), 4);
+
+    Some((nx_center, ny_center, half_w))
 }
 
 /// In-match angle band blacklisted after an allegedly clean shot produced 0 enemy damage.
@@ -600,18 +800,39 @@ impl BattleMemoryStore {
         let Some(ref p) = self.path else {
             return;
         };
-        let Ok(txt) = fs::read_to_string(p) else {
-            return;
+        let mut migrated = false;
+        let txt = match fs::read_to_string(p) {
+            Ok(s) => s,
+            Err(_) => {
+                // Seamless one-time migration from pre-v3.4.1 `<data_dir>/battle_logs/battle_memory.json`
+                let Some(legacy) = p
+                    .parent()
+                    .map(|dir| dir.join("battle_logs").join("battle_memory.json"))
+                    .filter(|lp| lp != p && lp.is_file())
+                else {
+                    return;
+                };
+                let Ok(s) = fs::read_to_string(&legacy) else {
+                    return;
+                };
+                migrated = true;
+                s
+            }
         };
         let Ok(payload) = serde_json::from_str::<StorePayload>(&txt) else {
             return;
         };
-        let mut guard = self.maps.lock().unwrap();
-        guard.clear();
-        for (k, v) in payload.maps.into_iter().take(MAX_STORE_MAPS) {
-            guard.insert(k, v);
+        {
+            let mut guard = self.maps.lock().unwrap();
+            guard.clear();
+            for (k, v) in payload.maps.into_iter().take(MAX_STORE_MAPS) {
+                guard.insert(k, v);
+            }
+            *self.weapon_crater.lock().unwrap() = payload.weapon_crater;
         }
-        *self.weapon_crater.lock().unwrap() = payload.weapon_crater;
+        if migrated {
+            self.save();
+        }
     }
 
     pub fn get_weapon_crater_profile(&self) -> WeaponCraterProfile {
@@ -720,14 +941,8 @@ impl BattleMemoryStore {
             rec.updated_ts = now;
             let mut merged = false;
             for z in &mut rec.zones {
-                if (z.nx - zone.nx).hypot(z.ny - zone.ny) <= 0.065 {
-                    let c_old = z.confirmations;
-                    let w_old = c_old.min(6) as f64;
-                    z.nx = round_n((z.nx * w_old + zone.nx) / (w_old + 1.0), 4);
-                    z.ny = round_n((z.ny * w_old + zone.ny) / (w_old + 1.0), 4);
-                    z.radius = round_n(z.radius.max(zone.radius), 4);
-                    z.confirmations = (c_old + 1).min(20);
-                    z.last_seen_ts = now;
+                if z.overlaps(zone, 0.045) {
+                    z.merge_from(zone, now);
                     merged = true;
                     break;
                 }
@@ -737,6 +952,8 @@ impl BattleMemoryStore {
                     nx: round_n(zone.nx, 4),
                     ny: round_n(zone.ny, 4),
                     radius: round_n(zone.radius, 4),
+                    half_w: round_n(zone.half_w, 4),
+                    is_floor: zone.is_floor,
                     confirmations: zone.confirmations.max(1),
                     last_seen_ts: now,
                 });
@@ -939,20 +1156,32 @@ pub fn evaluate_previous_shot(
         match_memory.shots_hit += 1;
         match_memory.consec_zero_dmg_digs = 0;
         // Confirmed HIT on enemy + zero erosion directly underneath -> indestructible floor proven!
+        // Triple-verified (hit + multi-shell + zero floor erosion) -> persist immediately with
+        // `confirmations = 2` (cross-match active from Turn 1 on future matches!) and trace the
+        // contiguous horizontal bridge/deck span so moving along the same steel bridge stays covered.
         let mut indestr_floor_zone: Option<IndestructibleZone> = None;
         if let Some(floor_pt) = candidate_indestr_floor {
+            let (zx, zy, zhw) = last_shot
+                .enemy_xy_norm
+                .and_then(|en| trace_contiguous_floor_span_norm(cur_det, en))
+                .unwrap_or((floor_pt.0, floor_pt.1, 0.062));
+            let now_ts = now_unix_secs();
             let zone = IndestructibleZone {
-                nx: floor_pt.0,
-                ny: floor_pt.1,
+                nx: zx,
+                ny: zy,
                 radius: 0.062,
-                confirmations: 1,
-                last_seen_ts: now_unix_secs(),
+                half_w: zhw,
+                is_floor: true,
+                confirmations: 2,
+                last_seen_ts: now_ts,
             };
-            if !match_memory
+            if let Some(existing) = match_memory
                 .indestructible_zones
-                .iter()
-                .any(|z| z.contains_norm(zone.nx, zone.ny, 0.01))
+                .iter_mut()
+                .find(|z| z.overlaps(&zone, 0.03))
             {
+                existing.merge_from(&zone, now_ts);
+            } else {
                 match_memory.indestructible_zones.push(zone.clone());
             }
             if let Some(store) = memory_store {
@@ -960,8 +1189,11 @@ pub fn evaluate_previous_shot(
                     store.record_indestructible_zone(&last_shot.map_fingerprint, &zone);
                 }
             }
+            let span_pct = (zhw * 200.0).min(100.0);
             indestr_floor_zone = Some(zone);
-            crater_note = "｜🛡 敌方脚下受+2实弹轰击零损毁（确认不可破坏地基），已记档并切回双增伤输出！".to_string();
+            crater_note = format!(
+                "｜🛡 敌方脚下受+2实弹轰击零损毁（确认不可破坏地基，横向覆盖 {span_pct:.0}% 图宽），已跨局永久记档并切回双增伤输出！"
+            );
         }
         return ShotEvaluationResult {
             outcome: "hit".to_string(),
@@ -1001,6 +1233,8 @@ pub fn evaluate_previous_shot(
                             nx: hp_norm.0,
                             ny: hp_norm.1,
                             radius: 0.058,
+                            half_w: 0.0,
+                            is_floor: false,
                             confirmations: 1,
                             last_seen_ts: now_unix_secs(),
                         };
@@ -1569,7 +1803,7 @@ where
                 };
                 if indestructible_zones
                     .iter()
-                    .any(|z| z.contains_norm(land_norm.0, land_norm.1, 0.01))
+                    .any(|z| !z.is_floor && z.contains_norm(land_norm.0, land_norm.1, 0.01))
                 {
                     continue;
                 }
@@ -1623,12 +1857,26 @@ where
                     }
                 }
 
-                // Evaluate landing-pad structural foundation so we prefer thick/grounded platforms
-                // and NEVER escape from one crumbling thin bridge onto another thin void crust!
+                // Evaluate landing-pad structural foundation so we prefer thick/grounded (or proven
+                // indestructible!) platforms and NEVER escape from one crumbling thin bridge onto
+                // another destructible thin void crust!
+                let land_indestr_floor = crate::pit_strategy::is_floor_indestructible_at_norm(
+                    Some(land_norm),
+                    indestructible_zones,
+                );
                 let land_found =
                     analyze_terrain_foundation(det, (lx, ly), attack_params.units_per_screen);
                 let mut foundation_bonus = 0.0f64;
-                if let Some(ref lf) = land_found {
+                if land_indestr_floor {
+                    // Indestructible steel/stone floor cannot be pit-dropped beneath our feet!
+                    foundation_bonus += if pit_escape { 22.0 } else { 12.0 };
+                    if land_found
+                        .as_ref()
+                        .is_some_and(|lf| lf.cliff_edge_dist_u <= 0.45)
+                    {
+                        foundation_bonus -= 12.0;
+                    }
+                } else if let Some(ref lf) = land_found {
                     if lf.true_void_to_bottom && lf.floor_thickness_u < 1.55 {
                         if pit_escape || allow_elev_escape {
                             continue;

@@ -440,6 +440,7 @@ fn battle_learning_memory_store_and_flight_escape() {
         radius: 0.058,
         confirmations: 1,
         last_seen_ts: 1000.0,
+        ..Default::default()
     };
     store.record_indestructible_zone(&fp, &z);
     store.record_indestructible_zone(&fp, &z);
@@ -2006,4 +2007,247 @@ fn v3_4_0_pit_drop_vs_damage_boost_crater_learning_indestructible_and_void_survi
         fp_safe.target_facing, "right",
         "void-escape flight MUST reject left thin-void pad and fly right onto thick grounded earth! got {fp_safe:?}"
     );
+}
+
+#[test]
+fn v3_4_1_indestructible_floor_bridge_span_migration_and_cross_match_persistence() {
+    use tnt_ai::{
+        compute_minimap_fingerprint, evaluate_previous_shot, is_floor_indestructible_at_norm,
+        plan_flight_escape_with_world, trace_contiguous_floor_span_norm, BattleMemoryStore,
+        FlightTakeoffMode, MatchMemory, ShotOutcomeSnapshot,
+    };
+
+    let params = PhysicsParams::default();
+
+    // Build a map with:
+    // - Thin floating steel bridge: x=80..=210, y=96..=108 (13px thick over open void)
+    // - Adjacent thick destructible dirt island starting at x=211..=270, y=96..=168 (73px thick!)
+    let mut mask = Mask2D::zeros(180, 300);
+    for x in 80..=210 {
+        for y in 96..=108 {
+            mask.set(y, x, true);
+        }
+    }
+    for x in 211..=270 {
+        for y in 96..=168 {
+            mask.set(y, x, true);
+        }
+    }
+    let det = FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([60.0, 30.0, 204.0, 111.0]),
+        box_width: Some(144.0),
+        box_height: Some(81.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        terrain_mask: Some(mask.clone()),
+        terrain_scale: 1.0,
+        ..Default::default()
+    };
+    let map_fp = compute_minimap_fingerprint(&det);
+    assert!(!map_fp.is_empty());
+
+    // 1. Direct horizontal bridge tracer: enemy at x=180 on the steel bridge
+    let e_nx = (180.0 - 10.0) / 280.0;
+    let e_ny = (92.0 - 10.0) / 160.0;
+    let (cx_n, cy_n, hw_n) =
+        trace_contiguous_floor_span_norm(&det, (e_nx, e_ny)).expect("bridge span must be traced");
+    assert!(
+        (0.45..=0.70).contains(&cy_n),
+        "bridge center y_norm should sit on slab: {cy_n}"
+    );
+    assert!(
+        hw_n >= 0.20,
+        "must span across the contiguous steel bridge (>=20% half-width), got {hw_n}"
+    );
+    // Must stop cleanly near the bridge-to-island joint (x=210 -> norm 0.714) without swallowing x=255 (norm 0.875)!
+    assert!(
+        cx_n + hw_n <= 0.78,
+        "bridge trace must stop at thickness jump into thick dirt island! span=[{}, {}]",
+        cx_n - hw_n,
+        cx_n + hw_n
+    );
+
+    // 2. Single confirmed +2 pit-drop HIT with zero erosion persists IMMEDIATELY for next match (Turn 1)!
+    let tmp_root = std::env::temp_dir().join(format!(
+        "tnt_v341_mem_root_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let _ = std::fs::create_dir_all(&tmp_root);
+    let mem_path = tmp_root.join("battle_memory.json");
+    let store = BattleMemoryStore::new(Some(mem_path.clone()));
+
+    let mut f_hit = blank_frame(1280, 720, [20, 30, 42]);
+    draw_top_hud_hp(&mut f_hit, 0.90, 0.55);
+
+    let snap = ShotOutcomeSnapshot {
+        turn_idx: 1,
+        angle_deg: 72.0,
+        force: 64.0,
+        facing_sign: 1,
+        dx: 8.0,
+        dy: 0.0,
+        wind_eff: 0.0,
+        enemy_hp_before: Some(0.95),
+        enemy_xy_norm: Some((e_nx, e_ny)),
+        map_fingerprint: map_fp.clone(),
+        was_pit_drop_shot: true,
+        shells_fired: 5,
+        enemy_floor_solid_before: Some(0.85),
+        units_per_screen: 12.0,
+        pre_terrain_mask: Some(mask.clone()),
+        pre_minimap_bounds: Some((10, 10, 290, 170)),
+        pre_terrain_scale: 1.0,
+        ..Default::default()
+    };
+
+    // 2a. Zero-damage MISS must NOT falsely mark floor indestructible!
+    let mut f_miss = blank_frame(1280, 720, [20, 30, 42]);
+    draw_top_hud_hp(&mut f_miss, 0.90, 0.95);
+    let mut mm_miss = MatchMemory::default();
+    let res_miss = evaluate_previous_shot(&snap, &f_miss, &det, "blue", &mut mm_miss, Some(&store));
+    assert!(res_miss.new_zone.is_none(), "miss must not mark indestructible floor!");
+    assert!(store.get_confirmed_zones(&map_fp, 2).is_empty());
+
+    // 2b. Confirmed HIT + zero floor erosion -> immediately stored with is_floor=true, confirmations>=2!
+    let mut mm_hit = MatchMemory::default();
+    let res_hit = evaluate_previous_shot(&snap, &f_hit, &det, "blue", &mut mm_hit, Some(&store));
+    let nz = res_hit
+        .new_zone
+        .expect("triple-verified indestructible floor must be emitted on 1st confirmed hit");
+    assert!(nz.is_floor && nz.confirmations >= 2 && nz.half_w >= 0.20);
+
+    // 2c. Reload fresh store in a BRAND-NEW match -> Turn 1 already covers the OPPOSITE end of the bridge (x=92)!
+    let store_next = BattleMemoryStore::new(Some(mem_path.clone()));
+    let next_zones = store_next.get_confirmed_zones(&map_fp, 2);
+    assert_eq!(next_zones.len(), 1);
+    let other_end_nx = (92.0 - 10.0) / 280.0;
+    assert!(
+        is_floor_indestructible_at_norm(Some((other_end_nx, e_ny)), &next_zones),
+        "other end of the same contiguous steel bridge MUST be covered from Turn 1 of next match!"
+    );
+    let dirt_island_nx = (255.0 - 10.0) / 280.0;
+    assert!(
+        !is_floor_indestructible_at_norm(Some((dirt_island_nx, e_ny)), &next_zones),
+        "adjacent thick destructible dirt island MUST remain destructible!"
+    );
+
+    // 3. Flight escape treats proven `is_floor` indestructible bridge as SAFE void-proof landing pad
+    //    (self on crumbling right island x=245 -> only bridge on left x=80..210 is reachable & void-proof!)
+    let mut m_fly = Mask2D::zeros(180, 300);
+    for x in 80..=200 {
+        for y in 118..=127 {
+            m_fly.set(y, x, true);
+        }
+    }
+    for x in 232..=258 {
+        for y in 118..=127 {
+            m_fly.set(y, x, true);
+        }
+    }
+    let det_fly = FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([90.0, 30.0, 234.0, 111.0]),
+        box_width: Some(144.0),
+        box_height: Some(81.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        terrain_mask: Some(m_fly),
+        terrain_scale: 1.0,
+        self_dot: Some(DotCandidate {
+            x: 245.0,
+            y: 115.0,
+            score: 12.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: Some(DotCandidate {
+            x: 92.0,
+            y: 115.0,
+            score: 12.0,
+            ring_ratio: 1.0,
+        }),
+        dx: Some(12.7),
+        dy: Some(0.0),
+        facing: Some(-1),
+        ..Default::default()
+    };
+    let steel_bridge_zone = IndestructibleZone {
+        nx: (140.0 - 10.0) / 280.0,
+        ny: (122.0 - 10.0) / 160.0,
+        radius: 0.062,
+        half_w: 0.22,
+        is_floor: true,
+        confirmations: 2,
+        last_seen_ts: 1000.0,
+    };
+    let modes_left = [FlightTakeoffMode {
+        char_facing_sign: -1,
+        flight_dir_sign: -1,
+        world_angle_lo: 50,
+        world_angle_hi: 80,
+        use_reverse_takeoff: false,
+    }];
+    let eval_ok = |_d: &FrameDetection, _dx: f64, _dy: f64, _w: f64, _f: i32| (true, 25.0, Some(60));
+    let fp_indestr = plan_flight_escape_with_world(
+        &det_fly,
+        0.0,
+        &modes_left,
+        -1,
+        &params,
+        &[steel_bridge_zone],
+        Some(&eval_ok),
+        20.0,
+        true,
+        false,
+        false,
+        &[],
+        None,
+    );
+    assert!(
+        fp_indestr.is_some(),
+        "flight escape must treat proven indestructible floor bridge as safe void-proof landing pad!"
+    );
+
+    // 4. Legacy `<root>/battle_logs/battle_memory.json` auto-migration (without half_w / is_floor fields)
+    let mig_root = std::env::temp_dir().join(format!(
+        "tnt_v341_mig_root_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&mig_root);
+    let legacy_dir = mig_root.join("battle_logs");
+    let _ = std::fs::create_dir_all(&legacy_dir);
+    let legacy_json = serde_json::json!({
+        "schema": "1.1",
+        "maps": {
+            map_fp.clone(): {
+                "updated_ts": 1000.0,
+                "zones": [{
+                    "nx": 0.45,
+                    "ny": 0.55,
+                    "radius": 0.06,
+                    "confirmations": 3,
+                    "last_seen_ts": 1000.0
+                }]
+            }
+        },
+        "weapon_crater": {
+            "depth_per_shell_u": 1.02,
+            "width_per_shell_u": 1.24,
+            "observations": 5
+        }
+    });
+    std::fs::write(
+        legacy_dir.join("battle_memory.json"),
+        serde_json::to_string_pretty(&legacy_json).unwrap(),
+    )
+    .unwrap();
+
+    let new_mem_path = mig_root.join("battle_memory.json");
+    assert!(!new_mem_path.exists());
+    let migrated_store = BattleMemoryStore::new(Some(new_mem_path.clone()));
+    assert!(new_mem_path.is_file(), "legacy battle_memory.json must auto-migrate to root!");
+    assert_eq!(migrated_store.get_confirmed_zones(&map_fp, 2).len(), 1);
+    assert!((migrated_store.get_weapon_crater_profile().depth_per_shell_u - 1.02).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    let _ = std::fs::remove_dir_all(&mig_root);
 }

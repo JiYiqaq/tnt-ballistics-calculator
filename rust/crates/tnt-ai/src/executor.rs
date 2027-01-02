@@ -2624,10 +2624,12 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         if let Some(store) = self.memory_store {
             if !map_fp.is_empty() {
                 for kz in store.get_confirmed_zones(&map_fp, 2) {
-                    if !active_indestr
-                        .iter()
-                        .any(|z| z.contains_norm(kz.nx, kz.ny, 0.01))
+                    if let Some(existing) = active_indestr
+                        .iter_mut()
+                        .find(|z| z.overlaps(&kz, 0.02))
                     {
+                        existing.merge_from(&kz, kz.last_seen_ts);
+                    } else {
                         active_indestr.push(kz);
                     }
                 }

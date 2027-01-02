@@ -209,6 +209,14 @@ where
     };
 
     check_cancel()?;
+    // Include non-sensitive tactical memory (map indestructible zones & weapon crater profile)
+    let root_mem = get_rust_user_data_dir().join("battle_memory.json");
+    if !plan_file(root_mem, "logs/battle_memory.json".to_string()) {
+        plan_file(
+            base_logs.join("battle_memory.json"),
+            "logs/battle_memory.json".to_string(),
+        );
+    }
     if base_logs.is_dir() {
         plan_file(base_logs.join("crash.log"), "logs/crash.log".to_string());
         plan_file(base_logs.join("index.jsonl"), "logs/index.jsonl".to_string());

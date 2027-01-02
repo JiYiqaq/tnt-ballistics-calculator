@@ -1419,9 +1419,10 @@ impl FarmerWorker {
                 Some(DEFAULT_MAX_TOTAL_LOG_MB)
             },
         );
-        let mem_path = debug_dir
-            .as_ref()
-            .and_then(|d| d.parent().map(|p| p.join("battle_memory.json")));
+        // Always persist tactical memory (indestructible zones + weapon crater profile) to
+        // `<rust_user_data_dir>/battle_memory.json` regardless of whether match recording is on!
+        // (BattleMemoryStore::load seamlessly migrates any legacy `battle_logs/battle_memory.json`.)
+        let mem_path = Some(get_rust_user_data_dir().join("battle_memory.json"));
         let power_calibrator =
             PowerChargeCalibrator::new(config.power_ms_per_force, config.power_offset_ms, None);
         let fallback_team = config.fallback_team.clone();
