@@ -983,6 +983,30 @@ fn test_terrain_foundation_void_vs_grounded_shelf_and_cliff() {
         .expect("narrow shaft foundation must be analyzed");
     assert!(f_shaft.in_narrow_shaft, "narrow shaft walls must be detected: {f_shaft:?}");
     assert!(f_shaft.true_void_to_bottom, "shaft over void must keep true_void_to_bottom=true");
+
+    // 5. v3.5.1 regression: unsegmented empty mask under dot (e.g. FloatingCrates / SkyCastle)
+    //    must return None instead of fabricating floor_thickness_u=0.0 + true_void_to_bottom=true!
+    let m_empty = Mask2D::zeros(180, 300);
+    assert!(
+        analyze_terrain_foundation(&base_det(m_empty), (150.0, 90.0), 12.0).is_none(),
+        "unsegmented empty air under character must return None instead of 0.00u false pit-drop!"
+    );
+
+    // 6. v3.5.1 regression: grounded floor with tiny 0.8u (10px) dark bottom margin (e.g. MushroomForest)
+    //    must NOT be misclassified as open void chasm!
+    let mut m_bot_rim = Mask2D::zeros(180, 300);
+    for x in 10..=290 {
+        for y in 130..=159 {
+            // y=160..170 is a 10px (~0.83u) dark minimap bottom border
+            m_bot_rim.set(y, x, true);
+        }
+    }
+    let f_rim = analyze_terrain_foundation(&base_det(m_bot_rim), (150.0, 126.0), 12.0)
+        .expect("grounded floor with small bottom rim must be analyzed");
+    assert!(
+        !f_rim.true_void_to_bottom && f_rim.grounded_to_bottom,
+        "0.83u dark bottom margin must be treated as grounded, NOT open void: {f_rim:?}"
+    );
 }
 
 #[test]

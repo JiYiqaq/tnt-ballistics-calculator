@@ -2728,3 +2728,167 @@ fn v3_5_0_debuff_detection_power_cap_50_shield_counterplay_stealth_and_pass() {
     assert!(rep_inv.dx.is_some_and(|d| (d - 7.0).abs() < 0.2));
     assert!(!rep_inv.ultimate_used, "must hold Ultimate when firing at invisible enemy");
 }
+
+#[test]
+fn v3_5_1_data_driven_fixes_crater_stability_dual_hp_recovery_and_high_wind_angle() {
+    let params = PhysicsParams::default();
+
+    // 1. Alternating minimap noise spikes must NOT whipsaw WeaponCraterProfile (same weapon stability!)
+    let mut prof = WeaponCraterProfile::default();
+    for _ in 0..5 {
+        prof.observe_crater(1.50, 1.25, 3); // ~0.73u/shell steady baseline
+    }
+    let base_d = prof.depth_per_shell_u;
+    // Inject alternating high/low noise outliers (like whole-island collapse then thin-floor truncation)
+    prof.observe_crater(3.40, 2.20, 1); // +outlier (dir=+1)
+    prof.observe_crater(0.42, 0.55, 3); // -outlier (dir=-1 -> resets streak instead of fast-reset!)
+    assert!(
+        (prof.depth_per_shell_u - base_d).abs() <= 0.22,
+        "alternating noise spikes must NOT whipsaw crater profile: base={base_d} now={}",
+        prof.depth_per_shell_u
+    );
+
+    // 2. Ultimate shot crater must NOT pollute normal weapon crater profile
+    let mut pre_m = Mask2D::zeros(180, 300);
+    for x in 10..=290 {
+        for y in 100..=165 {
+            pre_m.set(y, x, true);
+        }
+    }
+    let mut post_m = pre_m.clone();
+    for y in 100..=128 {
+        for x in 186..=214 {
+            post_m.set(y, x, false);
+        }
+    }
+    let det_m = FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([60.0, 30.0, 204.0, 111.0]),
+        box_width: Some(144.0),
+        box_height: Some(81.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        terrain_mask: Some(post_m),
+        terrain_scale: 1.0,
+        ..Default::default()
+    };
+    let mut f_hit = blank_frame(1280, 720, [20, 30, 42]);
+    draw_top_hud_hp(&mut f_hit, 0.90, 0.40);
+    let snap_ult = ShotOutcomeSnapshot {
+        turn_idx: 1,
+        angle_deg: 60.0,
+        force: 55.0,
+        facing_sign: 1,
+        was_ultimate: true,
+        enemy_hp_before: Some(0.90),
+        enemy_hp_source: "top_hud".to_string(),
+        enemy_xy_norm: Some(((200.0 - 10.0) / 280.0, (98.0 - 10.0) / 160.0)),
+        shells_fired: 3,
+        units_per_screen: 12.0,
+        pre_terrain_mask: Some(pre_m),
+        pre_minimap_bounds: Some((10, 10, 290, 170)),
+        pre_terrain_scale: 1.0,
+        ..Default::default()
+    };
+    let mut mm_u = MatchMemory::default();
+    let ev_u = evaluate_previous_shot(&snap_ult, &f_hit, &det_m, "blue", &mut mm_u, None);
+    assert_eq!(ev_u.outcome, "hit");
+    assert_eq!(
+        mm_u.weapon_crater.observations, 0,
+        "Ultimate shot crater must NOT update normal weapon_crater profile!"
+    );
+
+    // 3. Dual-source HP recovery: Turn 1 used top_hud (0.92), Turn 2 Q7 hid top enemy bar (0.0 -> battle_info)!
+    //    Snapshot holds enemy_bi_hp_before = 0.215 -> compares cleanly against cur battle_info (0.085) -> HIT!
+    let mut f_bi_cur = blank_frame(1280, 720, [30, 45, 70]);
+    let w = f_bi_cur.width as usize;
+    let h = f_bi_cur.height as usize;
+    draw_top_hud_hp(&mut f_bi_cur, 0.85, 0.0); // Q7 hid top-right enemy HP bar!
+    let steel = [52u8, 86, 128];
+    fill_rect(&mut f_bi_cur, (0.813 * w as f64) as usize, (0.108 * h as f64) as usize, (0.966 * w as f64) as usize, (0.124 * h as f64) as usize, steel);
+    fill_rect(&mut f_bi_cur, (0.813 * w as f64) as usize, (0.108 * h as f64) as usize, (0.822 * w as f64) as usize, (0.260 * h as f64) as usize, steel);
+    fill_rect(&mut f_bi_cur, (0.956 * w as f64) as usize, (0.108 * h as f64) as usize, (0.966 * w as f64) as usize, (0.260 * h as f64) as usize, steel);
+    let ry0 = (0.1394 * h as f64).round() as usize;
+    fill_rect(&mut f_bi_cur, (0.826 * w as f64) as usize, ry0 - 9, (0.845 * w as f64) as usize, ry0 + 9, [42, 115, 205]);
+    fill_rect(&mut f_bi_cur, (0.850 * w as f64) as usize, ry0 + 6, (0.942 * w as f64) as usize, ry0 + 14, [45, 210, 65]);
+    let ry1 = (0.1861 * h as f64).round() as usize;
+    fill_rect(&mut f_bi_cur, (0.826 * w as f64) as usize, ry1 - 9, (0.845 * w as f64) as usize, ry1 + 9, [195, 42, 38]);
+    // Enemy dropped to ~40% HP on BattleInfo bar (3px-tall thin green bar, matching real Q7 HUD)!
+    fill_rect(&mut f_bi_cur, (0.850 * w as f64) as usize, ry1 + 7, (0.892 * w as f64) as usize, ry1 + 10, [45, 210, 65]);
+
+    let snap_dual = ShotOutcomeSnapshot {
+        turn_idx: 1,
+        angle_deg: 55.0,
+        force: 54.0,
+        facing_sign: 1,
+        enemy_hp_before: Some(0.92),
+        enemy_hp_source: "top_hud".to_string(),
+        enemy_bi_hp_before: Some(0.240),
+        ..Default::default()
+    };
+    let mut mm_dual = MatchMemory::default();
+    let ev_dual = evaluate_previous_shot(
+        &snap_dual,
+        &f_bi_cur,
+        &FrameDetection::default(),
+        "blue",
+        &mut mm_dual,
+        None,
+    );
+    assert_eq!(
+        ev_dual.outcome, "hit",
+        "dual-source battle_info fallback must recover confirmed hit instead of returning unknown! ev={ev_dual:?}"
+    );
+
+    // 4. High-wind anti-drift selection: under +8.5 tailwind on unobstructed shot, prefer mid-angle over 75°+ sky lob
+    let dial_wide = AngleDialState {
+        facing: Some("right".to_string()),
+        angle_deg: Some(74.0),
+        sector_min_deg: Some(45.0),
+        sector_max_deg: Some(82.0),
+        confidence: 1.0,
+    };
+    let p_high_w = plan_ballistic_turn(
+        11.6,
+        -3.2,
+        8.5,
+        &dial_wide,
+        &params,
+        &PlanOptions {
+            facing_sign: Some(1),
+            ..Default::default()
+        },
+    )
+    .expect("clean high-wind plan");
+    assert!(
+        p_high_w.target_angle_deg <= 68,
+        "strong +8.5 tailwind should avoid extreme 73°..82° sky lob when 45°..68° is clear, got {}°",
+        p_high_w.target_angle_deg
+    );
+
+    // 5. Pit-strategy & void-danger guard reject shallow 0.8u bottom margin & 0.00u unsegmented floor
+    let fake_rim = tnt_vision::TerrainFoundationAnalysis {
+        floor_thickness_u: 1.6,
+        void_drop_u: 0.8, // < 1.55u -> just minimap bottom margin!
+        true_void_to_bottom: true,
+        has_lower_shelf: false,
+        grounded_to_bottom: false,
+        cliff_edge_dist_u: 2.5,
+        cliff_side: 0,
+        in_narrow_shaft: false,
+        under_solid_ratio: 0.8,
+    };
+    let dec_rim = evaluate_tactical_attack_decision_with_buffs(
+        Some(&fake_rim),
+        false,
+        &WeaponCraterProfile::default(),
+        Some(0.95),
+        8.0,
+        65,
+        false,
+        0.0,
+        0.65,
+        false,
+        false,
+    );
+    assert_eq!(dec_rim.pit_tier, PitDropTier::NotFeasible);
+}

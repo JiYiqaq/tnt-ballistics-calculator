@@ -352,6 +352,10 @@ pub struct ShotOutcomeSnapshot {
     pub map_fingerprint: String,
     pub flight_expected_norm: Option<(f64, f64)>,
     pub enemy_hp_source: String,
+    /// Backup BattleInfo-panel enemy HP green fraction captured before firing so shot evaluation
+    /// stays apples-to-apples even if the Q7 client stops rendering the top-center enemy HP bar!
+    #[serde(default)]
+    pub enemy_bi_hp_before: Option<f64>,
     /// True if this shot intentionally tried to pit-drop the enemy into the void.
     #[serde(default)]
     pub was_pit_drop_shot: bool,
@@ -717,6 +721,30 @@ pub fn read_top_hud_hp_ratios(frame: &RgbFrame) -> Option<(f64, f64)> {
     any_real_bar.then_some((vals[0], vals[1]))
 }
 
+/// Read enemy HP green fill fraction directly from the top-right `战斗信息` panel
+/// (always visible even on turns where Q7 hides the top-center enemy HP bar).
+pub fn read_battle_info_enemy_hp(frame: &RgbFrame, match_team: &str) -> Option<f64> {
+    if match_team != "red" && match_team != "blue" {
+        return None;
+    }
+    let enemy_team = if match_team == "red" { "blue" } else { "red" };
+    let rows = detect_battle_info_rows(frame);
+    let mut enemy_rows: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|&(i, r)| i > 0 && r.team == enemy_team)
+        .map(|(_, r)| r)
+        .collect();
+    if enemy_rows.is_empty() {
+        enemy_rows = rows.iter().filter(|r| r.team == enemy_team).collect();
+    }
+    if enemy_rows.is_empty() {
+        return None;
+    }
+    let sum: f64 = enemy_rows.iter().map(|r| r.hp_green_frac.max(0.0)).sum();
+    Some(round_n(sum, 4))
+}
+
 /// Read `(enemy_hp_ratio, source_tag)` (`"top_hud"` or `"battle_info"`).
 pub fn read_enemy_hp_ratio_with_source(
     frame: &RgbFrame,
@@ -734,43 +762,19 @@ pub fn read_enemy_hp_ratio_with_source(
         if hp > 0.005 {
             return (Some(hp), "top_hud".to_string());
         }
-        // If top-center enemy bar reads 0.0 (e.g. non-green bar color or occluded bar),
+        // If top-center enemy bar reads 0.0 (e.g. Q7 hides top enemy bar after damage),
         // cross-check top-right battle_info before trusting 0.0.
-        let enemy_team = if match_team == "red" { "blue" } else { "red" };
-        let rows = detect_battle_info_rows(frame);
-        let mut enemy_rows: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .filter(|&(i, r)| i > 0 && r.team == enemy_team)
-            .map(|(_, r)| r)
-            .collect();
-        if enemy_rows.is_empty() {
-            enemy_rows = rows.iter().filter(|r| r.team == enemy_team).collect();
-        }
-        if !enemy_rows.is_empty() {
-            let sum: f64 = enemy_rows.iter().map(|r| r.hp_green_frac.max(0.0)).sum();
-            if sum > 0.015 {
-                return (Some(round_n(sum, 4)), "battle_info".to_string());
+        if let Some(bi_sum) = read_battle_info_enemy_hp(frame, match_team) {
+            if bi_sum > 0.015 {
+                return (Some(bi_sum), "battle_info".to_string());
             }
         }
         return (Some(hp), "top_hud".to_string());
     }
-    let enemy_team = if match_team == "red" { "blue" } else { "red" };
-    let rows = detect_battle_info_rows(frame);
-    let mut enemy_rows: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter(|&(i, r)| i > 0 && r.team == enemy_team)
-        .map(|(_, r)| r)
-        .collect();
-    if enemy_rows.is_empty() {
-        enemy_rows = rows.iter().filter(|r| r.team == enemy_team).collect();
+    if let Some(bi_sum) = read_battle_info_enemy_hp(frame, match_team) {
+        return (Some(bi_sum), "battle_info".to_string());
     }
-    if enemy_rows.is_empty() {
-        return (None, String::new());
-    }
-    let sum: f64 = enemy_rows.iter().map(|r| r.hp_green_frac.max(0.0)).sum();
-    (Some(round_n(sum, 4)), "battle_info".to_string())
+    (None, String::new())
 }
 
 pub fn read_enemy_hp_ratio(frame: &RgbFrame, match_team: &str) -> Option<f64> {
@@ -1034,10 +1038,13 @@ pub fn evaluate_previous_shot(
         };
     }
 
-    // 2. Online weapon crater profiling & apples-to-apples floor erosion check
+    // 2. Measure terrain crater between pre-shot and current masks (deferring weapon-profile
+    //    update until we verify the shot actually hit or dug terrain cleanly, avoiding Ultimate
+    //    craters, miss noise, thin-floor truncation, and whole-island collapse outliers!)
     let mut crater_note = String::new();
     let mut candidate_indestr_floor: Option<(f64, f64)> = None;
     let mut direct_crater_at_enemy = false;
+    let mut measured_crater: Option<(f64, f64, f64, u32)> = None;
     if let (Some(ref prev_mask), Some(prev_bnds)) =
         (&last_shot.pre_terrain_mask, last_shot.pre_minimap_bounds)
     {
@@ -1060,24 +1067,7 @@ pub fn evaluate_previous_shot(
                     if !last_shot.was_dig_shot {
                         direct_crater_at_enemy = true;
                     }
-                    if let Some(store) = memory_store {
-                        match_memory.weapon_crater =
-                            store.observe_weapon_crater(depth_u, width_u, shells);
-                    } else {
-                        match_memory
-                            .weapon_crater
-                            .observe_crater(depth_u, width_u, shells);
-                    }
-                    if match_memory.weapon_crater.observations <= 3
-                        || match_memory.weapon_crater.observations % 4 == 0
-                    {
-                        crater_note = format!(
-                            "｜实测弹坑({shells}发) 深{depth_u:.2}×宽{width_u:.2}距 → 武器画像[{} 单发{:.2}×{:.2}]",
-                            match_memory.weapon_crater.shape_tag(),
-                            match_memory.weapon_crater.depth_per_shell_u,
-                            match_memory.weapon_crater.width_per_shell_u
-                        );
-                    }
+                    measured_crater = Some((depth_u, width_u, area_u2, shells));
                 } else if last_shot.was_pit_drop_shot
                     && area_u2 < 0.08
                     && (shells >= 3 || match_memory.weapon_crater.depth_per_shell_u >= 0.35)
@@ -1136,9 +1126,64 @@ pub fn evaluate_previous_shot(
         }
     }
 
-    // 3. Combat shot HP delta check
+    // Helper: update online weapon crater profile ONLY on trustworthy normal-shell craters
+    let mut commit_crater_learning = |confirmed_hit_or_dig: bool| {
+        if !confirmed_hit_or_dig || last_shot.was_ultimate {
+            return;
+        }
+        let Some((depth_u, width_u, _, shells)) = measured_crater else {
+            return;
+        };
+        // Skip thin-floor breakthrough truncations and giant whole-island collapses
+        if depth_u > 3.8 || width_u > 4.2 {
+            return;
+        }
+        if last_shot.was_pit_drop_shot && depth_u < 0.55 {
+            return;
+        }
+        if let Some(store) = memory_store {
+            match_memory.weapon_crater = store.observe_weapon_crater(depth_u, width_u, shells);
+        } else {
+            match_memory
+                .weapon_crater
+                .observe_crater(depth_u, width_u, shells);
+        }
+        if match_memory.weapon_crater.observations <= 3
+            || match_memory.weapon_crater.observations % 4 == 0
+        {
+            crater_note = format!(
+                "｜实测弹坑({shells}发) 深{depth_u:.2}×宽{width_u:.2}距 → 武器画像[{} 单发{:.2}×{:.2}]",
+                match_memory.weapon_crater.shape_tag(),
+                match_memory.weapon_crater.depth_per_shell_u,
+                match_memory.weapon_crater.width_per_shell_u
+            );
+        }
+    };
+
+    // 3. Combat shot HP delta check (with seamless apples-to-apples `battle_info` fallback when
+    //    Q7 stops rendering the top-center enemy HP bar after damage!)
     let (cur_enemy_hp, cur_hp_src) = read_enemy_hp_ratio_with_source(cur_frame, match_team);
-    let (Some(cur_hp), Some(prev_hp)) = (cur_enemy_hp, last_shot.enemy_hp_before) else {
+    let same_primary_src = last_shot.enemy_hp_source.is_empty()
+        || cur_hp_src.is_empty()
+        || last_shot.enemy_hp_source == cur_hp_src;
+
+    let hp_pair: Option<(f64, f64, f64)> = if same_primary_src {
+        match (last_shot.enemy_hp_before, cur_enemy_hp) {
+            (Some(p), Some(c)) if p > 0.005 => Some((p, c, 1.0)),
+            _ => None,
+        }
+    } else {
+        // Primary sources differed (e.g. prev="top_hud", cur="battle_info") -> compare BattleInfo vs BattleInfo!
+        let cur_bi = read_battle_info_enemy_hp(cur_frame, match_team);
+        match (last_shot.enemy_bi_hp_before, cur_bi) {
+            // Full BattleInfo green fill is ~0.23-0.25 of the row box -> scale by 4.0 to match 0..1 HP scale
+            (Some(p_bi), Some(c_bi)) if p_bi > 0.004 => Some((p_bi, c_bi, 4.0)),
+            _ => None,
+        }
+    };
+
+    let Some((prev_hp, cur_hp, hp_scale)) = hp_pair else {
+        commit_crater_learning(last_shot.was_dig_shot);
         return ShotEvaluationResult {
             outcome: "unknown".to_string(),
             hp_drop: None,
@@ -1147,30 +1192,10 @@ pub fn evaluate_previous_shot(
             new_band: None,
         };
     };
-    if prev_hp <= 0.005 {
-        return ShotEvaluationResult {
-            outcome: "unknown".to_string(),
-            hp_drop: None,
-            summary: crater_note.trim_start_matches('｜').to_string(),
-            new_zone: None,
-            new_band: None,
-        };
-    }
-    if !last_shot.enemy_hp_source.is_empty()
-        && !cur_hp_src.is_empty()
-        && last_shot.enemy_hp_source != cur_hp_src
-    {
-        return ShotEvaluationResult {
-            outcome: "unknown".to_string(),
-            hp_drop: None,
-            summary: crater_note.trim_start_matches('｜').to_string(),
-            new_zone: None,
-            new_band: None,
-        };
-    }
 
-    let hp_drop = round_n(prev_hp - cur_hp, 4);
-    if hp_drop >= 0.012 || (prev_hp > 0.01 && cur_hp <= 0.002) {
+    let hp_drop = round_n((prev_hp - cur_hp) * hp_scale, 4);
+    if hp_drop >= 0.012 || (prev_hp * hp_scale > 0.01 && cur_hp * hp_scale <= 0.002) {
+        commit_crater_learning(true);
         match_memory.shots_evaluated += 1;
         match_memory.shots_hit += 1;
         match_memory.consec_zero_dmg_digs = 0;

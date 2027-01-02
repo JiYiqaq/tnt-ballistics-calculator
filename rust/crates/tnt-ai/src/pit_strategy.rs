@@ -31,6 +31,9 @@ pub struct WeaponCraterProfile {
     /// Consecutive shots diverging sharply from prior (triggers fast recalibration after weapon swap).
     #[serde(default)]
     pub mismatch_streak: u32,
+    /// Direction of consecutive outliers (`+1` deeper, `-1` shallower, `0` neutral) so alternating noise never resets.
+    #[serde(default)]
+    pub mismatch_dir: i8,
 }
 
 fn default_depth_per_shell() -> f64 {
@@ -47,6 +50,7 @@ impl Default for WeaponCraterProfile {
             width_per_shell_u: default_width_per_shell(),
             observations: 0,
             mismatch_streak: 0,
+            mismatch_dir: 0,
         }
     }
 }
@@ -69,6 +73,7 @@ impl WeaponCraterProfile {
                         ),
                         observations: learned.observations,
                         mismatch_streak: 0,
+                        mismatch_dir: 0,
                     }
                 } else {
                     Self {
@@ -76,6 +81,7 @@ impl WeaponCraterProfile {
                         width_per_shell_u: 1.25,
                         observations: learned.observations,
                         mismatch_streak: 0,
+                        mismatch_dir: 0,
                     }
                 }
             }
@@ -84,12 +90,14 @@ impl WeaponCraterProfile {
                 width_per_shell_u: 0.92,
                 observations: learned.observations,
                 mismatch_streak: 0,
+                mismatch_dir: 0,
             },
             "light_dps" => Self {
                 depth_per_shell_u: 0.28,
                 width_per_shell_u: 0.45,
                 observations: learned.observations,
                 mismatch_streak: 0,
+                mismatch_dir: 0,
             },
             _ => {
                 // "auto" (default): start balanced, seamlessly converge to exact online measurements
@@ -98,6 +106,7 @@ impl WeaponCraterProfile {
                     width_per_shell_u: learned.width_per_shell_u.clamp(0.25, 2.00),
                     observations: learned.observations,
                     mismatch_streak: learned.mismatch_streak,
+                    mismatch_dir: learned.mismatch_dir,
                 }
             }
         }
@@ -156,35 +165,48 @@ impl WeaponCraterProfile {
             self.width_per_shell_u = round_n(0.45 * self.width_per_shell_u + 0.55 * width_norm, 3);
             self.observations = 1;
             self.mismatch_streak = 0;
+            self.mismatch_dir = 0;
             return;
         }
 
-        let rel_diff =
-            (depth_norm - self.depth_per_shell_u).abs() / self.depth_per_shell_u.max(0.20);
+        let signed_diff = depth_norm - self.depth_per_shell_u;
+        let rel_diff = signed_diff.abs() / self.depth_per_shell_u.max(0.20);
+        let cur_dir: i8 = if signed_diff >= 0.0 { 1 } else { -1 };
         if rel_diff >= 0.45 {
-            self.mismatch_streak = self.mismatch_streak.saturating_add(1);
+            if self.mismatch_dir == cur_dir {
+                self.mismatch_streak = self.mismatch_streak.saturating_add(1);
+            } else {
+                self.mismatch_dir = cur_dir;
+                self.mismatch_streak = 1;
+            }
         } else {
             self.mismatch_streak = 0;
+            self.mismatch_dir = 0;
         }
 
-        let alpha = if self.mismatch_streak >= 2 {
-            // Two consecutive strongly different crater measurements -> user likely swapped weapon!
+        let fast_swap = self.mismatch_streak >= 2;
+        let alpha = if fast_swap {
+            // Two consecutive strong deviations in the SAME direction -> user swapped weapon!
             self.mismatch_streak = 0;
+            self.mismatch_dir = 0;
             0.72
         } else if self.observations < 3 {
-            0.50
+            0.45
+        } else if self.observations < 6 {
+            0.24
         } else {
-            0.30
+            0.16
         };
 
-        self.depth_per_shell_u = round_n(
-            ((1.0 - alpha) * self.depth_per_shell_u + alpha * depth_norm).clamp(0.18, 1.60),
-            3,
-        );
-        self.width_per_shell_u = round_n(
-            ((1.0 - alpha) * self.width_per_shell_u + alpha * width_norm).clamp(0.25, 2.00),
-            3,
-        );
+        let mut next_d = (1.0 - alpha) * self.depth_per_shell_u + alpha * depth_norm;
+        let mut next_w = (1.0 - alpha) * self.width_per_shell_u + alpha * width_norm;
+        if !fast_swap && self.observations >= 4 {
+            // Bound single-frame minimap/ONNX jitter so normal play stays rock-steady
+            next_d = self.depth_per_shell_u + (next_d - self.depth_per_shell_u).clamp(-0.14, 0.14);
+            next_w = self.width_per_shell_u + (next_w - self.width_per_shell_u).clamp(-0.18, 0.18);
+        }
+        self.depth_per_shell_u = round_n(next_d.clamp(0.18, 1.60), 3);
+        self.width_per_shell_u = round_n(next_w.clamp(0.25, 2.00), 3);
         self.observations = self.observations.saturating_add(1);
     }
 }
@@ -459,9 +481,12 @@ pub fn evaluate_tactical_attack_decision_with_buffs(
         };
     }
 
-    // Enemy cannot fall out of map if floor is grounded or caught by a lower shelf (unless literally on a void cliff!)
-    let on_void_cliff = ef.cliff_edge_dist_u <= (crater.width_per_shell_u * 0.95).clamp(0.40, 1.20);
-    if !ef.true_void_to_bottom && !on_void_cliff {
+    // Guard against unsegmented thin platforms (`floor_thickness_u < 0.18`) or shallow grounded
+    // minimap bottom borders (`void_drop_u < 1.55`) masquerading as open void chasms!
+    let valid_void_floor = ef.floor_thickness_u >= 0.18 && ef.void_drop_u >= 1.55;
+    let on_void_cliff = ef.floor_thickness_u >= 0.18
+        && ef.cliff_edge_dist_u <= (crater.width_per_shell_u * 0.95).clamp(0.40, 1.20);
+    if !(ef.true_void_to_bottom && valid_void_floor) && !on_void_cliff {
         return TacticalAttackDecision {
             pit_tier: PitDropTier::NotFeasible,
             prop_queue: if enemy_high_mitigation {
@@ -691,7 +716,9 @@ pub fn assess_self_void_danger(
     let world_very_thin = world_ground_thickness_px.is_some_and(|t| t <= 5.5);
     let world_cliff_tight = world_cliff_margin_norm.is_some_and(|c| c <= 0.016);
 
-    if sf.true_void_to_bottom {
+    // Never trigger false Critical void panic on unsegmented floor (`< 0.18u`) or tiny bottom margins (`< 1.55u`)
+    let verified_void_drop = sf.true_void_to_bottom && sf.floor_thickness_u >= 0.18 && sf.void_drop_u >= 1.55;
+    if verified_void_drop {
         if sf.floor_thickness_u <= 1.05
             || world_very_thin
             || sf.cliff_edge_dist_u <= 0.45

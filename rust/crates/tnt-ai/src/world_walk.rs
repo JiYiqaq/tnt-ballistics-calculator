@@ -423,6 +423,14 @@ pub fn plan_world_slope_walk(inp: &WorldWalkInput<'_>) -> Option<WorldWalkPlan> 
         }
     }
 
-    // Require clear net improvement (> +10.0) so we never jitter for trivial noise
-    best.filter(|b| b.best_score >= b.stay_score + 10.0)
+    // Require clear net improvement so we never jitter for trivial noise;
+    // when we ALREADY have a clean shot and zero void danger, demand a stronger +18.0 gain.
+    let min_gain = if cur_void_danger == SelfVoidDanger::None
+        && inp.cur_plan.is_some_and(is_clean_shot)
+    {
+        18.0
+    } else {
+        10.0
+    };
+    best.filter(|b| b.best_score >= b.stay_score + min_gain)
 }

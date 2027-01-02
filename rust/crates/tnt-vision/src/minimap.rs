@@ -3336,90 +3336,96 @@ pub fn analyze_terrain_foundation(
     let cx = ((dot_xy_orig.0 * sc).round() as isize).clamp(bx1_s as isize, bx2_s as isize) as usize;
     let cy = ((dot_xy_orig.1 * sc).round() as isize).clamp(by1_s as isize, by2_s as isize) as usize;
 
-    let max_foot_search = (cy + (2.5 * ppu_y_s).round() as usize).min(by2_s);
-    let y_start = cy.saturating_sub(2).max(by1_s);
+    let max_foot_search = (cy + (2.8 * ppu_y_s).round() as usize).min(by2_s);
+    let y_start = cy.saturating_sub(3).max(by1_s);
 
-    let mut col_thicks = Vec::with_capacity(3);
-    let mut col_tops = Vec::with_capacity(3);
-    let mut col_bots = Vec::with_capacity(3);
+    let mut col_thicks = Vec::with_capacity(5);
+    let mut col_tops = Vec::with_capacity(5);
+    let mut col_bots = Vec::with_capacity(5);
     let mut void_votes = 0usize;
     let mut shelf_votes = 0usize;
-    let mut col_void_drops = Vec::with_capacity(3);
+    let mut col_void_drops = Vec::with_capacity(5);
 
-    let min_void_gap_px = (0.50 * ppu_y_s).round().max(4.0) as usize;
+    // Real open void chasms beneath floating islands/bridges exceed ~1.55 screen units and sit
+    // clearly above the minimap's bottom bezel; a 0.5..1.0u dark band at the bottom edge of a
+    // grounded map (e.g. MushroomForest / decorative grass border) is NOT a void drop!
+    let mm_h_s = by2_s.saturating_sub(by1_s).max(1) as f64;
+    let min_void_gap_px = ((1.55 * ppu_y_s).round() as usize)
+        .max((0.10 * mm_h_s).round() as usize)
+        .max(10);
     let min_shelf_thick_px = (0.45 * ppu_y_s).round().max(3.0) as usize;
 
-    for dx_i in -1..=1isize {
-        let col_x = (cx as isize + dx_i).clamp(bx1_s as isize, bx2_s as isize) as usize;
-        let Some(y_top) = (y_start..=max_foot_search).find(|&y| mask.get(y, col_x)) else {
-            continue;
-        };
-        let mut y_bot = y_top;
-        let mut air_streak = 0usize;
-        for y in y_top..=by2_s {
-            if mask.get(y, col_x) {
-                y_bot = y + 1;
-                air_streak = 0;
-            } else {
-                air_streak += 1;
-                if air_streak >= 2 {
-                    break;
-                }
-            }
-        }
-        let thick_px = y_bot.saturating_sub(y_top);
-        col_tops.push(y_top as f64);
-        col_bots.push(y_bot as f64);
-        col_thicks.push(thick_px as f64 / ppu_y_s);
-
-        let rem_below = by2_s.saturating_sub(y_bot);
-        if rem_below >= min_void_gap_px {
-            let mut air_below = 0usize;
-            let mut lower_solid_run = 0usize;
-            let mut max_lower_run = 0usize;
-            for y in y_bot..=by2_s {
+    let mut probe_cols = |offsets: &[isize]| -> usize {
+        for &dx_i in offsets {
+            let col_x = (cx as isize + dx_i).clamp(bx1_s as isize, bx2_s as isize) as usize;
+            let Some(y_top) = (y_start..=max_foot_search).find(|&y| mask.get(y, col_x)) else {
+                continue;
+            };
+            let mut y_bot = y_top;
+            let mut air_streak = 0usize;
+            for y in y_top..=by2_s {
                 if mask.get(y, col_x) {
-                    lower_solid_run += 1;
-                    if lower_solid_run > max_lower_run {
-                        max_lower_run = lower_solid_run;
-                    }
+                    y_bot = y + 1;
+                    air_streak = 0;
                 } else {
-                    air_below += 1;
-                    lower_solid_run = 0;
+                    air_streak += 1;
+                    if air_streak >= 2 {
+                        break;
+                    }
                 }
             }
-            if max_lower_run >= min_shelf_thick_px {
-                shelf_votes += 1;
-            } else if (air_below as f64 / rem_below.max(1) as f64) >= 0.78 {
-                void_votes += 1;
+            let thick_px = y_bot.saturating_sub(y_top);
+            col_tops.push(y_top as f64);
+            col_bots.push(y_bot as f64);
+            col_thicks.push(thick_px as f64 / ppu_y_s);
+
+            let rem_below = by2_s.saturating_sub(y_bot);
+            if rem_below >= min_void_gap_px {
+                let mut air_below = 0usize;
+                let mut lower_solid_run = 0usize;
+                let mut max_lower_run = 0usize;
+                for y in y_bot..=by2_s {
+                    if mask.get(y, col_x) {
+                        lower_solid_run += 1;
+                        if lower_solid_run > max_lower_run {
+                            max_lower_run = lower_solid_run;
+                        }
+                    } else {
+                        air_below += 1;
+                        lower_solid_run = 0;
+                    }
+                }
+                if max_lower_run >= min_shelf_thick_px {
+                    shelf_votes += 1;
+                } else if (air_below as f64 / rem_below.max(1) as f64) >= 0.78 {
+                    void_votes += 1;
+                }
+                col_void_drops.push(air_below as f64 / ppu_y_s);
+            } else {
+                col_void_drops.push(0.0);
             }
-            col_void_drops.push(air_below as f64 / ppu_y_s);
-        } else {
-            col_void_drops.push(0.0);
         }
+        col_thicks.len()
+    };
+
+    if probe_cols(&[-1, 0, 1]) == 0 {
+        // Retry slightly wider (±2 px) to catch narrow floating platforms before concluding unsegmented.
+        probe_cols(&[-2, 2]);
     }
 
     if col_thicks.is_empty() {
-        // Standing literally over empty air / void (mid-fall or paper-thin eroded edge!)
-        return Some(TerrainFoundationAnalysis {
-            floor_thickness_u: 0.0,
-            true_void_to_bottom: true,
-            has_lower_shelf: false,
-            grounded_to_bottom: false,
-            void_drop_u: ((by2_s.saturating_sub(cy)) as f64 / ppu_y_s).max(1.0),
-            cliff_edge_dist_u: 0.0,
-            cliff_side: 0,
-            in_narrow_shaft: false,
-            under_solid_ratio: 0.0,
-        });
+        // Zero solid pixels segmented beneath a living player's feet -> unsegmented thin crate/cloud
+        // or dot jitter, NOT a proven 0.00u destructible crust! Return None so callers stay safe.
+        return None;
     }
 
     let floor_thickness_u = median_f64(&col_thicks);
     let y_top_med = median_f64(&col_tops).round() as usize;
     let y_bot_med = median_f64(&col_bots).round() as usize;
     let void_drop_u = median_f64(&col_void_drops);
-    let true_void_to_bottom = void_votes >= 2 || (col_thicks.len() == 1 && void_votes == 1);
-    let has_lower_shelf = !true_void_to_bottom && shelf_votes >= 2;
+    let req_votes = if col_thicks.len() >= 2 { 2 } else { 1 };
+    let true_void_to_bottom = void_votes >= req_votes && void_drop_u >= 1.55;
+    let has_lower_shelf = !true_void_to_bottom && shelf_votes >= req_votes;
     let grounded_to_bottom = !true_void_to_bottom
         && !has_lower_shelf
         && (by2_s.saturating_sub(y_bot_med) <= min_void_gap_px || floor_thickness_u >= 4.2);

@@ -28,9 +28,9 @@ use crate::hud_battle::{
 };
 use crate::memory::{
     compute_minimap_fingerprint, evaluate_previous_shot, measure_solid_ratio_at_norm,
-    minimap_point_to_norm, plan_flight_escape_with_world_capped, read_enemy_hp_ratio_with_source,
-    BattleMemoryStore, BlockedAngleBand, FlightEscapePlan, FlightTakeoffMode, IndestructibleZone,
-    MatchMemory, ShotOutcomeSnapshot,
+    minimap_point_to_norm, plan_flight_escape_with_world_capped, read_battle_info_enemy_hp,
+    read_enemy_hp_ratio_with_source, BattleMemoryStore, BlockedAngleBand, FlightEscapePlan,
+    FlightTakeoffMode, IndestructibleZone, MatchMemory, ShotOutcomeSnapshot,
 };
 use crate::pit_strategy::{
     assess_self_void_danger, estimate_shells_fired, evaluate_tactical_attack_decision_with_buffs,
@@ -2733,6 +2733,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             .map(|m| m.blocked_angle_bands.clone())
             .unwrap_or_default();
         let (enemy_hp_before, enemy_hp_src) = read_enemy_hp_ratio_with_source(&frame, match_team);
+        let enemy_bi_hp_before = read_battle_info_enemy_hp(&frame, match_team);
         let learned_crater = self
             .memory_store
             .map(|s| s.get_weapon_crater_profile())
@@ -4003,6 +4004,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                 map_fingerprint: map_fp,
                 flight_expected_norm: None,
                 enemy_hp_source: enemy_hp_src,
+                enemy_bi_hp_before,
                 was_pit_drop_shot: final_tactical_decision.is_pit_drop_attempt,
                 shells_fired,
                 enemy_xy_norm: enemy_norm_final,

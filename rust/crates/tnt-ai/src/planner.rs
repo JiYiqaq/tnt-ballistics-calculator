@@ -1068,6 +1068,7 @@ pub fn plan_ballistic_turn(
                 }
             }
 
+            let wind_mag_scale = 1.0 + 0.30 * (wind_eff.abs() - 2.0).max(0.0);
             if (opts.tactic_style == "high_lob" || opts.prefer_high_lob_drill)
                 && !has_overhead_block
             {
@@ -1077,9 +1078,19 @@ pub fn plan_ballistic_turn(
                 } else {
                     cost += 0.16 * (ang - 73).abs() as f64;
                 }
+                if wind_eff.abs() >= 5.5 && ang >= 72 {
+                    // Mild high-wind safety damping even in high-lob/drill mode to curb 10s+ drift misses
+                    cost += 0.14 * (ang - 71) as f64 * ((wind_eff.abs() - 5.0) / 4.0).min(1.4);
+                }
             } else {
                 let wind_w = if had_blocked { 0.22 } else { 0.48 };
-                cost += wind_w * sol.wind_drift_per_05.abs() + 0.90 * sol.force_sensitivity.abs();
+                cost += wind_w * wind_mag_scale * sol.wind_drift_per_05.abs()
+                    + 0.90 * sol.force_sensitivity.abs();
+                if !had_blocked && wind_eff.abs() >= 5.0 && ang >= 69 {
+                    // Under strong wind (|w| >= 5), avoid extreme 73°..84° sky lobs when clean
+                    // mid-angle arcs exist (65-match telemetry: |w|<5 hit 90.5% vs |w|>=5 hit 78.6%).
+                    cost += 0.24 * (ang - 68) as f64 * ((wind_eff.abs() - 4.5) / 4.0).min(1.5);
+                }
             }
 
             for band in opts.blocked_angle_bands {
