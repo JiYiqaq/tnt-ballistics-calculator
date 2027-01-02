@@ -58,13 +58,13 @@
     }
 
     if (!locked) {
-      shell.classList.remove("my-turn", "all-blocked");
+      shell.classList.remove("my-turn", "all-blocked", "charging");
       lblDist.classList.add("waiting");
       lblDist.textContent = p.running ? `◐ ${p.scene_label || "搜窗中"}` : "● 已停止";
       lblWind.className = "hud-wind";
-      lblWind.textContent = p.running ? (p.capture_status || "自动跟随中").slice(0, 14) : "按 F2 开启实时识别";
+      lblWind.textContent = p.running ? (p.capture_status || "自动跟随中").slice(0, 11) : "按 F2 开启识别";
       lblWaiting.style.display = "flex";
-      lblWaiting.innerHTML = p.running ? "等待进入<br />战斗画面..." : "实时识别未开启<br />按 F2 启动";
+      lblWaiting.innerHTML = p.running ? "等待进入<br />战斗画面..." : "实时识别未开<br />按 F2 启动";
       tiersWrap.style.display = "none";
       lblDial.style.display = "none";
       return;
@@ -73,12 +73,12 @@
     lblWaiting.style.display = "none";
     tiersWrap.style.display = "flex";
 
-    // Distance & elevation
+    // Distance & elevation (compact for 112px slim HUD)
     const elevTxt = Math.abs(p.dy) < 0.25
       ? "平"
       : (p.dy > 0 ? `高${p.dy.toFixed(1)}` : `低${Math.abs(p.dy).toFixed(1)}`);
     lblDist.classList.remove("waiting");
-    lblDist.textContent = `● ${p.dx.toFixed(1)}距·${elevTxt}`;
+    lblDist.textContent = `${p.dx.toFixed(1)}距·${elevTxt}`;
 
     // Direction & Wind
     const wEff = p.wind_eff || 0;
@@ -89,17 +89,19 @@
     if (p.turn_around_warning) {
       lblWind.classList.add("turn-warn");
       const turnTxt = (p.facing || 1) > 0 ? "转右→" : "←转左";
-      lblWind.textContent = `${turnTxt} · ${wTxt}`;
+      lblWind.textContent = `${turnTxt}·${wTxt}`;
     } else {
       const dirTxt = (p.facing || 1) >= 0 ? "右→" : "←左";
       if (wEff > 0.05) lblWind.classList.add("tail");
       else if (wEff < -0.05) lblWind.classList.add("head");
-      lblWind.textContent = `${dirTxt} · ${wTxt}`;
+      lblWind.textContent = `${dirTxt}·${wTxt}`;
     }
 
     const allBlocked = tiers.every((t) => t.blocked) || tiers.some((t) => t.is_dig_fallback);
+    const charging = !!p.charging_locked;
     shell.classList.toggle("all-blocked", allBlocked);
-    shell.classList.toggle("my-turn", !allBlocked && !!p.pass_visible);
+    shell.classList.toggle("charging", !allBlocked && charging);
+    shell.classList.toggle("my-turn", !allBlocked && !charging && !!p.pass_visible);
 
     const tierCls = ["t-high", "t-half", "t-low"];
     tiersWrap.innerHTML = tiers.slice(0, 3).map((t, idx) => {
@@ -116,8 +118,18 @@
       </div>`;
     }).join("");
 
-    if (p.dial_angle_deg != null && p.live_dial_force != null) {
+    if (charging) {
       lblDial.style.display = "block";
+      lblDial.classList.remove("blocked");
+      lblDial.classList.add("charging");
+      if (p.dial_angle_deg != null && p.live_dial_force != null) {
+        lblDial.textContent = `⚡锁${Math.round(p.dial_angle_deg)}°→${p.live_dial_force.toFixed(1)}`;
+      } else {
+        lblDial.textContent = "⚡蓄力锁定";
+      }
+    } else if (p.dial_angle_deg != null && p.live_dial_force != null) {
+      lblDial.style.display = "block";
+      lblDial.classList.remove("charging");
       lblDial.classList.toggle("blocked", !!p.live_dial_blocked);
       lblDial.textContent = `现${Math.round(p.dial_angle_deg)}°→${p.live_dial_force.toFixed(1)} ${p.live_dial_blocked ? "挡" : "✓"}`;
     } else {

@@ -16,33 +16,34 @@
     .hud-shell {
       width: 100%;
       height: 100%;
-      background: linear-gradient(160deg, rgba(246, 250, 255, 0.95) 0%, rgba(255, 255, 255, 0.95) 100%);
+      background: linear-gradient(160deg, rgba(246, 250, 255, 0.96) 0%, rgba(255, 255, 255, 0.96) 100%);
       border: 1px solid rgba(15, 23, 42, 0.14);
       border-top: 2.5px solid #2563eb;
-      border-radius: 12px;
-      padding: 5px 6px;
+      border-radius: 10px;
+      padding: 4px 4px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 3px;
       color: #161b26;
       overflow: hidden;
     }
     .hud-shell.my-turn { border-top-color: #10b981; }
+    .hud-shell.charging { border-top-color: #f59e0b; }
     .hud-shell.all-blocked { border-top-color: #dc2626; }
     .hud-bar {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
       cursor: grab;
     }
     .hud-bar:active { cursor: grabbing; }
     .hud-btn {
       border: 1px solid rgba(15, 23, 42, 0.14);
-      border-radius: 5px;
-      padding: 0 5px;
-      height: 20px;
+      border-radius: 4px;
+      padding: 0 4px;
+      height: 19px;
       font-family: inherit;
-      font-size: 10.5px;
+      font-size: 10px;
       font-weight: 600;
       cursor: pointer;
       color: #3f444d;
@@ -52,16 +53,17 @@
       justify-content: center;
       line-height: 1;
       flex-shrink: 0;
+      white-space: nowrap;
     }
     .hud-btn:hover { background: #e5e7eb; color: #141518; }
-    .hud-btn.expand { flex: 1; }
-    .hud-btn.blue { background: #eff6fc; color: #0f6cbd; border-color: #bfdbfe; }
-    .hud-btn.red { background: #fef2f2; color: #b91c1c; border-color: #fecaca; }
-    .hud-btn.auto { background: #f4f5f7; color: #3f444d; }
-    .hud-btn.stop { width: 20px; padding: 0; color: #767c87; }
+    .hud-btn.expand { flex: 1; min-width: 0; }
+    .hud-btn.blue { background: #eff6fc; color: #0f6cbd; border-color: #bfdbfe; width: 20px; padding: 0; }
+    .hud-btn.red { background: #fef2f2; color: #b91c1c; border-color: #fecaca; width: 20px; padding: 0; }
+    .hud-btn.auto { background: #f4f5f7; color: #3f444d; width: 20px; padding: 0; }
+    .hud-btn.stop { width: 19px; padding: 0; color: #767c87; }
     .hud-btn.stop:hover { background: #fef2f2; color: #dc2626; border-color: #fecaca; }
-    .hud-btn.enemy { background: #f4f5f7; color: #141518; width: 100%; display: none; }
-    .hud-btn.enemy:hover { background: #e5e7eb; }
+    .hud-btn.enemy { background: #fff7ed; color: #c2410c; border-color: #fed7aa; width: 100%; display: none; }
+    .hud-btn.enemy:hover { background: #ffedd5; }
 
     .hud-summary {
       text-align: center;
@@ -69,19 +71,25 @@
       display: flex;
       flex-direction: column;
       gap: 1px;
-      padding-bottom: 4px;
+      padding-bottom: 3px;
       border-bottom: 1px solid rgba(15, 23, 42, 0.08);
     }
     .hud-dist {
-      font-size: 10.5px;
+      font-size: 10px;
       font-weight: 700;
       color: #141518;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .hud-dist.waiting { color: #767c87; font-weight: 600; }
     .hud-wind {
-      font-size: 10.5px;
+      font-size: 10px;
       font-weight: 500;
       color: #4b505a;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .hud-wind.tail { color: #15803d; }
     .hud-wind.head { color: #b91c1c; }
@@ -94,26 +102,26 @@
       justify-content: center;
       text-align: center;
       color: #767c87;
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 500;
-      line-height: 1.5;
+      line-height: 1.45;
     }
 
     .hud-tiers {
       display: none;
       flex-direction: column;
-      gap: 4px;
+      gap: 3px;
       flex: 0 0 auto;
     }
     .hud-tier {
       background: #f8f9fa;
       border: 1px solid rgba(15, 23, 42, 0.085);
-      border-radius: 7px;
-      padding: 4px 7px;
+      border-radius: 6px;
+      padding: 3px 5px;
       display: flex;
       flex-direction: column;
       justify-content: center;
-      line-height: 1.18;
+      line-height: 1.15;
     }
     .hud-tier.dig { background: #fffbeb; border-color: #fde68a; }
     .hud-tier.blocked { background: #fef2f2; border-color: #fecaca; }
@@ -123,14 +131,17 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      font-size: 10.5px;
+      font-size: 10px;
       font-weight: 600;
       color: #4b505a;
+      gap: 2px;
+      white-space: nowrap;
     }
     .hud-t-left {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
+      gap: 3px;
+      flex-shrink: 0;
     }
     .hud-dot {
       width: 5px;
@@ -143,8 +154,9 @@
     .hud-tier.t-low .hud-dot { background: #f59e0b; }
 
     .hud-badge {
-      font-size: 9.5px;
-      font-weight: 600;
+      font-size: 9px;
+      font-weight: 700;
+      white-space: nowrap;
     }
     .hud-badge.clear { color: #15803d; }
     .hud-badge.dig { color: #b45309; }
@@ -156,25 +168,34 @@
       align-items: baseline;
       justify-content: space-between;
       font-variant-numeric: tabular-nums;
-      margin-top: 2px;
+      margin-top: 1px;
+      white-space: nowrap;
     }
-    .hud-ang { font-size: 16.5px; font-weight: 700; color: #0f5bb5; letter-spacing: -0.3px; }
-    .hud-pwr { font-size: 16.5px; font-weight: 700; color: #c2410c; letter-spacing: -0.3px; }
+    .hud-ang { font-size: 15.5px; font-weight: 700; color: #0f5bb5; letter-spacing: -0.4px; }
+    .hud-pwr { font-size: 15.5px; font-weight: 700; color: #c2410c; letter-spacing: -0.4px; }
     .hud-tier.sector .hud-ang { color: #767c87; }
     .hud-tier.sector .hud-pwr { color: #9a3412; }
 
     .hud-dial {
       display: none;
       text-align: center;
-      font-size: 10px;
-      font-weight: 600;
+      font-size: 9.5px;
+      font-weight: 700;
       font-variant-numeric: tabular-nums;
       border-radius: 5px;
-      padding: 2px 4px;
+      padding: 2px 3px;
       background: #ecfdf5;
       color: #15803d;
       border: 1px solid #bbf7d0;
       flex-shrink: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .hud-dial.charging {
+      background: #fffbeb;
+      color: #b45309;
+      border-color: #fde68a;
     }
     .hud-dial.blocked {
       background: #fef2f2;

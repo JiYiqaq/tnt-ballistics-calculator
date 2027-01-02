@@ -499,12 +499,17 @@ pub fn hide_mini_hud(app: &AppHandle) {
     let _ = app.emit("hud-visibility", false);
 }
 
-/// Create or show the floating Mini HUD (`144×344`) without blocking the WebView2 UI thread.
+/// Compact floating Mini HUD dimensions (matches legacy 114px slim width, tightened to 112×288).
+const MINI_HUD_WIDTH: f64 = 112.0;
+const MINI_HUD_HEIGHT: f64 = 288.0;
+
+/// Create or show the floating Mini HUD (`112×288`) without blocking the WebView2 UI thread.
 ///
 /// NOTE: Must only be called from an `async` command or spawned background task on Windows
 /// (calling `WebviewWindowBuilder::build()` from a synchronous command/event handler deadlocks WebView2).
 pub fn show_or_create_mini_hud(app: &AppHandle, state: &AppState) -> Result<bool, String> {
     if let Some(win) = app.get_webview_window("live-hud") {
+        let _ = win.set_size(tauri::LogicalSize::new(MINI_HUD_WIDTH, MINI_HUD_HEIGHT));
         let _ = win.show();
         #[cfg(windows)]
         if let Ok(h) = win.hwnd() {
@@ -523,7 +528,7 @@ pub fn show_or_create_mini_hud(app: &AppHandle, state: &AppState) -> Result<bool
         WebviewUrl::App("hud.html".into()),
     )
     .title("TNT 浮窗")
-    .inner_size(144.0, 344.0)
+    .inner_size(MINI_HUD_WIDTH, MINI_HUD_HEIGHT)
     .resizable(false)
     .decorations(false)
     .transparent(true)

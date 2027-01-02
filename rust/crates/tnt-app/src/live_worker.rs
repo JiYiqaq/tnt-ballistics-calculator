@@ -5,6 +5,7 @@
 //! - `"adb"`: Read-only ADB native framebuffer grabber (zero touch injection, immune to overlays)
 //! - `"manual"`: User-selected virtual desktop rectangle (`F3`) via Win32 GDI capture
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tnt_ai::{estimate_power_bar_state, read_angle_dial_state};
 use tnt_automation::LiveAssistRecorder;
-use tnt_core::physics::{recommend_shots, sample_trajectory, solve_force_for_angle};
+use tnt_core::physics::{recommend_shots, sample_trajectory, solve_force_for_angle, ShotSolution};
 use tnt_core::profiles::get_rust_user_data_dir;
 use tnt_platform::adb_driver::AdbFrameGrabber;
 use tnt_platform::frame::RgbFrame;
@@ -24,7 +25,7 @@ use tnt_platform::window_tracker::{
 use tnt_vision::{
     analyze_rois, check_trajectory_obstruction, classify_game_scene,
     detect_active_turn_team_from_top_bar, detect_battle_info_rows, detect_inworld_hp_bars_both,
-    detect_settlement_or_popup, recommend_tiered_shots, scene_label,
+    detect_settlement_or_popup, median_f64, recommend_tiered_shots, scene_label,
     summarize_battle_info_alive_counts, AnalyzeRoisOptions, MinimapTerrainCache, RgbF32,
     SceneTracker, TemporalSmoother, MINIMAP_ROI, PASS_ROI, SCENE_BATTLE, SCENE_LOADING,
     SCENE_ROOM, TALL_MINIMAP_ROI, WIND_ROI,
@@ -34,6 +35,296 @@ use crate::state::{
     compute_effective_wind, encode_frame_to_jpeg_data_url, AppState, LiveAssistHandle,
     LiveAssistPayload, TierCardDto,
 };
+
+/// Smoothes bottom-left Angle Dial readings across frames so single-frame VFX flickers
+/// or transient occlusion never flip the weapon's reachable sector or `现角` readout.
+#[derive(Debug, Default)]
+pub(crate) struct DialSectorSmoother {
+    facing: Option<i32>,
+    angle_hist: VecDeque<f64>,
+    sector_hist: VecDeque<(f64, f64)>,
+    stable_angle: Option<f64>,
+    stable_sector: Option<(f64, f64)>,
+    angle_miss_streak: usize,
+    sector_miss_streak: usize,
+}
+
+impl DialSectorSmoother {
+    const MAX_SECTOR_HIST: usize = 5;
+    const MAX_ANGLE_HIST: usize = 3;
+    const SECTOR_HOLD_MISSES: usize = 4;
+    const ANGLE_HOLD_MISSES: usize = 3;
+
+    pub(crate) fn reset(&mut self) {
+        self.facing = None;
+        self.angle_hist.clear();
+        self.sector_hist.clear();
+        self.stable_angle = None;
+        self.stable_sector = None;
+        self.angle_miss_streak = 0;
+        self.sector_miss_streak = 0;
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        dial_facing: Option<i32>,
+        dial_angle: Option<f64>,
+        sector_min: Option<f64>,
+        sector_max: Option<f64>,
+    ) -> (Option<i32>, Option<f64>, Option<f64>, Option<f64>) {
+        if let Some(df) = dial_facing {
+            if self.facing.is_some_and(|prev| prev != df) {
+                self.angle_hist.clear();
+                self.sector_hist.clear();
+                self.stable_angle = None;
+                self.stable_sector = None;
+                self.angle_miss_streak = 0;
+                self.sector_miss_streak = 0;
+            }
+            self.facing = Some(df);
+        }
+
+        if let Some(ang) = dial_angle {
+            if self
+                .stable_angle
+                .is_some_and(|prev| (ang - prev).abs() >= 1.5)
+            {
+                // Player actively adjusted angle: follow immediately without lag.
+                self.angle_hist.clear();
+            }
+            if self.angle_hist.len() >= Self::MAX_ANGLE_HIST {
+                self.angle_hist.pop_front();
+            }
+            self.angle_hist.push_back(ang);
+            let vals: Vec<f64> = self.angle_hist.iter().copied().collect();
+            self.stable_angle = Some((median_f64(&vals) * 10.0).round() / 10.0);
+            self.angle_miss_streak = 0;
+        } else {
+            self.angle_miss_streak += 1;
+            if self.angle_miss_streak > Self::ANGLE_HOLD_MISSES {
+                self.angle_hist.clear();
+                self.stable_angle = None;
+                if dial_facing.is_none() {
+                    self.facing = None;
+                }
+            }
+        }
+
+        if let (Some(lo), Some(hi)) = (sector_min, sector_max) {
+            if hi - lo >= 6.0 {
+                if self.sector_hist.len() >= Self::MAX_SECTOR_HIST {
+                    self.sector_hist.pop_front();
+                }
+                self.sector_hist.push_back((lo, hi));
+                let los: Vec<f64> = self.sector_hist.iter().map(|s| s.0).collect();
+                let his: Vec<f64> = self.sector_hist.iter().map(|s| s.1).collect();
+                self.stable_sector = Some((
+                    (median_f64(&los) * 10.0).round() / 10.0,
+                    (median_f64(&his) * 10.0).round() / 10.0,
+                ));
+                self.sector_miss_streak = 0;
+            }
+        } else {
+            self.sector_miss_streak += 1;
+            if self.sector_miss_streak > Self::SECTOR_HOLD_MISSES {
+                self.sector_hist.clear();
+                self.stable_sector = None;
+            }
+        }
+
+        (
+            self.facing,
+            self.stable_angle,
+            self.stable_sector.map(|s| s.0),
+            self.stable_sector.map(|s| s.1),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TierSigItem {
+    tier_name: String,
+    angle_i: i32,
+    blocked: bool,
+    is_dig_fallback: bool,
+    out_of_sector: bool,
+}
+
+fn build_tier_sig(tiers: &[TierCardDto]) -> Vec<TierSigItem> {
+    tiers
+        .iter()
+        .map(|t| TierSigItem {
+            tier_name: t.tier_name.clone(),
+            angle_i: t.angle_deg.round() as i32,
+            blocked: t.blocked,
+            is_dig_fallback: t.is_dig_fallback,
+            out_of_sector: t.out_of_sector,
+        })
+        .collect()
+}
+
+fn max_tier_force_delta(a: &[TierCardDto], b: &[TierCardDto]) -> f64 {
+    if a.len() != b.len() {
+        return f64::INFINITY;
+    }
+    let mut max_d = 0.0f64;
+    for (ta, tb) in a.iter().zip(b.iter()) {
+        if ta.tier_name != tb.tier_name || ta.angle_deg.round() as i32 != tb.angle_deg.round() as i32
+        {
+            return f64::INFINITY;
+        }
+        max_d = max_d.max((ta.force - tb.force).abs());
+    }
+    max_d
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StabilizedLiveView {
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) facing: Option<i32>,
+    pub(crate) wind_dir: Option<i32>,
+    pub(crate) wind_mag: Option<f64>,
+    pub(crate) wind_eff: f64,
+    pub(crate) enemy_index: usize,
+    pub(crate) enemy_count: usize,
+    pub(crate) profile_key: String,
+    pub(crate) tiers: Vec<TierCardDto>,
+    pub(crate) strategies: Vec<ShotSolution>,
+    tier_sig: Vec<TierSigItem>,
+}
+
+/// Stabilizes live assist angle/force readouts for both main window and floating Mini HUD:
+/// - Freezes recommendations completely while charging (`power_fill >= 2.0`);
+/// - Absorbs sub-pixel dot wobble (`< 0.22` units) & tiny force shimmer (`< 0.35`);
+/// - Requires 3 consecutive agreeing frames before switching tier angle or blocked state;
+/// - Enforces a readable `0.65 s` minimum dwell between non-major updates;
+/// - Holds last locked target across brief `<= 2.2 s` explosion/camera occlusions in battle;
+/// - Commits with ZERO lag on real moves (`>= 0.42` units), wind change, facing flip, or target switch.
+#[derive(Debug, Default)]
+pub(crate) struct LiveDisplayStabilizer {
+    committed: Option<StabilizedLiveView>,
+    last_commit_s: f64,
+    last_valid_s: f64,
+    cand_sig: Option<Vec<TierSigItem>>,
+    cand_streak: usize,
+}
+
+pub(crate) struct StabilizerInput<'a> {
+    pub(crate) now_s: f64,
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) facing: Option<i32>,
+    pub(crate) wind_dir: Option<i32>,
+    pub(crate) wind_mag: Option<f64>,
+    pub(crate) wind_eff: f64,
+    pub(crate) enemy_index: usize,
+    pub(crate) enemy_count: usize,
+    pub(crate) profile_key: &'a str,
+    pub(crate) charging: bool,
+    pub(crate) tiers: Vec<TierCardDto>,
+    pub(crate) strategies: Vec<ShotSolution>,
+}
+
+impl LiveDisplayStabilizer {
+    pub(crate) const MIN_DWELL_S: f64 = 0.65;
+    pub(crate) const DEADBAND_UNITS: f64 = 0.22;
+    pub(crate) const MAJOR_MOVE_UNITS: f64 = 0.42;
+    pub(crate) const FORCE_DEADBAND: f64 = 0.35;
+    pub(crate) const TIER_DEBOUNCE_FRAMES: usize = 3;
+    pub(crate) const LOST_TARGET_HOLD_S: f64 = 2.2;
+
+    pub(crate) fn reset(&mut self) {
+        self.committed = None;
+        self.last_commit_s = 0.0;
+        self.last_valid_s = 0.0;
+        self.cand_sig = None;
+        self.cand_streak = 0;
+    }
+
+    /// Keep showing the last locked view across brief battle-animation occlusions (`<= 2.2 s`).
+    pub(crate) fn hold_if_recent(&mut self, now_s: f64) -> Option<&StabilizedLiveView> {
+        if self.committed.is_some() && (now_s - self.last_valid_s) <= Self::LOST_TARGET_HOLD_S {
+            self.committed.as_ref()
+        } else {
+            self.reset();
+            None
+        }
+    }
+
+    /// Update with a fresh live calculation and return `(display_view, charging_locked)`.
+    pub(crate) fn update(&mut self, input: StabilizerInput<'_>) -> (&StabilizedLiveView, bool) {
+        self.last_valid_s = input.now_s;
+        let new_sig = build_tier_sig(&input.tiers);
+
+        if let Some(ref cur) = self.committed {
+            let context_changed = cur.profile_key != input.profile_key
+                || cur.enemy_index != input.enemy_index
+                || cur.enemy_count != input.enemy_count
+                || cur.facing != input.facing
+                || (cur.wind_eff - input.wind_eff).abs() >= 0.05;
+
+            // 1. Mid-charge freeze: never jump angle or force while player is holding Fire/Space.
+            if input.charging && !context_changed {
+                return (self.committed.as_ref().unwrap(), true);
+            }
+
+            let d_dx = (input.dx - cur.dx).abs();
+            let d_dy = (input.dy - cur.dy).abs();
+            let major_change = context_changed
+                || d_dx >= Self::MAJOR_MOVE_UNITS
+                || d_dy >= Self::MAJOR_MOVE_UNITS
+                || cur.tiers.is_empty() != input.tiers.is_empty();
+
+            if !major_change {
+                if new_sig != cur.tier_sig {
+                    if self.cand_sig.as_ref() == Some(&new_sig) {
+                        self.cand_streak += 1;
+                    } else {
+                        self.cand_sig = Some(new_sig.clone());
+                        self.cand_streak = 1;
+                    }
+                    if self.cand_streak < Self::TIER_DEBOUNCE_FRAMES {
+                        return (self.committed.as_ref().unwrap(), false);
+                    }
+                } else {
+                    self.cand_sig = Some(new_sig.clone());
+                    self.cand_streak = Self::TIER_DEBOUNCE_FRAMES;
+                    // Micro-jitter deadband: ignore sub-pixel wobble & <0.35 force shimmer.
+                    if d_dx < Self::DEADBAND_UNITS
+                        && d_dy < Self::DEADBAND_UNITS
+                        && max_tier_force_delta(&cur.tiers, &input.tiers) < Self::FORCE_DEADBAND
+                    {
+                        return (self.committed.as_ref().unwrap(), false);
+                    }
+                }
+
+                if (input.now_s - self.last_commit_s) < Self::MIN_DWELL_S {
+                    return (self.committed.as_ref().unwrap(), false);
+                }
+            }
+        }
+
+        self.last_commit_s = input.now_s;
+        self.cand_sig = Some(new_sig.clone());
+        self.cand_streak = Self::TIER_DEBOUNCE_FRAMES;
+        self.committed = Some(StabilizedLiveView {
+            dx: input.dx,
+            dy: input.dy,
+            facing: input.facing,
+            wind_dir: input.wind_dir,
+            wind_mag: input.wind_mag,
+            wind_eff: input.wind_eff,
+            enemy_index: input.enemy_index,
+            enemy_count: input.enemy_count,
+            profile_key: input.profile_key.to_string(),
+            tiers: input.tiers,
+            strategies: input.strategies,
+            tier_sig: new_sig,
+        });
+        (self.committed.as_ref().unwrap(), input.charging)
+    }
+}
 
 fn crop_u8_to_f32(frame: &RgbFrame, roi: [f64; 4]) -> RgbF32 {
     let h = frame.height as usize;
@@ -164,6 +455,8 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
     let terrain_cache = MinimapTerrainCache::new(5, 2);
     let tall_terrain_cache = MinimapTerrainCache::new(5, 2);
     let mut smoother = TemporalSmoother::default();
+    let mut dial_smoother = DialSectorSmoother::default();
+    let mut display_stabilizer = LiveDisplayStabilizer::default();
     let mut scene_tracker = SceneTracker::default();
 
     let logs_root = get_rust_user_data_dir().join("battle_logs");
@@ -342,6 +635,8 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
         if just_exited {
             auto_locked_team = None;
             smoother.reset();
+            dial_smoother.reset();
+            display_stabilizer.reset();
             terrain_cache.reset();
             tall_terrain_cache.reset();
             if recorder.is_active() {
@@ -450,22 +745,30 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
                 }
             }
 
-            // Dial angle sector & power bar telemetry
+            // Dial angle sector & power bar telemetry (median-smoothed across frames)
             let dial = read_angle_dial_state(&frame);
-            if dial.confidence >= 0.30 {
-                det.dial_facing = dial.facing.as_deref().and_then(|f| match f {
+            let (raw_df, raw_da, raw_smin, raw_smax) = if dial.confidence >= 0.30 {
+                let df = dial.facing.as_deref().and_then(|f| match f {
                     "right" => Some(1),
                     "left" => Some(-1),
                     _ => None,
                 });
-                det.dial_angle_deg = dial.angle_deg;
-                det.dial_sector_min = dial.sector_min_deg;
-                det.dial_sector_max = dial.sector_max_deg;
-                det.dial_confidence = dial.confidence;
-            }
+                (df, dial.angle_deg, dial.sector_min_deg, dial.sector_max_deg)
+            } else {
+                (None, None, None, None)
+            };
+            let (st_dial_facing, st_dial_angle, st_sec_min, st_sec_max) =
+                dial_smoother.update(raw_df, raw_da, raw_smin, raw_smax);
+            det.dial_facing = st_dial_facing;
+            det.dial_angle_deg = st_dial_angle;
+            det.dial_sector_min = st_sec_min;
+            det.dial_sector_max = st_sec_max;
+            det.dial_confidence = dial.confidence;
+
             let (power_fill, power_mark) = estimate_power_bar_state(&frame);
             det.power_fill = power_fill;
             det.power_mark = power_mark;
+            let is_charging = power_fill >= 2.0;
 
             let det = smoother.update(det, params.units_per_screen);
             if recorder.is_active() && tick_idx.is_multiple_of(3) {
@@ -478,79 +781,164 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
                 det.facing,
                 &cfg.wind_mode,
             );
-            let turn_warn = matches!((det.facing, det.dial_facing), (Some(f), Some(df)) if f != 0 && df != 0 && f != df);
 
-            payload.self_team = effective_team;
+            payload.self_team = effective_team.clone();
             payload.team_auto_locked = team_locked_flag;
             payload.enemy_index = det.enemy_index;
             payload.enemy_count = det.enemy_count;
-            payload.dx = det.dx;
-            payload.dy = det.dy;
-            payload.facing = det.facing;
-            payload.dial_facing = det.dial_facing;
-            payload.turn_around_warning = turn_warn;
-            payload.wind_dir = det.wind_dir;
-            payload.wind_mag = det.wind_mag;
-            payload.wind_eff = wind_eff;
-            payload.wind_conf = det.wind_conf;
             payload.pass_visible = det.pass_visible;
+            payload.dial_facing = det.dial_facing;
             payload.dial_angle_deg = det.dial_angle_deg;
             payload.dial_sector_min = det.dial_sector_min;
             payload.dial_sector_max = det.dial_sector_max;
             payload.power_fill = det.power_fill;
             payload.power_mark = det.power_mark;
+            payload.wind_conf = det.wind_conf;
             payload.inworld_fusion_source = det.inworld_fusion_source.clone();
             payload.terrain_source = det.terrain_source.clone();
 
-            if let (Some(dx), Some(dy)) = (det.dx, det.dy) {
-                if dx > 0.05 {
-                    let tiers = recommend_tiered_shots(
-                        dx,
-                        dy,
-                        wind_eff,
-                        cfg.angle_min,
-                        cfg.angle_max,
-                        &params,
-                        Some(&det),
-                        det.dial_sector_min,
-                        det.dial_sector_max,
-                    );
-                    payload.tiers = tiers
-                        .iter()
-                        .map(|t| {
-                            let pts = sample_trajectory(&t.solution, dx, dy, wind_eff, &params, 56);
-                            TierCardDto::from_tier(t, pts)
-                        })
-                        .collect();
-                    payload.strategies = recommend_shots(
-                        dx,
-                        dy,
-                        wind_eff,
-                        cfg.angle_min,
-                        cfg.angle_max,
-                        &params,
-                        det.dial_angle_deg,
-                    );
-                    if let Some(d_ang) = det.dial_angle_deg.filter(|a| (1.0..=89.0).contains(a)) {
-                        if let Some(sol) = solve_force_for_angle(
+            let profile_key = format!(
+                "{}|{}|{:.0}|{:.0}|{}",
+                cfg.active_profile, cfg.wind_mode, cfg.angle_min, cfg.angle_max, effective_team
+            );
+
+            // Only apply live dial sector constraint when dial facing matches target direction.
+            let dial_faces_target = matches!(
+                (det.facing, det.dial_facing),
+                (Some(f), Some(df)) if (f == -1 || f == 1) && f == df
+            );
+            let (active_sec_min, active_sec_max) = if dial_faces_target {
+                (det.dial_sector_min, det.dial_sector_max)
+            } else {
+                (None, None)
+            };
+
+            let stabilized_opt: Option<(StabilizedLiveView, bool)> =
+                if let (Some(dx), Some(dy)) = (det.dx, det.dy) {
+                    if dx > 0.05 {
+                        let tiers = recommend_tiered_shots(
                             dx,
                             dy,
                             wind_eff,
-                            d_ang,
+                            cfg.angle_min,
+                            cfg.angle_max,
+                            &params,
+                            Some(&det),
+                            active_sec_min,
+                            active_sec_max,
+                        );
+                        let tier_dtos: Vec<TierCardDto> = tiers
+                            .iter()
+                            .map(|t| {
+                                let pts =
+                                    sample_trajectory(&t.solution, dx, dy, wind_eff, &params, 56);
+                                TierCardDto::from_tier(t, pts)
+                            })
+                            .collect();
+                        let strategies = recommend_shots(
+                            dx,
+                            dy,
+                            wind_eff,
+                            cfg.angle_min,
+                            cfg.angle_max,
+                            &params,
+                            if dial_faces_target {
+                                det.dial_angle_deg
+                            } else {
+                                None
+                            },
+                        );
+                        let (view, ch_locked) = display_stabilizer.update(StabilizerInput {
+                            now_s,
+                            dx,
+                            dy,
+                            facing: det.facing,
+                            wind_dir: det.wind_dir,
+                            wind_mag: det.wind_mag,
+                            wind_eff,
+                            enemy_index: det.enemy_index,
+                            enemy_count: det.enemy_count,
+                            profile_key: &profile_key,
+                            charging: is_charging,
+                            tiers: tier_dtos,
+                            strategies,
+                        });
+                        Some((view.clone(), ch_locked))
+                    } else {
+                        display_stabilizer
+                            .hold_if_recent(now_s)
+                            .map(|v| (v.clone(), is_charging))
+                    }
+                } else {
+                    display_stabilizer
+                        .hold_if_recent(now_s)
+                        .map(|v| (v.clone(), is_charging))
+                };
+
+            if let Some((view, charging_locked)) = stabilized_opt {
+                let turn_warn = matches!(
+                    (view.facing, det.dial_facing),
+                    (Some(f), Some(df)) if f != 0 && df != 0 && f != df
+                );
+                payload.dx = Some(view.dx);
+                payload.dy = Some(view.dy);
+                payload.facing = view.facing;
+                payload.turn_around_warning = turn_warn;
+                payload.wind_dir = view.wind_dir;
+                payload.wind_mag = view.wind_mag;
+                payload.wind_eff = view.wind_eff;
+                payload.enemy_index = view.enemy_index;
+                payload.enemy_count = view.enemy_count;
+                payload.tiers = view.tiers;
+                payload.strategies = view.strategies;
+                payload.charging_locked = charging_locked;
+
+                // Compute live dial force strictly when facing enemy, using stabilized dx/dy/wind
+                // so the `现XX°→YY.Y` pill stays rock-steady without 0.1-force shimmer.
+                let view_dial_faces_target = matches!(
+                    (view.facing, det.dial_facing),
+                    (Some(f), Some(df)) if (f == -1 || f == 1) && f == df
+                );
+                if view_dial_faces_target {
+                    if let Some(d_ang) = det.dial_angle_deg.filter(|a| (1.0..=89.0).contains(a)) {
+                        let d_ang_int = d_ang.round();
+                        if let Some(sol) = solve_force_for_angle(
+                            view.dx,
+                            view.dy,
+                            view.wind_eff,
+                            d_ang_int,
                             &params,
                             100.0,
                             true,
                             Some("现角"),
                         ) {
                             let obs = check_trajectory_obstruction(
-                                &det, &sol, dx, dy, wind_eff, &params, 120, 0, None,
+                                &det,
+                                &sol,
+                                view.dx,
+                                view.dy,
+                                view.wind_eff,
+                                &params,
+                                120,
+                                0,
+                                None,
                             );
                             payload.live_dial_force = Some((sol.force * 10.0).round() / 10.0);
                             payload.live_dial_blocked = obs.blocked;
                         }
                     }
                 }
+            } else {
+                payload.dx = det.dx;
+                payload.dy = det.dy;
+                payload.facing = det.facing;
+                payload.wind_dir = det.wind_dir;
+                payload.wind_mag = det.wind_mag;
+                payload.wind_eff = wind_eff;
             }
+        } else {
+            dial_smoother.reset();
+            display_stabilizer.reset();
         }
 
         // Encode crisp minimap preview every 2nd tick (keeps IPC tiny & smooth)
@@ -579,5 +967,161 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
     }
     if recorder.is_active() {
         recorder.end_match("worker_stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tier(name: &str, ang: f64, force: f64, blocked: bool) -> TierCardDto {
+        TierCardDto {
+            tier_name: name.to_string(),
+            angle_deg: ang,
+            force,
+            flight_time: 4.0,
+            apex_y: 5.0,
+            wind_drift_per_05: 0.1,
+            force_sensitivity: 0.2,
+            blocked,
+            ceiling_blocked: false,
+            out_of_bounds: false,
+            out_of_sector: false,
+            is_dig_fallback: false,
+            solid_distance_units: if blocked { 0.8 } else { 0.0 },
+            hit_progress: if blocked { 0.4 } else { 1.0 },
+            badge_text: if blocked { "挡0.8" } else { "✓通" }.to_string(),
+            badge_kind: if blocked { "blocked" } else { "clear" }.to_string(),
+            points: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn live_display_stabilizer_blocks_jitter_freezes_charge_and_snaps_on_real_change() {
+        let mut stab = LiveDisplayStabilizer::default();
+
+        // 1. Initial lock commits immediately
+        let (v0, ch0) = stab.update(StabilizerInput {
+            now_s: 1.0,
+            dx: 11.53,
+            dy: 2.99,
+            facing: Some(-1),
+            wind_dir: Some(-1),
+            wind_mag: Some(3.7),
+            wind_eff: 3.7,
+            enemy_index: 0,
+            enemy_count: 1,
+            profile_key: "std|auto|10|85|blue",
+            charging: false,
+            tiers: vec![mk_tier("高抛", 80.0, 94.4, false)],
+            strategies: Vec::new(),
+        });
+        assert!(!ch0);
+        assert_eq!(v0.tiers[0].angle_deg, 80.0);
+        assert_eq!(v0.tiers[0].force, 94.4);
+
+        // 2. Sub-pixel wobble + 1-2 frame angle/blocked flicker must NOT disturb displayed angle/force
+        for (idx, t) in [(1, 1.18), (2, 1.36)] {
+            let (v, _) = stab.update(StabilizerInput {
+                now_s: t,
+                dx: 11.55,
+                dy: 3.01,
+                facing: Some(-1),
+                wind_dir: Some(-1),
+                wind_mag: Some(3.7),
+                wind_eff: 3.7,
+                enemy_index: 0,
+                enemy_count: 1,
+                profile_key: "std|auto|10|85|blue",
+                charging: false,
+                tiers: vec![mk_tier("高抛", 79.0, 91.2, idx == 1)],
+                strategies: Vec::new(),
+            });
+            assert_eq!(v.tiers[0].angle_deg, 80.0, "flicker frame {idx} should be blocked");
+            assert_eq!(v.tiers[0].force, 94.4);
+        }
+
+        // 3. Tiny force shimmer (<0.35) inside deadband stays rock steady even after dwell elapsed
+        let (v_shimmer, _) = stab.update(StabilizerInput {
+            now_s: 2.5,
+            dx: 11.58,
+            dy: 3.02,
+            facing: Some(-1),
+            wind_dir: Some(-1),
+            wind_mag: Some(3.7),
+            wind_eff: 3.7,
+            enemy_index: 0,
+            enemy_count: 1,
+            profile_key: "std|auto|10|85|blue",
+            charging: false,
+            tiers: vec![mk_tier("高抛", 80.0, 94.6, false)],
+            strategies: Vec::new(),
+        });
+        assert_eq!(v_shimmer.tiers[0].force, 94.4);
+
+        // 4. Charging freeze holds displayed values even if dx/tiers glitch mid-charge
+        let (v_chg, locked) = stab.update(StabilizerInput {
+            now_s: 2.7,
+            dx: 12.60,
+            dy: 3.80,
+            facing: Some(-1),
+            wind_dir: Some(-1),
+            wind_mag: Some(3.7),
+            wind_eff: 3.7,
+            enemy_index: 0,
+            enemy_count: 1,
+            profile_key: "std|auto|10|85|blue",
+            charging: true,
+            tiers: vec![mk_tier("高抛", 75.0, 88.0, true)],
+            strategies: Vec::new(),
+        });
+        assert!(locked);
+        assert_eq!(v_chg.tiers[0].angle_deg, 80.0);
+        assert_eq!(v_chg.tiers[0].force, 94.4);
+
+        // 5. Brief target loss (explosion occlusion <= 2.2s) keeps last locked values
+        assert!(stab.hold_if_recent(3.5).is_some());
+        assert_eq!(stab.hold_if_recent(3.5).unwrap().tiers[0].angle_deg, 80.0);
+
+        // 6. Real wind change commits immediately with zero lag
+        let (v_wind, _) = stab.update(StabilizerInput {
+            now_s: 3.6,
+            dx: 11.53,
+            dy: 2.99,
+            facing: Some(-1),
+            wind_dir: Some(-1),
+            wind_mag: Some(5.2),
+            wind_eff: 5.2,
+            enemy_index: 0,
+            enemy_count: 1,
+            profile_key: "std|auto|10|85|blue",
+            charging: false,
+            tiers: vec![mk_tier("高抛", 82.0, 95.1, false)],
+            strategies: Vec::new(),
+        });
+        assert_eq!(v_wind.tiers[0].angle_deg, 82.0);
+        assert_eq!(v_wind.tiers[0].force, 95.1);
+
+        // 7. Sustained target loss (> 2.2s) clears cleanly
+        assert!(stab.hold_if_recent(6.5).is_none());
+    }
+
+    #[test]
+    fn dial_sector_smoother_holds_transient_drops_and_tracks_real_aim() {
+        let mut ds = DialSectorSmoother::default();
+        let (f1, a1, lo1, hi1) = ds.update(Some(1), Some(65.0), Some(40.0), Some(70.0));
+        assert_eq!((f1, a1, lo1, hi1), (Some(1), Some(65.0), Some(40.0), Some(70.0)));
+
+        // Single-frame occlusion must keep smoothed sector intact
+        let (f2, a2, lo2, hi2) = ds.update(None, None, None, None);
+        assert_eq!((f2, a2, lo2, hi2), (Some(1), Some(65.0), Some(40.0), Some(70.0)));
+
+        // Active user angle adjustment (>= 1.5 deg) follows immediately
+        let (_, a3, _, _) = ds.update(Some(1), Some(72.0), Some(40.0), Some(70.0));
+        assert_eq!(a3, Some(72.0));
+
+        // Facing flip clears stale sector history immediately
+        let (f4, a4, lo4, hi4) = ds.update(Some(-1), Some(30.0), Some(15.0), Some(45.0));
+        assert_eq!((f4, a4, lo4, hi4), (Some(-1), Some(30.0), Some(15.0), Some(45.0)));
     }
 }

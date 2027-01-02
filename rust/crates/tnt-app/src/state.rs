@@ -54,11 +54,11 @@ impl TierCardDto {
             ("✓通".to_string(), "clear".to_string())
         } else if rec.is_dig_fallback {
             (
-                format!("★易穿 {:.1}", obs.solid_distance_units),
+                format!("★穿{:.1}", obs.solid_distance_units),
                 "dig".to_string(),
             )
         } else if obs.ceiling_blocked {
-            ("顶棚挡".to_string(), "blocked".to_string())
+            ("顶挡".to_string(), "blocked".to_string())
         } else {
             (
                 format!("挡{:.1}", obs.solid_distance_units),
@@ -118,6 +118,7 @@ pub struct LiveAssistPayload {
     pub live_dial_blocked: bool,
     pub power_fill: f64,
     pub power_mark: Option<f64>,
+    pub charging_locked: bool,
     pub inworld_fusion_source: String,
     pub terrain_source: String,
     pub frame_ms: f64,

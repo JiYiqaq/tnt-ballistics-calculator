@@ -614,8 +614,14 @@
       state.liveDialAngle = p.dial_angle_deg;
       dialBar.style.display = "flex";
       dialBar.classList.toggle("blocked", !!p.live_dial_blocked);
+      const lockPrefix = p.charging_locked ? "⚡蓄力锁定 · " : "";
       $("lbl-live-dial-text").textContent =
-        `当前角盘 ${Math.round(p.dial_angle_deg)}° → 实算力度 ${p.live_dial_force.toFixed(1)} · ${p.live_dial_blocked ? "路径有障碍" : "路径畅通"}`;
+        `${lockPrefix}当前角盘 ${Math.round(p.dial_angle_deg)}° → 实算力度 ${p.live_dial_force.toFixed(1)} · ${p.live_dial_blocked ? "路径有障碍" : "路径畅通"}`;
+    } else if (p.charging_locked) {
+      state.liveDialAngle = null;
+      dialBar.style.display = "flex";
+      dialBar.classList.remove("blocked");
+      $("lbl-live-dial-text").textContent = "⚡ 蓄力中 · 已锁定当前角度与力度推荐";
     } else {
       state.liveDialAngle = null;
       dialBar.style.display = "none";
