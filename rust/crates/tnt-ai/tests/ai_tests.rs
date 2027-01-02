@@ -475,6 +475,7 @@ fn battle_learning_memory_store_and_flight_escape() {
         map_fingerprint: fp.clone(),
         flight_expected_norm: None,
         enemy_hp_source: "top_hud".to_string(),
+        ..Default::default()
     };
     let ev = evaluate_previous_shot(&snap, &hud_frame, &det, "blue", &mut mm, None);
     assert_eq!(ev.outcome, "indestructible_detected");
@@ -1453,5 +1454,556 @@ fn v3_3_0_dual_scale_flight_planner_avoids_near_main_screen_wall() {
         "must reject <=66° wall-slam arcs and pick clear >=72° arc over near wall, got {}° ({})",
         fp.target_angle_deg,
         fp.reason
+    );
+}
+
+#[test]
+fn v3_4_0_pit_drop_vs_damage_boost_crater_learning_indestructible_and_void_survival() {
+    use tnt_ai::{
+        assess_self_void_danger, evaluate_tactical_attack_decision,
+        is_floor_indestructible_at_norm, plan_flight_escape_with_world, plan_world_slope_walk,
+        BattleMemoryStore, FlightTakeoffMode, MatchMemory, PitDropTier, SelfVoidDanger,
+        WeaponCraterProfile, WorldWalkInput,
+    };
+    use tnt_vision::{TerrainFoundationAnalysis, WorldSurfacePoint, WorldSurfaceProfile};
+
+    let params = PhysicsParams::default();
+
+    // === A. Tactical Attack Decision Matrix: 增伤 vs +2 挖坑 ===
+    let thin_void = TerrainFoundationAnalysis {
+        floor_thickness_u: 1.05,
+        true_void_to_bottom: true,
+        has_lower_shelf: false,
+        grounded_to_bottom: false,
+        void_drop_u: 4.8,
+        cliff_edge_dist_u: 2.5,
+        cliff_side: 0,
+        in_narrow_shaft: false,
+        under_solid_ratio: 0.78,
+    };
+    let med_void = TerrainFoundationAnalysis {
+        floor_thickness_u: 1.75,
+        ..thin_void.clone()
+    };
+    let cliff_void = TerrainFoundationAnalysis {
+        floor_thickness_u: 2.15,
+        cliff_edge_dist_u: 0.50,
+        cliff_side: 1,
+        ..thin_void.clone()
+    };
+    let lower_shelf = TerrainFoundationAnalysis {
+        floor_thickness_u: 1.05,
+        true_void_to_bottom: false,
+        has_lower_shelf: true,
+        grounded_to_bottom: false,
+        void_drop_u: 1.8,
+        cliff_edge_dist_u: 3.0,
+        cliff_side: 0,
+        in_narrow_shaft: false,
+        under_solid_ratio: 0.80,
+    };
+    let grounded = TerrainFoundationAnalysis {
+        floor_thickness_u: 5.5,
+        true_void_to_bottom: false,
+        has_lower_shelf: false,
+        grounded_to_bottom: true,
+        void_drop_u: 0.0,
+        cliff_edge_dist_u: 4.0,
+        cliff_side: 0,
+        in_narrow_shaft: false,
+        under_solid_ratio: 0.95,
+    };
+
+    let balanced = WeaponCraterProfile::resolve_for_mode("balanced", &WeaponCraterProfile::default());
+    let light_dps = WeaponCraterProfile::resolve_for_mode("light_dps", &WeaponCraterProfile::default());
+
+    // A1. Thin void floor + balanced weapon + healthy enemy -> 1-turn instant drop-kill (+2+增伤) + high-lob drill
+    let dec_thin = evaluate_tactical_attack_decision(
+        Some(&thin_void),
+        false,
+        &balanced,
+        Some(0.85),
+        8.0,
+        68,
+        false,
+        0.0,
+        0.9,
+        false,
+    );
+    assert_eq!(dec_thin.pit_tier, PitDropTier::InstantKill1Turn);
+    assert_eq!(dec_thin.prop_queue[0], "extra_shots");
+    assert_eq!(dec_thin.prop_queue[1], "damage_boost");
+    assert!(dec_thin.prefer_high_lob_drill && dec_thin.is_pit_drop_attempt);
+
+    // A2. Medium-thin void floor + balanced weapon -> 1-turn instant drop-kill (+2+2)
+    let dec_med = evaluate_tactical_attack_decision(
+        Some(&med_void),
+        false,
+        &balanced,
+        Some(0.85),
+        8.0,
+        70,
+        false,
+        0.0,
+        0.9,
+        false,
+    );
+    assert_eq!(dec_med.pit_tier, PitDropTier::InstantKill1Turn);
+    assert_eq!(dec_med.prop_queue[0], "extra_shots");
+    assert_eq!(dec_med.prop_queue[1], "extra_shots");
+
+    // A3. Void cliff edge -> +2+×3 wide shave drop-kill
+    let dec_cliff = evaluate_tactical_attack_decision(
+        Some(&cliff_void),
+        false,
+        &balanced,
+        Some(0.90),
+        7.0,
+        68,
+        false,
+        0.0,
+        0.9,
+        false,
+    );
+    assert_eq!(dec_cliff.pit_tier, PitDropTier::InstantKill1Turn);
+    assert_eq!(dec_cliff.prop_queue[0], "extra_shots");
+    assert_eq!(dec_cliff.prop_queue[1], "trident");
+
+    // A4. Same thin void floor + shallow light_dps weapon (can't dig through!) -> 双增伤!
+    let dec_light = evaluate_tactical_attack_decision(
+        Some(&thin_void),
+        false,
+        &light_dps,
+        Some(0.90),
+        8.0,
+        68,
+        false,
+        0.0,
+        0.9,
+        false,
+    );
+    assert_eq!(dec_light.pit_tier, PitDropTier::NotFeasible);
+    assert_eq!(dec_light.prop_queue, vec!["damage_boost", "damage_boost"]);
+
+    // A5. Indestructible enemy floor -> NEVER waste +2 digging; force 双增伤!
+    let dec_indestr = evaluate_tactical_attack_decision(
+        Some(&thin_void),
+        true,
+        &balanced,
+        Some(0.95),
+        8.0,
+        68,
+        false,
+        0.0,
+        0.9,
+        false,
+    );
+    assert_eq!(dec_indestr.pit_tier, PitDropTier::NotFeasible);
+    assert_eq!(dec_indestr.prop_queue, vec!["damage_boost", "damage_boost"]);
+
+    // A6. Low-HP enemy (<=30%) on thin void floor -> direct 双增伤 kill is safer!
+    let dec_lowhp = evaluate_tactical_attack_decision(
+        Some(&thin_void),
+        false,
+        &balanced,
+        Some(0.24),
+        8.0,
+        68,
+        false,
+        0.0,
+        0.9,
+        false,
+    );
+    assert_eq!(dec_lowhp.pit_tier, PitDropTier::NotFeasible);
+    assert_eq!(dec_lowhp.prop_queue, vec!["damage_boost", "damage_boost"]);
+
+    // A7. Lower catch shelf or grounded earth -> 双增伤!
+    let dec_shelf = evaluate_tactical_attack_decision(
+        Some(&lower_shelf),
+        false,
+        &balanced,
+        Some(0.90),
+        8.0,
+        68,
+        false,
+        0.0,
+        0.9,
+        false,
+    );
+    assert_eq!(dec_shelf.pit_tier, PitDropTier::NotFeasible);
+    assert_eq!(dec_shelf.prop_queue, vec!["damage_boost", "damage_boost"]);
+
+    let dec_ground = evaluate_tactical_attack_decision(
+        Some(&grounded),
+        false,
+        &balanced,
+        Some(0.90),
+        8.0,
+        68,
+        false,
+        0.0,
+        0.9,
+        false,
+    );
+    assert_eq!(dec_ground.pit_tier, PitDropTier::NotFeasible);
+    assert_eq!(dec_ground.prop_queue, vec!["damage_boost", "damage_boost"]);
+
+    // === B. High-Lob Vertical Drill Angle Preference in `plan_ballistic_turn` ===
+    let wide_dial = AngleDialState {
+        facing: Some("right".to_string()),
+        angle_deg: Some(50.0),
+        sector_min_deg: Some(38.0),
+        sector_max_deg: Some(78.0),
+        confidence: 1.0,
+    };
+    let p_normal = plan_ballistic_turn(
+        8.0,
+        0.0,
+        0.0,
+        &wide_dial,
+        &params,
+        &PlanOptions {
+            facing_sign: Some(1),
+            prefer_high_lob_drill: false,
+            ..Default::default()
+        },
+    )
+    .expect("normal plan");
+    let p_drill = plan_ballistic_turn(
+        8.0,
+        0.0,
+        0.0,
+        &wide_dial,
+        &params,
+        &PlanOptions {
+            facing_sign: Some(1),
+            prefer_high_lob_drill: true,
+            ..Default::default()
+        },
+    )
+    .expect("pit-drill plan");
+    assert!(
+        p_drill.target_angle_deg >= 65 && p_drill.target_angle_deg > p_normal.target_angle_deg,
+        "pit-drop mode must bias toward steeper vertical drill angle! normal={}°, drill={}°",
+        p_normal.target_angle_deg,
+        p_drill.target_angle_deg
+    );
+
+    // === C. Online Weapon Crater Learning, Fast Swap Adaptation & Indestructible-Floor Detection ===
+    let mut prof = WeaponCraterProfile::default();
+    // Observe 3 heavy-dig shots (5 shells carving 3.3u deep x 2.1u wide)
+    for _ in 0..3 {
+        prof.observe_crater(3.30, 2.10, 5);
+    }
+    assert!(
+        prof.depth_per_shell_u >= 0.95 && prof.shape_tag() == "深大坑重挖",
+        "heavy dig weapon should learn deep crater profile: {prof:?}"
+    );
+    // User swaps to a shallow light_dps weapon (5 shells carving only 0.72u deep) -> fast adaptation on 2nd shot!
+    prof.observe_crater(0.72, 0.70, 5);
+    prof.observe_crater(0.72, 0.70, 5);
+    assert!(
+        prof.depth_per_shell_u < 0.55,
+        "fast weapon-swap recalibration must quickly lower crater depth: {prof:?}"
+    );
+
+    // Online crater measurement + indestructible-floor detection via `evaluate_previous_shot`
+    let tmp_store_path = std::env::temp_dir().join(format!(
+        "tnt_v340_mem_{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_store_path);
+    let store = BattleMemoryStore::new(Some(tmp_store_path.clone()));
+
+    // Build a thin bridge minimap mask (x=60..240, y=96..114)
+    let mut m_before = Mask2D::zeros(180, 300);
+    for x in 60..=240 {
+        for y in 96..=114 {
+            m_before.set(y, x, true);
+        }
+    }
+    // Case C1: Enemy hit AND real crater carved at enemy x=210, y=96..112 (14x18 px carved!)
+    let mut m_carved = m_before.clone();
+    for x in 202..=218 {
+        for y in 96..=111 {
+            m_carved.set(y, x, false);
+        }
+    }
+    let det_carved = FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([60.0, 30.0, 204.0, 111.0]),
+        box_width: Some(144.0),
+        box_height: Some(81.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        terrain_mask: Some(m_carved),
+        terrain_scale: 1.0,
+        ..Default::default()
+    };
+    let mut f_hp_after = blank_frame(1280, 720, [20, 30, 42]);
+    draw_top_hud_hp(&mut f_hp_after, 0.90, 0.55);
+
+    let e_nx = (210.0 - 10.0) / 280.0;
+    let e_ny = (92.0 - 10.0) / 160.0;
+    let snap_carved = ShotOutcomeSnapshot {
+        turn_idx: 1,
+        angle_deg: 72.0,
+        force: 64.0,
+        facing_sign: 1,
+        dx: 8.0,
+        dy: 0.0,
+        wind_eff: 0.0,
+        enemy_hp_before: Some(0.95),
+        enemy_xy_norm: Some((e_nx, e_ny)),
+        was_pit_drop_shot: true,
+        shells_fired: 5,
+        enemy_floor_solid_before: Some(0.85),
+        units_per_screen: 12.0,
+        pre_terrain_mask: Some(m_before.clone()),
+        pre_minimap_bounds: Some((10, 10, 290, 170)),
+        pre_terrain_scale: 1.0,
+        ..Default::default()
+    };
+    let mut mmem = MatchMemory::default();
+    let res_carved = evaluate_previous_shot(
+        &snap_carved,
+        &f_hp_after,
+        &det_carved,
+        "blue",
+        &mut mmem,
+        Some(&store),
+    );
+    assert_eq!(res_carved.outcome, "hit");
+    assert!(
+        store.get_weapon_crater_profile().observations >= 1,
+        "real crater diff must update BattleMemoryStore weapon_crater!"
+    );
+    // Verify persistence roundtrip to disk
+    let store_reloaded = BattleMemoryStore::new(Some(tmp_store_path.clone()));
+    assert_eq!(
+        store_reloaded.get_weapon_crater_profile().observations,
+        store.get_weapon_crater_profile().observations
+    );
+
+    // Case C2: Pit-drop shot HIT enemy (hp dropped!) yet terrain under enemy is 100% INTACT (indestructible bridge!)
+    let det_intact = FrameDetection {
+        terrain_mask: Some(m_before.clone()),
+        ..det_carved.clone()
+    };
+    let res_indestr = evaluate_previous_shot(
+        &snap_carved,
+        &f_hp_after,
+        &det_intact,
+        "blue",
+        &mut mmem,
+        Some(&store),
+    );
+    assert!(
+        res_indestr.new_zone.is_some(),
+        "zero terrain erosion after 5-shell pit-drop hit MUST mark IndestructibleZone! res={res_indestr:?}"
+    );
+    assert!(
+        is_floor_indestructible_at_norm(Some((e_nx, e_ny)), &mmem.indestructible_zones),
+        "newly marked indestructible floor must be recognized on next turn"
+    );
+    let _ = std::fs::remove_file(&tmp_store_path);
+
+    // === D. Self Void-Fall Survival: Walk Evacuation & Flight Thick-Pad Selection ===
+    // Minimap: x=50..135 is a razor-thin floating crust (y=102..111, ~0.75u thick over open void!);
+    // x=136..270 is thick grounded earth straight down to y=170!
+    // Self starts at x=122 (on the razor-thin void crust!), enemy at x=220.
+    let mut m_surv = Mask2D::zeros(180, 300);
+    for x in 50..=135 {
+        for y in 102..=111 {
+            m_surv.set(y, x, true);
+        }
+    }
+    for x in 136..=270 {
+        for y in 102..=170 {
+            m_surv.set(y, x, true);
+        }
+    }
+    let det_surv = FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([50.0, 30.0, 194.0, 111.0]),
+        box_width: Some(144.0),
+        box_height: Some(81.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        terrain_mask: Some(m_surv.clone()),
+        terrain_scale: 1.0,
+        self_dot: Some(DotCandidate {
+            x: 122.0,
+            y: 99.0,
+            score: 12.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: Some(DotCandidate {
+            x: 220.0,
+            y: 99.0,
+            score: 12.0,
+            ring_ratio: 1.0,
+        }),
+        dx: Some(8.2),
+        dy: Some(0.0),
+        facing: Some(1),
+        ..Default::default()
+    };
+
+    let sf_cur = tnt_vision::analyze_terrain_foundation(&det_surv, (122.0, 99.0), 12.0);
+    let (danger_cur, _) = assess_self_void_danger(&det_surv, sf_cur.as_ref(), &[], Some(4.0), Some(0.08));
+    assert_eq!(danger_cur, SelfVoidDanger::Critical, "razor-thin void crust must trigger Critical self danger");
+
+    // Build flat main-screen surface profile: left half thin (4px), right half (+0.08..+0.25) thick (20px)
+    let mut surv_pts = Vec::new();
+    for gx in 80..=304usize {
+        let srx = 0.03 + (gx as f64 / 384.0) * 0.94;
+        let dx_n = srx - 0.50;
+        let thick_px = if dx_n >= 0.11 { 20.0 } else { 4.0 };
+        surv_pts.push(WorldSurfacePoint {
+            grid_x: gx,
+            surface_y: 100.0,
+            screen_rx: srx,
+            screen_ry: 0.65,
+            dx_screen_norm: dx_n,
+            dy_screen_norm: 0.0,
+            slope_deg_right: 0.0,
+            ground_thickness_px: thick_px,
+            cliff_margin_norm: (srx - 0.22).min(0.78 - srx).max(0.0),
+            is_hud_occluded: false,
+        });
+    }
+    let prof_surv = WorldSurfaceProfile {
+        foot_grid_x: 192,
+        foot_surface_y: 100.0,
+        foot_screen_rx: 0.50,
+        foot_screen_ry: 0.65,
+        foot_slope_deg_right: 0.0,
+        left_min_rx: 0.22,
+        right_max_rx: 0.78,
+        points: surv_pts,
+    };
+    let dial_ok = AngleDialState {
+        facing: Some("right".to_string()),
+        angle_deg: Some(60.0),
+        sector_min_deg: Some(45.0),
+        sector_max_deg: Some(75.0),
+        confidence: 1.0,
+    };
+    let opts_surv = PlanOptions {
+        det: Some(&det_surv),
+        facing_sign: Some(1),
+        known_weapon_span_deg: Some(30.0),
+        ..Default::default()
+    };
+    let cur_clean = plan_ballistic_turn(8.2, 0.0, 0.0, &dial_ok, &params, &opts_surv);
+    assert!(cur_clean.is_some(), "current attack IS completely unobstructed!");
+
+    // Even though current attack is unobstructed, Critical void danger MUST make walk planner evacuate RIGHT onto thick earth!
+    let w_escape = plan_world_slope_walk(&WorldWalkInput {
+        profile: &prof_surv,
+        det: &det_surv,
+        dial: &dial_ok,
+        cur_plan: cur_clean.as_ref(),
+        dx: 8.2,
+        dy: 0.0,
+        wind_eff: 0.0,
+        req_facing_sign: 1,
+        cur_stamina: 1.0,
+        ult_ready: false,
+        ult_pierces_terrain: false,
+        stamina_per_norm_x: 6.0,
+        observed_weapon_span_deg: Some(30.0),
+        params: &params,
+        opts: &opts_surv,
+    })
+    .expect("Critical void danger MUST evacuate thin crust even when attack is unobstructed!");
+    assert_eq!(w_escape.walk_dir, "right", "must walk right onto thick grounded refuge!");
+    assert!(
+        w_escape.reason.contains("被坑"),
+        "walk reason should highlight void evacuation: {}",
+        w_escape.reason
+    );
+
+    // D2. Flight escape pad selection: self stuck in thin void center (x=150);
+    // LEFT side (x=40..120) is a razor-thin void trap (0.75u thick), RIGHT side (x=185..270) is thick grounded earth!
+    let mut m_fly_pad = Mask2D::zeros(180, 300);
+    // Left razor-thin trap
+    for x in 40..=120 {
+        for y in 118..=127 {
+            m_fly_pad.set(y, x, true);
+        }
+    }
+    // Center island where self stands
+    for x in 140..=160 {
+        for y in 118..=127 {
+            m_fly_pad.set(y, x, true);
+        }
+    }
+    // Right thick grounded safe fortress
+    for x in 185..=270 {
+        for y in 118..=170 {
+            m_fly_pad.set(y, x, true);
+        }
+    }
+    let det_fly_pad = FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([80.0, 30.0, 224.0, 111.0]),
+        box_width: Some(144.0),
+        box_height: Some(81.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        terrain_mask: Some(m_fly_pad),
+        terrain_scale: 1.0,
+        self_dot: Some(DotCandidate {
+            x: 150.0,
+            y: 115.0,
+            score: 12.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: Some(DotCandidate {
+            x: 245.0,
+            y: 115.0,
+            score: 12.0,
+            ring_ratio: 1.0,
+        }),
+        dx: Some(7.9),
+        dy: Some(0.0),
+        facing: Some(1),
+        ..Default::default()
+    };
+    let modes_both = [
+        FlightTakeoffMode {
+            char_facing_sign: -1,
+            flight_dir_sign: -1,
+            world_angle_lo: 50,
+            world_angle_hi: 80,
+            use_reverse_takeoff: false,
+        },
+        FlightTakeoffMode {
+            char_facing_sign: 1,
+            flight_dir_sign: 1,
+            world_angle_lo: 50,
+            world_angle_hi: 80,
+            use_reverse_takeoff: false,
+        },
+    ];
+    let eval_eq = |_d: &FrameDetection, _dx: f64, _dy: f64, _w: f64, _f: i32| (true, 25.0, Some(60));
+    let fp_safe = plan_flight_escape_with_world(
+        &det_fly_pad,
+        0.0,
+        &modes_both,
+        1,
+        &params,
+        &[],
+        Some(&eval_eq),
+        20.0,
+        true, // pit_escape = true (escaping void!)
+        false,
+        false,
+        &[],
+        None,
+    )
+    .expect("flight escape must find thick grounded pad");
+    assert_eq!(
+        fp_safe.target_facing, "right",
+        "void-escape flight MUST reject left thin-void pad and fly right onto thick grounded earth! got {fp_safe:?}"
     );
 }

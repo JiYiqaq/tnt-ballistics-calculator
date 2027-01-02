@@ -664,3 +664,103 @@ fn v3_3_0_real_pirateship_flight_crime_scene_replay() {
         );
     }
 }
+
+#[test]
+fn v3_4_0_real_match_foundation_and_pit_vs_dps_replay() {
+    use std::path::PathBuf;
+    use tnt_ai::{
+        evaluate_tactical_attack_decision, PitDropTier, WeaponCraterProfile,
+    };
+    use tnt_core::physics::PhysicsParams;
+    use tnt_vision::{
+        analyze_battle_frame, analyze_terrain_foundation, is_onnx_seg_available, RgbF32,
+    };
+
+    if !is_onnx_seg_available() {
+        return;
+    }
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+        .unwrap();
+    let matches_dir = repo_root.join("dist/battle_logs/auto_matches");
+    if !matches_dir.is_dir() {
+        return;
+    }
+
+    let params = PhysicsParams::default();
+    let balanced = WeaponCraterProfile::default();
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&matches_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+
+    let mut inspected = 0usize;
+    let mut pit_triggers = 0usize;
+    let mut dps_triggers = 0usize;
+
+    for mdir in dirs.into_iter().take(30) {
+        let fpath = mdir.join("frames/f003_t01_pvp_pre_fire.jpg");
+        if !fpath.is_file() {
+            continue;
+        }
+        let Ok(img) = image::open(&fpath) else {
+            continue;
+        };
+        let rgb = img.to_rgb8();
+        let frame = RgbFrame {
+            width: rgb.width(),
+            height: rgb.height(),
+            data: rgb.into_raw(),
+        };
+        let game_f32 = RgbF32::from_u8_frame(&frame);
+        let (det, _, _) =
+            analyze_battle_frame(&game_f32, params.units_per_screen, "blue", 0, None, false);
+        let Some(ed) = det.enemy_dot.as_ref() else {
+            continue;
+        };
+        let Some(ef) = analyze_terrain_foundation(&det, (ed.x, ed.y), params.units_per_screen)
+        else {
+            continue;
+        };
+        inspected += 1;
+        let dec = evaluate_tactical_attack_decision(
+            Some(&ef),
+            false,
+            &balanced,
+            Some(0.95),
+            det.dx.unwrap_or(9.0),
+            68,
+            false,
+            0.0,
+            0.9,
+            false,
+        );
+        if matches!(
+            dec.pit_tier,
+            PitDropTier::InstantKill1Turn | PitDropTier::TwoTurnSetup
+        ) {
+            assert!(ef.true_void_to_bottom || ef.cliff_edge_dist_u <= 1.2);
+            assert_eq!(dec.prop_queue[0], "extra_shots");
+            pit_triggers += 1;
+        } else {
+            assert_eq!(dec.prop_queue[0], "damage_boost");
+            dps_triggers += 1;
+        }
+    }
+
+    if inspected >= 6 {
+        assert!(
+            pit_triggers >= 1 && dps_triggers >= 1,
+            "real match replay across {inspected} maps must discriminate BOTH pit-drop maps (got {pit_triggers}) AND grounded DPS maps (got {dps_triggers})!"
+        );
+    }
+}

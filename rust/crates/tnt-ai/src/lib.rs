@@ -5,6 +5,7 @@ pub mod dial_ocr;
 pub mod executor;
 pub mod hud_battle;
 pub mod memory;
+pub mod pit_strategy;
 pub mod planner;
 pub mod power_bar;
 pub mod world_walk;
@@ -23,6 +24,11 @@ pub use memory::{
     BattleMemoryStore, BlockedAngleBand, FailedFlight, FlightEscapePlan, FlightTakeoffMode,
     IndestructibleZone, MatchMemory, ShotEvaluationResult, ShotOutcomeSnapshot, FLIGHT_DRAG_BASE,
     FLIGHT_REF_UNITS_PER_SCREEN, FLIGHT_V_SCALE_BASE,
+};
+pub use pit_strategy::{
+    assess_self_void_danger, estimate_shells_fired, evaluate_tactical_attack_decision,
+    is_floor_indestructible_at_norm, measure_crater_between_masks, PitDropTier, SelfVoidDanger,
+    TacticalAttackDecision, WeaponCraterProfile,
 };
 pub use planner::{
     best_range_angle_in_sector, estimate_slope_reposition_direction, has_thick_ground_under_self,

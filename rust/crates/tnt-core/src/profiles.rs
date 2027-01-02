@@ -261,6 +261,7 @@ pub struct AppConfig {
     pub pvp_use_props: bool,
     pub pvp_use_ult: bool,
     pub pvp_ult_pierces_terrain: bool,
+    pub pvp_weapon_crater_mode: String,
     pub pvp_power_ms_per_force: f64,
     pub pvp_power_offset_ms: f64,
     pub pvp_max_matches: i32,
@@ -331,6 +332,7 @@ impl Default for AppConfig {
             pvp_use_props: true,
             pvp_use_ult: true,
             pvp_ult_pierces_terrain: false,
+            pvp_weapon_crater_mode: "auto".to_string(),
             pvp_power_ms_per_force: 50.95,
             pvp_power_offset_ms: 152.0,
             pvp_max_matches: 1,
@@ -447,6 +449,12 @@ impl AppConfig {
         }
         if !matches!(self.pvp_tactic.as_str(), "smart_siege" | "high_lob") {
             self.pvp_tactic = "smart_siege".to_string();
+        }
+        if !matches!(
+            self.pvp_weapon_crater_mode.as_str(),
+            "auto" | "heavy_dig" | "balanced" | "light_dps"
+        ) {
+            self.pvp_weapon_crater_mode = "auto".to_string();
         }
 
         if (self.pvp_power_ms_per_force - 50.0).abs() < 1e-6

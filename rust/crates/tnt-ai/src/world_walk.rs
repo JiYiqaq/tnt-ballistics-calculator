@@ -9,9 +9,10 @@
 
 use serde::{Deserialize, Serialize};
 use tnt_core::physics::PhysicsParams;
-use tnt_vision::{FrameDetection, WorldSurfaceProfile};
+use tnt_vision::{analyze_terrain_foundation, FrameDetection, WorldSurfaceProfile};
 
 use crate::dial_ocr::AngleDialState;
+use crate::pit_strategy::{assess_self_void_danger, SelfVoidDanger};
 use crate::planner::{
     is_forward_sector_past_vertical, plan_ballistic_turn, resolve_allowed_angle_bounds,
     resolve_raw_sector_bounds, BallisticShotPlan, PlanOptions,
@@ -64,7 +65,7 @@ fn is_clean_shot(p: &BallisticShotPlan) -> bool {
         && !p.obstruction.out_of_bounds
 }
 
-/// Evaluate `Total(x) = V_now(x) + V_future(x) - time_risk(x)` at a candidate stop.
+/// Evaluate `Total(x) = V_now(x) + V_future(x) + V_survival(x) - time_risk(x)` at a candidate stop.
 #[allow(clippy::too_many_arguments)]
 fn score_position_multi_turn(
     plan_opt: Option<&BallisticShotPlan>,
@@ -74,6 +75,7 @@ fn score_position_multi_turn(
     dx_abs_norm: f64,
     ground_thickness_px: f64,
     cliff_margin_norm: f64,
+    void_danger: SelfVoidDanger,
     cur_stamina: f64,
     stamina_cost: f64,
     ult_ready: bool,
@@ -137,8 +139,13 @@ fn score_position_multi_turn(
         }
     }
 
-    // Foundation & cliff safety (prefer wide, thick ground so enemy hits won't drop us into void)
-    let mut safety = 0.0f64;
+    // Foundation, cliff & void-survival safety: escaping an imminent pit-drop out of the map
+    // outweighs normal single-turn stamina savings!
+    let mut safety = match void_danger {
+        SelfVoidDanger::Critical => -95.0,
+        SelfVoidDanger::Caution => -38.0,
+        SelfVoidDanger::None => 0.0,
+    };
     if ground_thickness_px >= 6.0 {
         safety += 4.0;
     } else if ground_thickness_px < 3.0 {
@@ -191,24 +198,40 @@ pub fn plan_world_slope_walk(inp: &WorldWalkInput<'_>) -> Option<WorldWalkPlan> 
         .unwrap_or_else(|| resolve_allowed_angle_bounds(inp.dial, inp.observed_weapon_span_deg));
     let cur_past_90 = is_forward_sector_past_vertical(inp.dial, inp.observed_weapon_span_deg);
 
-    // Quick no-op check: if already unobstructed with comfortable sector margin & safe slope, stay put!
-    if let Some(cp) = inp.cur_plan {
-        if is_clean_shot(cp) && !cur_past_90 {
-            let margin = (cp.target_angle_deg - raw_lo).min(raw_hi - cp.target_angle_deg);
-            if margin >= 4 && raw_hi <= 84 && cp.target_force <= 88.0 {
-                return None;
+    // Locate current point in profile for exact baseline thickness, cliff margin & void-fall risk
+    let cur_pt = profile
+        .points
+        .iter()
+        .min_by(|a, b| a.dx_screen_norm.abs().total_cmp(&b.dx_screen_norm.abs()))?;
+
+    let ups = inp.params.units_per_screen.max(1.0);
+    let cur_self_found = inp
+        .det
+        .self_dot
+        .as_ref()
+        .and_then(|sd| analyze_terrain_foundation(inp.det, (sd.x, sd.y), ups));
+    let (cur_void_danger, _) = assess_self_void_danger(
+        inp.det,
+        cur_self_found.as_ref(),
+        inp.opts.indestructible_zones,
+        Some(cur_pt.ground_thickness_px),
+        Some(cur_pt.cliff_margin_norm),
+    );
+
+    // Quick no-op check: only stay put automatically if BOTH attack is comfortable AND footing is void-safe!
+    if cur_void_danger == SelfVoidDanger::None {
+        if let Some(cp) = inp.cur_plan {
+            if is_clean_shot(cp) && !cur_past_90 {
+                let margin = (cp.target_angle_deg - raw_lo).min(raw_hi - cp.target_angle_deg);
+                if margin >= 4 && raw_hi <= 84 && cp.target_force <= 88.0 {
+                    return None;
+                }
             }
         }
     }
 
     let f_sgn = if inp.req_facing_sign >= 0 { 1.0 } else { -1.0 };
     let cur_slope = profile.foot_slope_deg_right * f_sgn;
-
-    // Locate current point in profile for exact baseline thickness & cliff margin
-    let cur_pt = profile
-        .points
-        .iter()
-        .min_by(|a, b| a.dx_screen_norm.abs().total_cmp(&b.dx_screen_norm.abs()))?;
 
     let stay_score = score_position_multi_turn(
         inp.cur_plan,
@@ -218,6 +241,7 @@ pub fn plan_world_slope_walk(inp: &WorldWalkInput<'_>) -> Option<WorldWalkPlan> 
         0.0,
         cur_pt.ground_thickness_px,
         cur_pt.cliff_margin_norm,
+        cur_void_danger,
         inp.cur_stamina,
         0.0,
         inp.ult_ready,
@@ -227,7 +251,6 @@ pub fn plan_world_slope_walk(inp: &WorldWalkInput<'_>) -> Option<WorldWalkPlan> 
     // Reachable distance using up to 100% of current stamina (zero artificial 55% cutoff!)
     let stam_rate = inp.stamina_per_norm_x.clamp(2.0, 14.0);
     let max_walk_norm = ((inp.cur_stamina.clamp(0.08, 1.0)) / stam_rate).clamp(0.04, 0.42);
-    let ups = inp.params.units_per_screen.max(1.0);
     let aspect = inp
         .det
         .viewport_aspect
@@ -291,6 +314,17 @@ pub fn plan_world_slope_walk(inp: &WorldWalkInput<'_>) -> Option<WorldWalkPlan> 
             inp.params,
             &sim_opts,
         );
+        let cand_self_found = det_sim
+            .self_dot
+            .as_ref()
+            .and_then(|sd| analyze_terrain_foundation(&det_sim, (sd.x, sd.y), ups));
+        let (cand_void_danger, _) = assess_self_void_danger(
+            &det_sim,
+            cand_self_found.as_ref(),
+            inp.opts.indestructible_zones,
+            Some(pt.ground_thickness_px),
+            Some(pt.cliff_margin_norm),
+        );
         let stam_cost = (abs_dx * stam_rate).clamp(0.0, inp.cur_stamina);
         let sc = score_position_multi_turn(
             cand_plan.as_ref(),
@@ -300,6 +334,7 @@ pub fn plan_world_slope_walk(inp: &WorldWalkInput<'_>) -> Option<WorldWalkPlan> 
             abs_dx,
             pt.ground_thickness_px,
             pt.cliff_margin_norm,
+            cand_void_danger,
             inp.cur_stamina,
             stam_cost,
             inp.ult_ready,
@@ -316,7 +351,21 @@ pub fn plan_world_slope_walk(inp: &WorldWalkInput<'_>) -> Option<WorldWalkPlan> 
                 };
                 let full_invest = stam_cost >= 0.65 * inp.cur_stamina;
                 let unlocks_clean = is_clean_shot(&cp);
-                let reason = if unlocks_clean && inp.ult_ready {
+                let escaped_void = cur_void_danger > cand_void_danger;
+                let reason = if escaped_void && cur_void_danger == SelfVoidDanger::Critical {
+                    format!(
+                        "🛡 濒临被坑出图自救：投入约 {:.0}% 体力向{}撤离 {:.1}% 屏宽至厚实安全地基！",
+                        stam_cost * 100.0,
+                        if walk_dir == "right" { "右" } else { "左" },
+                        abs_dx * 100.0
+                    )
+                } else if escaped_void {
+                    format!(
+                        "🛡 脱离底空薄地预警：向{}移位 {:.1}% 屏宽至安全厚地防被坑",
+                        if walk_dir == "right" { "右" } else { "左" },
+                        abs_dx * 100.0
+                    )
+                } else if unlocks_clean && inp.ult_ready {
                     format!(
                         "主画面广域预演：向{}位移 {:.1}% 屏宽（估改角 {:+.0}°→[{}°..{}°]）解锁无障免费必杀！",
                         if walk_dir == "right" { "右" } else { "左" },

@@ -64,6 +64,13 @@ pub struct BallisticTurnConfig {
     pub turn_nudge_ms: i32,
     pub angle_hold_ms_per_deg: f64,
     pub step_delay_s: f64,
+    /// Weapon crater sizing strategy: `"auto"` (online self-calibrating), `"heavy_dig"`, `"balanced"`, `"light_dps"`.
+    #[serde(default = "default_weapon_crater_mode")]
+    pub weapon_crater_mode: String,
+}
+
+fn default_weapon_crater_mode() -> String {
+    "auto".to_string()
 }
 
 impl Default for BallisticTurnConfig {
@@ -82,6 +89,7 @@ impl Default for BallisticTurnConfig {
             turn_nudge_ms: 95,
             angle_hold_ms_per_deg: 55.0,
             step_delay_s: 0.16,
+            weapon_crater_mode: default_weapon_crater_mode(),
         }
     }
 }
@@ -98,6 +106,8 @@ pub struct PlanOptions<'a> {
     pub blocked_angle_bands: &'a [BlockedAngleBand],
     pub facing_sign: Option<i32>,
     pub angle_bounds_override: Option<(i32, i32)>,
+    /// True when aiming for an enemy void pit-drop -> prefers steep vertical high-lob drill trajectories!
+    pub prefer_high_lob_drill: bool,
 }
 
 impl<'a> Default for PlanOptions<'a> {
@@ -112,6 +122,7 @@ impl<'a> Default for PlanOptions<'a> {
             blocked_angle_bands: &[],
             facing_sign: None,
             angle_bounds_override: None,
+            prefer_high_lob_drill: false,
         }
     }
 }
@@ -1052,11 +1063,14 @@ pub fn plan_ballistic_turn(
                 }
             }
 
-            if opts.tactic_style == "high_lob" && !has_overhead_block {
+            if (opts.tactic_style == "high_lob" || opts.prefer_high_lob_drill)
+                && !has_overhead_block
+            {
                 if ang < 64 {
-                    cost += (64 - ang) as f64 * 0.32;
+                    let slope_w = if opts.prefer_high_lob_drill { 0.42 } else { 0.32 };
+                    cost += (64 - ang) as f64 * slope_w;
                 } else {
-                    cost += 0.18 * (ang - 72).abs() as f64;
+                    cost += 0.16 * (ang - 73).abs() as f64;
                 }
             } else {
                 let wind_w = if had_blocked { 0.22 } else { 0.48 };

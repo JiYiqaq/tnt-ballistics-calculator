@@ -887,3 +887,100 @@ fn test_world_flight_takeoff_clearance_rejects_near_wall_and_passes_high_arc() {
     let (dx, dy) = screen_norm_to_world_grid(0.145, 0.78);
     assert!(!valid.get(dy as usize, dx as usize));
 }
+
+#[test]
+fn test_terrain_foundation_void_vs_grounded_shelf_and_cliff() {
+    use tnt_vision::{analyze_terrain_foundation, FrameDetection, Mask2D};
+
+    // Minimap 300x180, box_width=144 -> ppu_x = 12.0 px/unit, box_height=81 -> ppu_y = 12.0 px/unit (16:9)
+    let base_det = |mask: Mask2D| FrameDetection {
+        minimap_bounds: Some((10, 10, 290, 170)),
+        box_rect: Some([60.0, 30.0, 204.0, 111.0]),
+        box_width: Some(144.0),
+        box_height: Some(81.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        terrain_mask: Some(mask),
+        terrain_scale: 1.0,
+        ..Default::default()
+    };
+
+    // 1. Thin floating bridge over open void: slab y=96..110 (~1.17u thick), empty void y=111..170 (~4.9u drop)
+    let mut m_bridge = Mask2D::zeros(180, 300);
+    for x in 80..=220 {
+        for y in 96..=110 {
+            m_bridge.set(y, x, true);
+        }
+    }
+    let det_bridge = base_det(m_bridge);
+    let f_mid = analyze_terrain_foundation(&det_bridge, (150.0, 92.0), 12.0)
+        .expect("thin bridge foundation must be analyzed");
+    assert!(f_mid.true_void_to_bottom, "thin floating bridge must detect open void to bottom: {f_mid:?}");
+    assert!(!f_mid.has_lower_shelf && !f_mid.grounded_to_bottom);
+    assert!(
+        (f_mid.floor_thickness_u - 1.25).abs() < 0.30,
+        "expected ~1.25u slab thickness, got {}",
+        f_mid.floor_thickness_u
+    );
+    assert!(f_mid.void_drop_u >= 4.0, "expected >=4.0u void drop, got {}", f_mid.void_drop_u);
+
+    // 1b. Near the left cliff lip of the same floating bridge (x=86 -> ~0.50u from cliff at x=80)
+    let f_cliff = analyze_terrain_foundation(&det_bridge, (86.0, 92.0), 12.0)
+        .expect("cliff foundation must be analyzed");
+    assert!(
+        f_cliff.cliff_edge_dist_u <= 0.70,
+        "expected tight cliff distance <=0.70u, got {}",
+        f_cliff.cliff_edge_dist_u
+    );
+    assert_eq!(f_cliff.cliff_side, -1, "nearest cliff must be on left (-1)");
+
+    // 2. Two-story platform with lower catch deck (y=96..108 upper, y=134..154 lower shelf)
+    let mut m_shelf = Mask2D::zeros(180, 300);
+    for x in 50..=250 {
+        for y in 96..=108 {
+            m_shelf.set(y, x, true);
+        }
+        for y in 134..=154 {
+            m_shelf.set(y, x, true);
+        }
+    }
+    let f_shelf = analyze_terrain_foundation(&base_det(m_shelf), (150.0, 92.0), 12.0)
+        .expect("two-story foundation must be analyzed");
+    assert!(
+        f_shelf.has_lower_shelf && !f_shelf.true_void_to_bottom,
+        "lower catch deck must suppress true_void_to_bottom: {f_shelf:?}"
+    );
+
+    // 3. Thick grounded earth straight down to minimap bottom (y=102..170)
+    let mut m_ground = Mask2D::zeros(180, 300);
+    for x in 10..=290 {
+        for y in 102..=170 {
+            m_ground.set(y, x, true);
+        }
+    }
+    let f_ground = analyze_terrain_foundation(&base_det(m_ground), (150.0, 98.0), 12.0)
+        .expect("grounded earth must be analyzed");
+    assert!(
+        f_ground.grounded_to_bottom && !f_ground.true_void_to_bottom,
+        "grounded earth must report grounded_to_bottom=true: {f_ground:?}"
+    );
+
+    // 4. Narrow vertical shaft carved into a floating island (high walls at x<=142 and x>=158, floor y=112..126)
+    let mut m_shaft = Mask2D::zeros(180, 300);
+    for x in 90..=210 {
+        for y in 112..=126 {
+            m_shaft.set(y, x, true);
+        }
+    }
+    for y in 80..=112 {
+        for x in 126..=142 {
+            m_shaft.set(y, x, true);
+        }
+        for x in 158..=174 {
+            m_shaft.set(y, x, true);
+        }
+    }
+    let f_shaft = analyze_terrain_foundation(&base_det(m_shaft), (150.0, 108.0), 12.0)
+        .expect("narrow shaft foundation must be analyzed");
+    assert!(f_shaft.in_narrow_shaft, "narrow shaft walls must be detected: {f_shaft:?}");
+    assert!(f_shaft.true_void_to_bottom, "shaft over void must keep true_void_to_bottom=true");
+}

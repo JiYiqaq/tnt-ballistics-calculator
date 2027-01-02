@@ -167,6 +167,8 @@ pub struct StartBattleAiReq {
     pub use_ult: bool,
     pub ult_pierces_terrain: bool,
     #[serde(default)]
+    pub weapon_crater_mode: Option<String>,
+    #[serde(default)]
     pub power_ms_per_force: Option<f64>,
     #[serde(default)]
     pub power_offset_ms: Option<f64>,
@@ -822,7 +824,7 @@ pub fn start_battle_ai(
         return Err("请先停止【挂机一条龙】再启动对战 AI，避免争抢模拟器控制权".to_string());
     }
 
-    let (adb_path, params, save_dbg, eff_ms_per_force, eff_offset_ms, fallback_team) = {
+    let (adb_path, params, save_dbg, eff_ms_per_force, eff_offset_ms, eff_crater_mode, fallback_team) = {
         let mut cfg = state.config.lock().unwrap();
         cfg.pvp_emulator_index = req.emulator_index as i32;
         cfg.pvp_server_id = req.server_id.clone();
@@ -840,6 +842,9 @@ pub fn start_battle_ai(
         cfg.pvp_use_props = req.use_props;
         cfg.pvp_use_ult = req.use_ult;
         cfg.pvp_ult_pierces_terrain = req.ult_pierces_terrain;
+        if let Some(ref m) = req.weapon_crater_mode {
+            cfg.pvp_weapon_crater_mode = m.clone();
+        }
         if let Some(v) = req.power_ms_per_force {
             cfg.pvp_power_ms_per_force = v;
         }
@@ -856,6 +861,7 @@ pub fn start_battle_ai(
             cfg.record_matches,
             cfg.pvp_power_ms_per_force,
             cfg.pvp_power_offset_ms,
+            cfg.pvp_weapon_crater_mode.clone(),
             cfg.self_team.clone(),
         )
     };
@@ -881,6 +887,7 @@ pub fn start_battle_ai(
         ballistic_all_in_props: req.use_props,
         ballistic_use_ultimate: req.use_ult,
         ballistic_ult_pierces_terrain: req.ult_pierces_terrain,
+        ballistic_weapon_crater_mode: eff_crater_mode,
         auto_start_in_room: req.auto_start_room,
         power_ms_per_force: eff_ms_per_force,
         power_offset_ms: eff_offset_ms,

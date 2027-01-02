@@ -12,8 +12,8 @@ use tnt_core::physics::{
 };
 
 use crate::image_ops::{
-    connected_components, dilate_sep, erode_sep, max3, median_f32, percentile_f32, rgb_to_hsv,
-    rgb_to_sv, strip_large_blobs, GridF32, Mask2D, RgbF32,
+    connected_components, dilate_sep, erode_sep, max3, median_f32, median_f64, percentile_f32,
+    rgb_to_hsv, rgb_to_sv, strip_large_blobs, GridF32, Mask2D, RgbF32,
 };
 use crate::minimap_seg::predict_minimap_probs;
 use crate::pipeline::FrameDetection;
@@ -3265,4 +3265,265 @@ impl MinimapTerrainCache {
         }
         (t_mask, c_mask, out_bnds, t_src)
     }
+}
+
+/// Structural terrain foundation analysis beneath any character (`self_dot` or `enemy_dot`),
+/// quantifying pit-drop lethality (enemy) and void-fall survival risk (self).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TerrainFoundationAnalysis {
+    /// Vertical thickness of continuous solid floor beneath the character (in physical screen units).
+    pub floor_thickness_u: f64,
+    /// True iff open void lies directly beneath this floor slab all the way to the map bottom
+    /// (punching through drops the character out of the map for an instant kill!).
+    pub true_void_to_bottom: bool,
+    /// True iff another lower solid platform/deck exists below this floor slab
+    /// (digging drops them to a lower level rather than instant out-of-map death).
+    pub has_lower_shelf: bool,
+    /// True iff solid terrain extends continuously to the bottom border of the map.
+    pub grounded_to_bottom: bool,
+    /// Open vertical void drop height below the bottom of this floor slab (in physical units).
+    pub void_drop_u: f64,
+    /// Distance to the nearest horizontal cliff edge over open void (`>= 3.0` if far from cliffs).
+    pub cliff_edge_dist_u: f64,
+    /// Direction of nearest cliff edge (`-1` left, `+1` right, `0` none within 3.0 units).
+    pub cliff_side: i32,
+    /// True iff steep solid walls enclose the character on BOTH left and right sides (vertical pit/shaft).
+    pub in_narrow_shaft: bool,
+    /// Local solid fraction directly beneath the character (`0.0..1.0`), used for online crater/indestructible checks.
+    pub under_solid_ratio: f64,
+}
+
+/// Analyze the structural terrain foundation beneath `dot_xy_orig` (original minimap coordinates)
+/// using `det.terrain_mask` and `det.minimap_bounds`.
+pub fn analyze_terrain_foundation(
+    det: &FrameDetection,
+    dot_xy_orig: (f64, f64),
+    units_per_screen: f64,
+) -> Option<TerrainFoundationAnalysis> {
+    let mask = det.terrain_mask.as_ref()?;
+    let (bx1_u, by1_u, bx2_u, by2_u) = det.minimap_bounds?;
+    let bw = det.box_width.filter(|&w| w > 15.0)?;
+    let sc = if det.terrain_scale > 0.0 {
+        det.terrain_scale
+    } else {
+        1.0
+    };
+    let h = mask.height;
+    let w = mask.width;
+    if h < 12 || w < 12 {
+        return None;
+    }
+
+    let ups = units_per_screen.max(1.0);
+    let ppu_x = bw / ups;
+    let mut ppu_y = ppu_x;
+    if let (Some(bh), Some(va)) = (det.box_height, det.viewport_aspect) {
+        if bh > 12.0 && (1.1..=2.6).contains(&va) {
+            let cand_y = bh / (ups / va).max(1.0);
+            if 0.55 * ppu_x <= cand_y && cand_y <= 1.50 * ppu_x {
+                ppu_y = cand_y;
+            }
+        }
+    }
+    let ppu_x_s = (ppu_x * sc).max(2.0);
+    let ppu_y_s = (ppu_y * sc).max(2.0);
+
+    let bx1_s = ((bx1_u as f64 * sc).round() as usize).min(w.saturating_sub(2));
+    let by1_s = ((by1_u as f64 * sc).round() as usize).min(h.saturating_sub(2));
+    let bx2_s = ((bx2_u as f64 * sc).round() as usize).clamp(bx1_s + 2, w - 1);
+    let by2_s = ((by2_u as f64 * sc).round() as usize).clamp(by1_s + 2, h - 1);
+
+    let cx = ((dot_xy_orig.0 * sc).round() as isize).clamp(bx1_s as isize, bx2_s as isize) as usize;
+    let cy = ((dot_xy_orig.1 * sc).round() as isize).clamp(by1_s as isize, by2_s as isize) as usize;
+
+    let max_foot_search = (cy + (2.5 * ppu_y_s).round() as usize).min(by2_s);
+    let y_start = cy.saturating_sub(2).max(by1_s);
+
+    let mut col_thicks = Vec::with_capacity(3);
+    let mut col_tops = Vec::with_capacity(3);
+    let mut col_bots = Vec::with_capacity(3);
+    let mut void_votes = 0usize;
+    let mut shelf_votes = 0usize;
+    let mut col_void_drops = Vec::with_capacity(3);
+
+    let min_void_gap_px = (0.50 * ppu_y_s).round().max(4.0) as usize;
+    let min_shelf_thick_px = (0.45 * ppu_y_s).round().max(3.0) as usize;
+
+    for dx_i in -1..=1isize {
+        let col_x = (cx as isize + dx_i).clamp(bx1_s as isize, bx2_s as isize) as usize;
+        let Some(y_top) = (y_start..=max_foot_search).find(|&y| mask.get(y, col_x)) else {
+            continue;
+        };
+        let mut y_bot = y_top;
+        let mut air_streak = 0usize;
+        for y in y_top..=by2_s {
+            if mask.get(y, col_x) {
+                y_bot = y + 1;
+                air_streak = 0;
+            } else {
+                air_streak += 1;
+                if air_streak >= 2 {
+                    break;
+                }
+            }
+        }
+        let thick_px = y_bot.saturating_sub(y_top);
+        col_tops.push(y_top as f64);
+        col_bots.push(y_bot as f64);
+        col_thicks.push(thick_px as f64 / ppu_y_s);
+
+        let rem_below = by2_s.saturating_sub(y_bot);
+        if rem_below >= min_void_gap_px {
+            let mut air_below = 0usize;
+            let mut lower_solid_run = 0usize;
+            let mut max_lower_run = 0usize;
+            for y in y_bot..=by2_s {
+                if mask.get(y, col_x) {
+                    lower_solid_run += 1;
+                    if lower_solid_run > max_lower_run {
+                        max_lower_run = lower_solid_run;
+                    }
+                } else {
+                    air_below += 1;
+                    lower_solid_run = 0;
+                }
+            }
+            if max_lower_run >= min_shelf_thick_px {
+                shelf_votes += 1;
+            } else if (air_below as f64 / rem_below.max(1) as f64) >= 0.78 {
+                void_votes += 1;
+            }
+            col_void_drops.push(air_below as f64 / ppu_y_s);
+        } else {
+            col_void_drops.push(0.0);
+        }
+    }
+
+    if col_thicks.is_empty() {
+        // Standing literally over empty air / void (mid-fall or paper-thin eroded edge!)
+        return Some(TerrainFoundationAnalysis {
+            floor_thickness_u: 0.0,
+            true_void_to_bottom: true,
+            has_lower_shelf: false,
+            grounded_to_bottom: false,
+            void_drop_u: ((by2_s.saturating_sub(cy)) as f64 / ppu_y_s).max(1.0),
+            cliff_edge_dist_u: 0.0,
+            cliff_side: 0,
+            in_narrow_shaft: false,
+            under_solid_ratio: 0.0,
+        });
+    }
+
+    let floor_thickness_u = median_f64(&col_thicks);
+    let y_top_med = median_f64(&col_tops).round() as usize;
+    let y_bot_med = median_f64(&col_bots).round() as usize;
+    let void_drop_u = median_f64(&col_void_drops);
+    let true_void_to_bottom = void_votes >= 2 || (col_thicks.len() == 1 && void_votes == 1);
+    let has_lower_shelf = !true_void_to_bottom && shelf_votes >= 2;
+    let grounded_to_bottom = !true_void_to_bottom
+        && !has_lower_shelf
+        && (by2_s.saturating_sub(y_bot_med) <= min_void_gap_px || floor_thickness_u >= 4.2);
+
+    // Lateral cliff-edge search over open void (up to 3.0 units left & right)
+    let max_lat_px = (3.0 * ppu_x_s).round().max(4.0) as usize;
+    let y_band_lo = y_top_med.saturating_sub((0.6 * ppu_y_s).round() as usize).max(by1_s);
+    let y_band_hi = (y_top_med + (1.8 * ppu_y_s).round() as usize).min(by2_s);
+    let col_is_void_drop = |col_x: usize| -> bool {
+        let has_floor = (y_band_lo..=y_band_hi).any(|y| mask.get(y, col_x));
+        if has_floor {
+            return false;
+        }
+        let rem = by2_s.saturating_sub(y_band_lo);
+        if rem < min_void_gap_px {
+            return false;
+        }
+        let solid_cnt = (y_band_lo..=by2_s).filter(|&y| mask.get(y, col_x)).count();
+        (solid_cnt as f64 / rem.max(1) as f64) <= 0.18
+    };
+
+    let mut left_cliff_u = 3.5f64;
+    for step in 1..=max_lat_px {
+        if cx < bx1_s + step {
+            break;
+        }
+        if col_is_void_drop(cx - step) {
+            left_cliff_u = step as f64 / ppu_x_s;
+            break;
+        }
+    }
+    let mut right_cliff_u = 3.5f64;
+    for step in 1..=max_lat_px {
+        if cx + step > bx2_s {
+            break;
+        }
+        if col_is_void_drop(cx + step) {
+            right_cliff_u = step as f64 / ppu_x_s;
+            break;
+        }
+    }
+    let (cliff_edge_dist_u, cliff_side) = if left_cliff_u < right_cliff_u && left_cliff_u <= 3.0 {
+        (left_cliff_u, -1)
+    } else if right_cliff_u <= 3.0 {
+        (right_cliff_u, 1)
+    } else {
+        (3.5, 0)
+    };
+
+    // Narrow shaft check: steep solid walls rising above feet on BOTH sides within 1.3 units
+    let wall_y_lo = y_top_med.saturating_sub((1.1 * ppu_y_s).round() as usize).max(by1_s);
+    let wall_y_hi = y_top_med.saturating_sub((0.25 * ppu_y_s).round().max(2.0) as usize).max(wall_y_lo);
+    let shaft_span = (1.3 * ppu_x_s).round().max(3.0) as usize;
+    let has_wall_side = |dir: isize| -> bool {
+        if wall_y_hi <= wall_y_lo {
+            return false;
+        }
+        for step in 2..=shaft_span {
+            let xx = cx as isize + dir * step as isize;
+            if xx < bx1_s as isize || xx > bx2_s as isize {
+                continue;
+            }
+            let solid_h = (wall_y_lo..=wall_y_hi)
+                .filter(|&y| mask.get(y, xx as usize))
+                .count();
+            if (solid_h as f64 / (wall_y_hi - wall_y_lo + 1) as f64) >= 0.55 {
+                return true;
+            }
+        }
+        false
+    };
+    let in_narrow_shaft = has_wall_side(-1) && has_wall_side(1);
+
+    // Local solid ratio directly beneath the character (for indestructible-floor verification)
+    let r_u = (0.55 * ppu_x_s).round().max(2.0) as usize;
+    let uy1 = y_top_med.min(by2_s);
+    let uy2 = (y_top_med + (0.9 * ppu_y_s).round().max(3.0) as usize).min(by2_s);
+    let ux1 = cx.saturating_sub(r_u).max(bx1_s);
+    let ux2 = (cx + r_u).min(bx2_s);
+    let mut u_on = 0usize;
+    let mut u_tot = 0usize;
+    for y in uy1..=uy2 {
+        for x in ux1..=ux2 {
+            u_tot += 1;
+            if mask.get(y, x) {
+                u_on += 1;
+            }
+        }
+    }
+    let under_solid_ratio = if u_tot > 0 {
+        u_on as f64 / u_tot as f64
+    } else {
+        0.0
+    };
+
+    Some(TerrainFoundationAnalysis {
+        floor_thickness_u,
+        true_void_to_bottom,
+        has_lower_shelf,
+        grounded_to_bottom,
+        void_drop_u,
+        cliff_edge_dist_u,
+        cliff_side,
+        in_narrow_shaft,
+        under_solid_ratio,
+    })
 }

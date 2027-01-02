@@ -18,7 +18,7 @@
           </svg>
         </div>
         <span class="tb-title">TNT 弹道计算器</span>
-        <span id="lbl-version" class="tb-ver">v3.3.0</span>
+        <span id="lbl-version" class="tb-ver">v3.4.0</span>
       </div>
 
       <div class="tb-drag-spacer" data-tauri-drag-region>
@@ -331,13 +331,22 @@
                   <option value="high_lob">高抛吊射优先</option>
                 </select>
                 <div class="seg-group full" id="seg-pvp-tactic" style="margin-bottom:6px;">
-                  <button type="button" class="seg-btn active" data-val="smart_siege" title="优先武器允许角越障，厚障双+2强穿">智能越障 + 破掩体</button>
+                  <button type="button" class="seg-btn active" data-val="smart_siege" title="优先武器允许角越障，薄底/悬空自动坑杀，厚障双+2强穿">智能越障 + 坑杀/破障</button>
                   <button type="button" class="seg-btn" data-val="high_lob" title="武器扇区内高仰角灌顶 + 满体力连招">高抛吊射优先</button>
                 </div>
+                <div class="field-inline" style="margin-bottom:6px;" title="决定如何权衡【双增伤打血】与【+2/+2+2/三叉 挖坑坑杀】；默认按实战弹坑前后掩码差分自动在线学习当前武器挖坑深浅与形状">
+                  <span class="lbl">武器弹坑</span>
+                  <select id="pvp-crater-mode" style="flex:1;">
+                    <option value="auto">自动实测学习（默认：按弹坑大小自动切换增伤/挖坑）</option>
+                    <option value="heavy_dig">强挖坑型（大深坑武器，悬空薄底优先 +2 坑杀）</option>
+                    <option value="balanced">均衡中坑型（中等弹坑，仅极薄底或悬崖边坑杀）</option>
+                    <option value="light_dps">浅小坑纯输出（几乎挖不动地形，全程优先双增伤）</option>
+                  </select>
+                </div>
                 <div class="sw-stack">
-                  <label class="sw-tile compact" title="武器允许角度受限或被挡时，自动左右走位找斜坡拓展角度"><span class="sw-label">角度受限/被挡时自动左右走位找斜坡</span><input id="pvp-slope-walk" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile compact" title="遇不可破坏障碍/死角卡位时，自动用【飞行】安全换位（1回合冷却）"><span class="sw-label">死角/不可破坏障碍自动用【飞行】换位</span><input id="pvp-flight" class="sw-input" type="checkbox" checked /></label>
-                  <label class="sw-tile compact" title="直击优先双增伤，被掩体挡住自动切换 +2 / 双 +2 破掩体"><span class="sw-label">直击双增伤 · 被掩体挡住自动 +2 破掩体</span><input id="pvp-props" class="sw-input" type="checkbox" checked /></label>
+                  <label class="sw-tile compact" title="武器允许角度受限、被挡或脚下薄底濒危将掉虚空时，自动左右走位找斜坡或厚实掩体自救"><span class="sw-label">角度受限/被挡/脚下薄底濒危时自动走位自救</span><input id="pvp-slope-walk" class="sw-input" type="checkbox" checked /></label>
+                  <label class="sw-tile compact" title="遇不可破坏障碍、深坑卡位或脚下随时坠崖且走不出时，自动用【飞行】安全换位到厚实地基"><span class="sw-label">死角/濒危防被坑自动用【飞行】撤到厚地基</span><input id="pvp-flight" class="sw-input" type="checkbox" checked /></label>
+                  <label class="sw-tile compact" title="实底/不可破地基/残血优先双增伤打血；敌方立于可破薄底或悬崖边自动切 +2/+2+2/三叉 坑杀；被掩体挡住自动 +2 破障"><span class="sw-label">智能连招：实底双增伤 · 可坑杀/破障自动 +2</span><input id="pvp-props" class="sw-input" type="checkbox" checked /></label>
                   <label class="sw-tile compact" title="怒气满自动释放大招（有障碍物先用 22 打通，无障再放）"><span class="sw-label">怒气满自动放大招（遇障先 22 打通）</span><input id="pvp-ult" class="sw-input" type="checkbox" checked /></label>
                   <label class="sw-tile compact" title="仅装备穿墙/无视障碍类大招武器时开启"><span class="sw-label">当前武器大招可穿墙（遇障也直接放大招）</span><input id="pvp-ult-pierce" class="sw-input" type="checkbox" /></label>
                 </div>

@@ -11,9 +11,12 @@ use serde::{Deserialize, Serialize};
 use tnt_core::physics::{position_at, velocity_at, PhysicsParams};
 use tnt_platform::frame::RgbFrame;
 use tnt_vision::{
-    check_world_flight_takeoff_clearance, detect_battle_info_rows, detect_overhead_ceiling,
-    median_f64, DotCandidate, FrameDetection, WorldFlightTakeoffContext,
+    analyze_terrain_foundation, check_world_flight_takeoff_clearance, detect_battle_info_rows,
+    detect_overhead_ceiling, median_f64, DotCandidate, FrameDetection, Mask2D,
+    WorldFlightTakeoffContext,
 };
+
+use crate::pit_strategy::{measure_crater_between_masks, WeaponCraterProfile};
 
 pub const FLIGHT_V_SCALE_BASE: f64 = 0.095_386;
 pub const FLIGHT_DRAG_BASE: f64 = 0.108_171;
@@ -130,7 +133,7 @@ pub struct FailedFlight {
 }
 
 /// Snapshot stored at fire time and resolved on our next turn with zero extra turn latency.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ShotOutcomeSnapshot {
     pub turn_idx: usize,
     pub angle_deg: f64,
@@ -149,6 +152,28 @@ pub struct ShotOutcomeSnapshot {
     pub map_fingerprint: String,
     pub flight_expected_norm: Option<(f64, f64)>,
     pub enemy_hp_source: String,
+    /// True if this shot intentionally tried to pit-drop the enemy into the void.
+    #[serde(default)]
+    pub was_pit_drop_shot: bool,
+    /// Effective shell count fired on this turn (`1`, `3`, `5`, `9`).
+    #[serde(default)]
+    pub shells_fired: u32,
+    /// Enemy normalized minimap coordinates before firing (used for crater measurement & indestructible-floor detection).
+    #[serde(default)]
+    pub enemy_xy_norm: Option<(f64, f64)>,
+    /// Enemy local under-floor solid fraction before firing.
+    #[serde(default)]
+    pub enemy_floor_solid_before: Option<f64>,
+    /// Physics `units_per_screen` active on this turn.
+    #[serde(default)]
+    pub units_per_screen: f64,
+    /// Runtime-only pre-shot minimap terrain mask for exact online crater diffing.
+    #[serde(skip)]
+    pub pre_terrain_mask: Option<Mask2D>,
+    #[serde(skip)]
+    pub pre_minimap_bounds: Option<(usize, usize, usize, usize)>,
+    #[serde(skip)]
+    pub pre_terrain_scale: f64,
 }
 
 /// Outcome summary returned when evaluating the previous shot on the following turn.
@@ -225,6 +250,8 @@ pub struct MatchMemory {
     pub indestructible_zones: Vec<IndestructibleZone>,
     pub blocked_angle_bands: Vec<BlockedAngleBand>,
     pub failed_flights: Vec<FailedFlight>,
+    #[serde(default)]
+    pub weapon_crater: WeaponCraterProfile,
 }
 
 pub fn minimap_point_to_norm(
@@ -545,13 +572,17 @@ struct MapMemoryRecord {
 struct StorePayload {
     schema: String,
     maps: HashMap<String, MapMemoryRecord>,
+    #[serde(default)]
+    weapon_crater: WeaponCraterProfile,
 }
 
-/// Thread-safe bounded cross-match persistence for confirmed indestructible obstacle zones.
+/// Thread-safe bounded cross-match persistence for confirmed indestructible obstacle zones
+/// and online-calibrated weapon crater profiles.
 #[derive(Debug)]
 pub struct BattleMemoryStore {
     path: Option<PathBuf>,
     maps: Mutex<HashMap<String, MapMemoryRecord>>,
+    weapon_crater: Mutex<WeaponCraterProfile>,
 }
 
 impl BattleMemoryStore {
@@ -559,6 +590,7 @@ impl BattleMemoryStore {
         let store = Self {
             path,
             maps: Mutex::new(HashMap::new()),
+            weapon_crater: Mutex::new(WeaponCraterProfile::default()),
         };
         store.load();
         store
@@ -579,6 +611,26 @@ impl BattleMemoryStore {
         for (k, v) in payload.maps.into_iter().take(MAX_STORE_MAPS) {
             guard.insert(k, v);
         }
+        *self.weapon_crater.lock().unwrap() = payload.weapon_crater;
+    }
+
+    pub fn get_weapon_crater_profile(&self) -> WeaponCraterProfile {
+        self.weapon_crater.lock().unwrap().clone()
+    }
+
+    pub fn observe_weapon_crater(
+        &self,
+        eroded_depth_u: f64,
+        eroded_width_u: f64,
+        shells_fired: u32,
+    ) -> WeaponCraterProfile {
+        let updated = {
+            let mut g = self.weapon_crater.lock().unwrap();
+            g.observe_crater(eroded_depth_u, eroded_width_u, shells_fired);
+            g.clone()
+        };
+        self.save();
+        updated
     }
 
     pub fn save(&self) {
@@ -596,8 +648,9 @@ impl BattleMemoryStore {
                 }
             }
             StorePayload {
-                schema: "1.0".to_string(),
+                schema: "1.1".to_string(),
                 maps: guard.clone(),
+                weapon_crater: self.weapon_crater.lock().unwrap().clone(),
             }
         };
         if let Some(parent) = p.parent() {
@@ -749,13 +802,111 @@ pub fn evaluate_previous_shot(
         };
     }
 
-    // 2. Combat shot HP delta check
+    // 2. Online weapon crater profiling & apples-to-apples floor erosion check
+    let mut crater_note = String::new();
+    let mut candidate_indestr_floor: Option<(f64, f64)> = None;
+    if let (Some(ref prev_mask), Some(prev_bnds)) =
+        (&last_shot.pre_terrain_mask, last_shot.pre_minimap_bounds)
+    {
+        if let Some(imp_norm) = last_shot.hit_point_norm.or(last_shot.enemy_xy_norm) {
+            let ups = if last_shot.units_per_screen > 1.0 {
+                last_shot.units_per_screen
+            } else {
+                FLIGHT_REF_UNITS_PER_SCREEN
+            };
+            if let Some((depth_u, width_u, area_u2)) = measure_crater_between_masks(
+                prev_mask,
+                prev_bnds,
+                last_shot.pre_terrain_scale,
+                cur_det,
+                imp_norm,
+                ups,
+            ) {
+                let shells = last_shot.shells_fired.max(1);
+                if area_u2 >= 0.10 && depth_u >= 0.14 {
+                    if let Some(store) = memory_store {
+                        match_memory.weapon_crater =
+                            store.observe_weapon_crater(depth_u, width_u, shells);
+                    } else {
+                        match_memory
+                            .weapon_crater
+                            .observe_crater(depth_u, width_u, shells);
+                    }
+                    if match_memory.weapon_crater.observations <= 3
+                        || match_memory.weapon_crater.observations % 4 == 0
+                    {
+                        crater_note = format!(
+                            "｜实测弹坑({shells}发) 深{depth_u:.2}×宽{width_u:.2}距 → 武器画像[{} 单发{:.2}×{:.2}]",
+                            match_memory.weapon_crater.shape_tag(),
+                            match_memory.weapon_crater.depth_per_shell_u,
+                            match_memory.weapon_crater.width_per_shell_u
+                        );
+                    }
+                } else if last_shot.was_pit_drop_shot
+                    && area_u2 < 0.08
+                    && (shells >= 3 || match_memory.weapon_crater.depth_per_shell_u >= 0.35)
+                {
+                    if let (Some(e_norm), Some(cur_mask), Some(cur_bnds)) = (
+                        last_shot.enemy_xy_norm,
+                        cur_det.terrain_mask.as_ref(),
+                        cur_det.minimap_bounds,
+                    ) {
+                        // Apples-to-apples floor solidity strictly BELOW enemy dot in prev_mask vs cur_mask
+                        let sc = if cur_det.terrain_scale > 0.0 {
+                            cur_det.terrain_scale
+                        } else {
+                            1.0
+                        };
+                        let mm_w = (cur_bnds.2.saturating_sub(cur_bnds.0) as f64).max(1.0);
+                        let mm_h = (cur_bnds.3.saturating_sub(cur_bnds.1) as f64).max(1.0);
+                        let cx = ((cur_bnds.0 as f64 + e_norm.0 * mm_w) * sc).round() as isize;
+                        let cy = ((cur_bnds.1 as f64 + e_norm.1 * mm_h) * sc).round() as isize;
+                        let rx = (5.0 * sc).round().max(3.0) as isize;
+                        let dy1 = (2.0 * sc).round().max(1.0) as isize;
+                        let dy2 = (14.0 * sc).round().max(6.0) as isize;
+                        let mut prev_s = 0usize;
+                        let mut cur_s = 0usize;
+                        let mut tot = 0usize;
+                        for dy in dy1..=dy2 {
+                            let yy = cy + dy;
+                            if yy < 0 || yy >= prev_mask.height as isize || yy >= cur_mask.height as isize {
+                                continue;
+                            }
+                            for dx in -rx..=rx {
+                                let xx = cx + dx;
+                                if xx < 0 || xx >= prev_mask.width as isize || xx >= cur_mask.width as isize {
+                                    continue;
+                                }
+                                tot += 1;
+                                if prev_mask.get(yy as usize, xx as usize) {
+                                    prev_s += 1;
+                                }
+                                if cur_mask.get(yy as usize, xx as usize) {
+                                    cur_s += 1;
+                                }
+                            }
+                        }
+                        if tot >= 12 {
+                            let prev_ratio = prev_s as f64 / tot as f64;
+                            let cur_ratio = cur_s as f64 / tot as f64;
+                            if prev_ratio >= 0.30 && cur_ratio >= prev_ratio - 0.06 {
+                                candidate_indestr_floor =
+                                    Some((e_norm.0, (e_norm.1 + 0.025).min(1.0)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Combat shot HP delta check
     let (cur_enemy_hp, cur_hp_src) = read_enemy_hp_ratio_with_source(cur_frame, match_team);
     let (Some(cur_hp), Some(prev_hp)) = (cur_enemy_hp, last_shot.enemy_hp_before) else {
         return ShotEvaluationResult {
             outcome: "unknown".to_string(),
             hp_drop: None,
-            summary: String::new(),
+            summary: crater_note.trim_start_matches('｜').to_string(),
             new_zone: None,
             new_band: None,
         };
@@ -764,7 +915,7 @@ pub fn evaluate_previous_shot(
         return ShotEvaluationResult {
             outcome: "unknown".to_string(),
             hp_drop: None,
-            summary: String::new(),
+            summary: crater_note.trim_start_matches('｜').to_string(),
             new_zone: None,
             new_band: None,
         };
@@ -776,7 +927,7 @@ pub fn evaluate_previous_shot(
         return ShotEvaluationResult {
             outcome: "unknown".to_string(),
             hp_drop: None,
-            summary: String::new(),
+            summary: crater_note.trim_start_matches('｜').to_string(),
             new_zone: None,
             new_band: None,
         };
@@ -787,11 +938,36 @@ pub fn evaluate_previous_shot(
         match_memory.shots_evaluated += 1;
         match_memory.shots_hit += 1;
         match_memory.consec_zero_dmg_digs = 0;
+        // Confirmed HIT on enemy + zero erosion directly underneath -> indestructible floor proven!
+        let mut indestr_floor_zone: Option<IndestructibleZone> = None;
+        if let Some(floor_pt) = candidate_indestr_floor {
+            let zone = IndestructibleZone {
+                nx: floor_pt.0,
+                ny: floor_pt.1,
+                radius: 0.062,
+                confirmations: 1,
+                last_seen_ts: now_unix_secs(),
+            };
+            if !match_memory
+                .indestructible_zones
+                .iter()
+                .any(|z| z.contains_norm(zone.nx, zone.ny, 0.01))
+            {
+                match_memory.indestructible_zones.push(zone.clone());
+            }
+            if let Some(store) = memory_store {
+                if !last_shot.map_fingerprint.is_empty() {
+                    store.record_indestructible_zone(&last_shot.map_fingerprint, &zone);
+                }
+            }
+            indestr_floor_zone = Some(zone);
+            crater_note = "｜🛡 敌方脚下受+2实弹轰击零损毁（确认不可破坏地基），已记档并切回双增伤输出！".to_string();
+        }
         return ShotEvaluationResult {
             outcome: "hit".to_string(),
             hp_drop: Some(hp_drop),
-            summary: format!("🎯 上回合命中确认（敌方血条下降 {:.1}%）", hp_drop * 100.0),
-            new_zone: None,
+            summary: format!("🎯 上回合命中确认（敌方血条下降 {:.1}%）{crater_note}", hp_drop * 100.0),
+            new_zone: indestr_floor_zone,
             new_band: None,
         };
     }
@@ -1447,7 +1623,29 @@ where
                     }
                 }
 
-                let mut score = attack_quality + (climb_u * 1.8).max(0.0) + world_clearance_bonus;
+                // Evaluate landing-pad structural foundation so we prefer thick/grounded platforms
+                // and NEVER escape from one crumbling thin bridge onto another thin void crust!
+                let land_found =
+                    analyze_terrain_foundation(det, (lx, ly), attack_params.units_per_screen);
+                let mut foundation_bonus = 0.0f64;
+                if let Some(ref lf) = land_found {
+                    if lf.true_void_to_bottom && lf.floor_thickness_u < 1.55 {
+                        if pit_escape || allow_elev_escape {
+                            continue;
+                        }
+                        foundation_bonus -= 22.0;
+                    } else if lf.grounded_to_bottom {
+                        foundation_bonus += if pit_escape { 26.0 } else { 14.0 };
+                    } else if !lf.true_void_to_bottom && lf.floor_thickness_u >= 2.2 {
+                        foundation_bonus += 10.0;
+                    }
+                    if lf.cliff_edge_dist_u <= 0.55 {
+                        foundation_bonus -= 14.0;
+                    }
+                }
+
+                let mut score =
+                    attack_quality + (climb_u * 1.8).max(0.0) + world_clearance_bonus + foundation_bonus;
                 if unlocks_clean {
                     score += 40.0;
                 } else if sector_trapped_backward {

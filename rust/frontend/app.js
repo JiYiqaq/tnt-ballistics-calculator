@@ -1165,6 +1165,9 @@
     $("pvp-props").checked = !!cfg.pvp_use_props;
     $("pvp-ult").checked = !!cfg.pvp_use_ult;
     $("pvp-ult-pierce").checked = !!cfg.pvp_ult_pierces_terrain;
+    if ($("pvp-crater-mode")) {
+      $("pvp-crater-mode").value = cfg.pvp_weapon_crater_mode || "auto";
+    }
     $("pvp-quick-flip").checked = !!cfg.pvp_quick_flip;
     $("pvp-auto-popups").checked = !!cfg.pvp_auto_popups;
 
@@ -1920,6 +1923,7 @@
           use_props: $("pvp-props").checked,
           use_ult: $("pvp-ult").checked,
           ult_pierces_terrain: $("pvp-ult-pierce").checked,
+          weapon_crater_mode: $("pvp-crater-mode")?.value || "auto",
           quick_flip: $("pvp-quick-flip").checked,
           auto_popups: $("pvp-auto-popups").checked,
         },

@@ -32,10 +32,11 @@ pub use loadout::{
     is_paperdoll_slot_occupied, is_room_or_hall_dock_screen, paperdoll_slots_changed,
 };
 pub use minimap::{
-    build_terrain_and_ceiling_masks, build_terrain_mask, check_trajectory_obstruction,
-    detect_border_merged_dot, detect_minimap_bounds, detect_minimap_bounds_ex, detect_minimap_dots,
-    detect_overhead_ceiling, detect_viewport_box, recommend_tiered_shots, DotCandidate,
-    MinimapTerrainCache, ObstructionResult, TierRecommendation, CANON_MM_H,
+    analyze_terrain_foundation, build_terrain_and_ceiling_masks, build_terrain_mask,
+    check_trajectory_obstruction, detect_border_merged_dot, detect_minimap_bounds,
+    detect_minimap_bounds_ex, detect_minimap_dots, detect_overhead_ceiling, detect_viewport_box,
+    recommend_tiered_shots, DotCandidate, MinimapTerrainCache, ObstructionResult,
+    TerrainFoundationAnalysis, TierRecommendation, CANON_MM_H,
 };
 pub use minimap_seg::{
     build_6ch_input_f32, build_6ch_input_f32_sized, configure_onnx_concurrency,
