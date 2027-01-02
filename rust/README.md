@@ -22,7 +22,7 @@ rust/
     ├── tnt-core/               # 物理弹道 ODE、300 点参考表、风力/全参校准、配置契约、私服注册表 (6 tests)
     ├── tnt-platform/           # Win32 窗口跟踪/GDI 抓屏、直连 ADB Smart-Socket、雷电多开管理、DPAPI 加密库、崩溃守护、脱敏反馈包 (5 tests)
     ├── tnt-vision/             # 无分支 HSV、FFT 模板 NCC、风标 OCR、HUD/血条/背包检测、ONNX 地形与顶棚分割 (6 tests)
-    ├── tnt-ai/                 # 力度条 OLS 在线标定、角度盘 OCR、道具槽位识别、越障/破障/纸飞机脱困、战局记忆 (6 tests)
+    ├── tnt-ai/                 # 力度条 OLS 在线标定、角度盘 OCR、道具槽位识别、越障/破障/飞行脱困、战局记忆 (11 tests)
     ├── tnt-automation/         # 对局录制与磁盘预算熔断、两阶段每日签到、战前装备核对、神枪手+自伤/真弹道状态机、多开看门狗编排 (5 tests)
     └── tnt-app/                # Tauri v2 桌面主程序、Win32 悬浮窗扩展样式、全局热键 (F2/F3/F4/F6)、全量 IPC 命令 (2 tests)
 ```

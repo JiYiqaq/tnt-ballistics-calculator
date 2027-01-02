@@ -106,7 +106,7 @@ tnt-app (GUI / 悬浮 HUD / 热键)
 | **Phase 1（已完成）** | 安装 `rustup` + MSVC；建立 `rust/Cargo.toml` 与 `tnt-core` | 物理弹道、300 点参考表、校准、隔离配置契约、区服表 + `golden/core_golden.json` + 性能基准 | `cargo test -p tnt-core` 6/6 全绿、`clippy -D warnings` 0 警告；300 点表求解提速 **37.4x**（`55.15 ms -> 1.475 ms`），精度一致 |
 | **Phase 2（已完成）** | `tnt-platform` | Win32 窗口跟踪/GDI 复用抓屏、直连 ADB Smart-Socket + raw/PNG 解码 + 后台抓帧、模拟器管理、DPAPI 保险库、输入监听、崩溃守护、隐私安全反馈包导出 | `cargo test -p tnt-platform` 5/5 全绿（含实机 Windows DPAPI 往返、隐私安全 ZIP 导出）、`clippy -D warnings` 0 警告 |
 | **Phase 3（已完成）** | `tnt-vision` | 拆分后的视觉管线 + FFT 模板 NCC + HUD/背包/风标检测 + `ort` 动态加载 `tnt_minimap_seg.onnx` 与地形缓存 | `cargo test -p tnt-vision` 4/4 全绿、`clippy -D warnings` 0 警告；Release 单帧冷 ONNX `33.28 ms`（提速 **2.33x**）、缓存帧 `7.43 ms`（提速 **10.45x**） |
-| **Phase 4（已完成）** | `tnt-ai` + `tnt-automation` | 力度条 OLS 标定、角度盘 OCR、道具槽位识别、越障/破障/纸飞机脱困、战局记忆、录制与磁盘熔断、两阶段签到、背包核对、神枪手+自伤/真弹道状态机、多开看门狗编排 | `tnt-ai` 5/5 + `tnt-automation` 3/3 全绿、`clippy -D warnings` 0 警告 |
+| **Phase 4（已完成）** | `tnt-ai` + `tnt-automation` | 力度条 OLS 标定、角度盘 OCR、道具槽位识别、越障/破障/飞行脱困、战局记忆、录制与磁盘熔断、两阶段签到、背包核对、神枪手+自伤/真弹道状态机、多开看门狗编排 | `tnt-ai` 5/5 + `tnt-automation` 3/3 全绿、`clippy -D warnings` 0 警告 |
 | **Phase 5（已完成）** | `tnt-app`（Tauri v2 + Win32 原生悬浮层） | 三模式主控台（`🎯 实时辅助` / `⚔ 对战 AI` / `🤖 挂机一条龙`）、HiDPI 弹道画布、Win32 `WS_EX_NOACTIVATE` 迷你浮窗 (`F2`)、全屏区域框选 (`F3`)、全局热键 (`F2/F3/F4/F6`)、设置标定与 DPAPI 账号库弹窗 | 全工作区 6 crates **24/24 测试全绿**、`clippy --workspace --all-targets -- -D warnings` **0 警告** |
 | **Phase 6（已完成）** | 打包 `rust/dist/` 独立便携包与隔离冒烟审计 | `rust/dist/TNT弹道计算器_Rust/`（13.85 MB 主程序 + `onnxruntime.dll` + ONNX + 22 模板 + 说明）与 `rust/release/TNT弹道计算器_Rust_v2.17.2.zip`（15.91 MB） | 隔离目录冷启 `231 ms` 出窗、零 panic、Python 数据目录与全部既有 `pytest` 100% 零回归 |
 

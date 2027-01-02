@@ -967,14 +967,14 @@ pub fn extract_world_surface_profile(
 }
 
 /// Empirically measured vertical offset from character shoe sole (`foot_ry`) up to the
-/// paper-airplane launch origin (mid-body / weapon hand height, ~28 px @ 1080p above shoes).
+/// TNT flight-skill launch origin (mid-body / weapon hand height, ~28 px @ 1080p above shoes).
 pub const FLIGHT_LAUNCH_Y_OFFSET_FROM_FOOT: f64 = -0.026;
 
 /// C-space obstacle inflation radius (in grid pixels, `1 px ≈ 4.8 px @ 1080p`) during near-field
-/// Paper Airplane climb: `ONNX edge tolerance (~5.6 px) + paper-airplane hitbox (~9 px) ≈ 14.5 px ≈ 3.0 grid px`.
+/// flight climb: `ONNX edge tolerance (~5.6 px) + flight projectile hitbox (~9 px) ≈ 14.5 px ≈ 3.0 grid px`.
 const FLIGHT_CLIMB_CSPACE_RADIUS_GRID: f64 = 3.0;
 
-/// Main-screen 7-ch ONNX context used to verify near-field Paper Airplane takeoff clearance
+/// Main-screen 7-ch ONNX context used to verify near-field TNT flight takeoff clearance
 /// (eliminates the coarse minimap's `t < 0.28s` blind hole that caused collisions with nearby walls/spokes/lips).
 #[derive(Debug, Clone)]
 pub struct WorldFlightTakeoffContext<'a> {
@@ -1001,7 +1001,7 @@ pub struct WorldFlightClearance {
     pub exited_top_sky: bool,
 }
 
-/// Ray-cast a candidate Paper Airplane trajectory `(angle_deg, force, facing_sign)` across the
+/// Ray-cast a candidate TNT flight-skill trajectory `(angle_deg, force, facing_sign)` across the
 /// high-resolution main-screen terrain segmentation (`solid_prob`, `384x160`), starting immediately
 /// outside the shooter's own chest bubble (`24 px` @ 1080p) with HUD-occlusion immunity.
 pub fn check_world_flight_takeoff_clearance(
@@ -1086,7 +1086,7 @@ pub fn check_world_flight_takeoff_clearance(
             continue;
         }
 
-        // Paper-airplane physical clearance disc (`3x3` grid ≈ `14x14 px` @ 1080p)
+        // Flight projectile physical clearance disc (`3x3` grid ≈ `14x14 px` @ 1080p)
         let center_p = ctx.solid_prob.get(gy, gx);
         let mut vis_cnt = 0usize;
         let mut solid_cnt = 0usize;
@@ -1154,7 +1154,7 @@ pub fn check_world_flight_takeoff_clearance(
             if local_clr < min_clear_grid {
                 min_clear_grid = local_clr;
             }
-            // C-space safety check: paper airplane (~9px radius) + ONNX edge margin (~5.6px)
+            // C-space safety check: flight projectile (~9px radius) + ONNX edge margin (~5.6px)
             // cannot skim closer than ~14.5 px (`3.0` grid px) to foreground terrain while climbing!
             if vy >= -0.05 && local_clr < FLIGHT_CLIMB_CSPACE_RADIUS_GRID {
                 return WorldFlightClearance {
