@@ -58,6 +58,19 @@ fn main() {
             for sc in [f2, f3, f4, f6] {
                 let _ = gs.register(sc);
             }
+            // Pre-warm both ONNX segmentation engines in a background thread so the main UI
+            // window and `get_bootstrap_state` become interactive immediately (<10ms).
+            let app_onnx = app.handle().clone();
+            let _ = std::thread::Builder::new()
+                .name("tnt-onnx-warmup".to_string())
+                .spawn(move || {
+                    let dto = commands::probe_onnx_status_blocking();
+                    {
+                        let st = app_onnx.state::<AppState>();
+                        *st.onnx_status.lock().unwrap() = dto.clone();
+                    }
+                    let _ = app_onnx.emit("onnx-status", &dto);
+                });
             Ok(())
         })
         .on_window_event(|window, event| {

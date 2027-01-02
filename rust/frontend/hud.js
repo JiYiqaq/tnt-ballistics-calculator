@@ -4,6 +4,9 @@
 
   const teamOrder = ["auto", "blue", "red"];
   let teamIdx = 0;
+  let lastTeamKey = "";
+  let lastWaitingHtml = "";
+  let lastTiersHtml = "";
 
   const shell = document.getElementById("hud-shell");
   const btnTeam = document.getElementById("hud-team");
@@ -27,6 +30,9 @@
   }
 
   function renderTeamBtn(team, autoLocked) {
+    const key = `${team}:${autoLocked ? 1 : 0}`;
+    if (key === lastTeamKey) return;
+    lastTeamKey = key;
     btnTeam.classList.remove("blue", "red", "auto");
     if (team === "blue") {
       btnTeam.classList.add("blue");
@@ -64,7 +70,11 @@
       lblWind.className = "hud-wind";
       lblWind.textContent = p.running ? (p.capture_status || "自动跟随中").slice(0, 11) : "按 F2 开启识别";
       lblWaiting.style.display = "flex";
-      lblWaiting.innerHTML = p.running ? "等待进入<br />战斗画面..." : "实时识别未开<br />按 F2 启动";
+      const waitHtml = p.running ? "等待进入<br />战斗画面..." : "实时识别未开<br />按 F2 启动";
+      if (waitHtml !== lastWaitingHtml) {
+        lastWaitingHtml = waitHtml;
+        lblWaiting.innerHTML = waitHtml;
+      }
       tiersWrap.style.display = "none";
       lblDial.style.display = "none";
       return;
@@ -104,7 +114,7 @@
     shell.classList.toggle("my-turn", !allBlocked && !charging && !!p.pass_visible);
 
     const tierCls = ["t-high", "t-half", "t-low"];
-    tiersWrap.innerHTML = tiers.slice(0, 3).map((t, idx) => {
+    const nextTiersHtml = tiers.slice(0, 3).map((t, idx) => {
       const kind = t.badge_kind || "clear";
       return `<div class="hud-tier ${tierCls[idx] || ""} ${kind}">
         <div class="hud-t-head">
@@ -117,6 +127,10 @@
         </div>
       </div>`;
     }).join("");
+    if (nextTiersHtml !== lastTiersHtml) {
+      lastTiersHtml = nextTiersHtml;
+      tiersWrap.innerHTML = nextTiersHtml;
+    }
 
     if (charging) {
       lblDial.style.display = "block";

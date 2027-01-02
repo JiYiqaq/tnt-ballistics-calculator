@@ -34,8 +34,8 @@ use crate::overlay_win32::{
     virtual_screen_rect,
 };
 use crate::state::{
-    annotate_target_on_frame, bump_enemy_counter, encode_frame_to_jpeg_data_url, AppState,
-    LiveAssistPayload, PickerCapture, TierCardDto,
+    bump_enemy_counter, encode_frame_to_jpeg_data_url, AppState, LiveAssistPayload, OnnxStatusDto,
+    PickerCapture, TierCardDto,
 };
 
 #[derive(Debug, Serialize)]
@@ -54,14 +54,6 @@ pub struct BootstrapPayload {
     pub hud_visible: bool,
     pub live_snapshot: LiveAssistPayload,
     pub installed_servers_by_instance: BTreeMap<String, Vec<String>>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct OnnxStatusDto {
-    pub available: bool,
-    pub model_path: Option<String>,
-    pub provider: String,
-    pub error: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,6 +140,7 @@ pub struct WorkerStatusDto {
     pub stats: AutoFarmStats,
     pub logs: Vec<String>,
     pub preview_url: Option<String>,
+    pub preview_seq: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,7 +228,8 @@ pub struct FeedbackExportDto {
     pub sessions_count: usize,
 }
 
-fn current_onnx_dto() -> OnnxStatusDto {
+/// Load & probe both ONNX Runtime sessions (must be called off the UI main thread).
+pub fn probe_onnx_status_blocking() -> OnnxStatusDto {
     let (available, detail) = get_onnx_seg_status();
     let world_ok = tnt_vision::is_world_terrain_onnx_available();
     let provider = if available && world_ok {
@@ -245,6 +239,7 @@ fn current_onnx_dto() -> OnnxStatusDto {
     };
     OnnxStatusDto {
         available,
+        initializing: false,
         model_path: resolve_model_path().map(|p| p.to_string_lossy().into_owned()),
         provider: provider.to_string(),
         error: if available { String::new() } else { detail },
@@ -255,6 +250,7 @@ fn current_onnx_dto() -> OnnxStatusDto {
 pub fn get_bootstrap_state(app: AppHandle, state: State<'_, AppState>) -> BootstrapPayload {
     let cfg = state.config.lock().unwrap().clone();
     let live_snap = state.live_snapshot.lock().unwrap().clone();
+    let onnx_status = state.onnx_status.lock().unwrap().clone();
     let hud_visible = app
         .get_webview_window("live-hud")
         .and_then(|w| w.is_visible().ok())
@@ -278,7 +274,7 @@ pub fn get_bootstrap_state(app: AppHandle, state: State<'_, AppState>) -> Bootst
         python_parity_baseline: PYTHON_PARITY_BASELINE.to_string(),
         data_dir: get_rust_user_data_dir().to_string_lossy().into_owned(),
         config: cfg,
-        onnx_status: current_onnx_dto(),
+        onnx_status,
         live_running: state.is_live_running(),
         pvp_running: state.is_pvp_running(),
         afk_running: state.is_afk_running(),
@@ -291,13 +287,16 @@ pub fn get_bootstrap_state(app: AppHandle, state: State<'_, AppState>) -> Bootst
 }
 
 #[tauri::command]
-pub fn save_app_config(
+pub async fn save_app_config(
     app: AppHandle,
     state: State<'_, AppState>,
     mut config: AppConfig,
 ) -> Result<AppConfig, String> {
     config.normalize();
-    config.save(None).map_err(|e| e.to_string())?;
+    let to_save = config.clone();
+    tauri::async_runtime::spawn_blocking(move || to_save.save(None).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())??;
     {
         let mut g = state.config.lock().unwrap();
         *g = config.clone();
@@ -314,13 +313,22 @@ pub fn set_active_tab(state: State<'_, AppState>, tab: String) {
     *g = match tab.as_str() {
         "pvp" => "pvp".to_string(),
         "afk" => "afk".to_string(),
+        "util" => "util".to_string(),
         _ => "assist".to_string(),
     };
 }
 
 #[tauri::command]
-pub fn get_onnx_status() -> OnnxStatusDto {
-    current_onnx_dto()
+pub async fn get_onnx_status(state: State<'_, AppState>) -> Result<OnnxStatusDto, String> {
+    let cur = state.onnx_status.lock().unwrap().clone();
+    if !cur.initializing {
+        return Ok(cur);
+    }
+    let dto = tauri::async_runtime::spawn_blocking(probe_onnx_status_blocking)
+        .await
+        .map_err(|e| e.to_string())?;
+    *state.onnx_status.lock().unwrap() = dto.clone();
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -370,10 +378,10 @@ pub fn compute_manual_ballistics_core(
 }
 
 #[tauri::command]
-pub fn compute_manual_ballistics(
+pub async fn compute_manual_ballistics(
     state: State<'_, AppState>,
     req: ManualBallisticsReq,
-) -> ManualBallisticsResp {
+) -> Result<ManualBallisticsResp, String> {
     let (params, a_min, a_max) = {
         let cfg = state.config.lock().unwrap();
         (
@@ -382,45 +390,60 @@ pub fn compute_manual_ballistics(
             cfg.angle_max,
         )
     };
-    compute_manual_ballistics_core(&params, a_min, a_max, &req)
+    tauri::async_runtime::spawn_blocking(move || {
+        compute_manual_ballistics_core(&params, a_min, a_max, &req)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn evaluate_active_reference_table(state: State<'_, AppState>) -> ReferenceTableEval {
+pub async fn evaluate_active_reference_table(
+    state: State<'_, AppState>,
+) -> Result<ReferenceTableEval, String> {
     let params = state.active_physics_params();
-    evaluate_reference_table(&params)
+    tauri::async_runtime::spawn_blocking(move || evaluate_reference_table(&params))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn run_calibration(
+pub async fn run_calibration(
     state: State<'_, AppState>,
     samples: Vec<CalibrationSample>,
     mode: String,
     apply_to_profile: Option<String>,
 ) -> Result<CalibrationReport, String> {
     let base = state.active_physics_params();
-    let report = if mode == "full" {
-        calibrate_full_params(&samples, &base, true).map_err(|e| e.to_string())?
-    } else {
-        calibrate_wind_accel(&samples, &base).map_err(|e| e.to_string())?
-    };
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        if mode == "full" {
+            calibrate_full_params(&samples, &base, true).map_err(|e| e.to_string())
+        } else {
+            calibrate_wind_accel(&samples, &base).map_err(|e| e.to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     if let Some(prof_name) = apply_to_profile.filter(|s| !s.trim().is_empty()) {
-        let mut cfg = state.config.lock().unwrap();
-        let existing_desc = cfg
-            .profiles
-            .iter()
-            .find(|p| p.name == prof_name)
-            .map(|p| p.description.clone())
-            .unwrap_or_else(|| "用户实测标定档".to_string());
-        cfg.upsert_profile(ServerProfile {
-            name: prof_name.clone(),
-            description: existing_desc,
-            params: report.params,
-            builtin: false,
-        });
-        cfg.active_profile = prof_name;
-        let _ = cfg.save(None);
+        let to_save = {
+            let mut cfg = state.config.lock().unwrap();
+            let existing_desc = cfg
+                .profiles
+                .iter()
+                .find(|p| p.name == prof_name)
+                .map(|p| p.description.clone())
+                .unwrap_or_else(|| "用户实测标定档".to_string());
+            cfg.upsert_profile(ServerProfile {
+                name: prof_name.clone(),
+                description: existing_desc,
+                params: report.params,
+                builtin: false,
+            });
+            cfg.active_profile = prof_name;
+            cfg.clone()
+        };
+        let _ = tauri::async_runtime::spawn_blocking(move || to_save.save(None)).await;
     }
     Ok(report)
 }
@@ -507,21 +530,25 @@ pub fn cycle_live_enemy(state: State<'_, AppState>) -> usize {
 }
 
 #[tauri::command]
-pub fn discover_game_windows() -> Vec<WindowItemDto> {
+pub async fn discover_game_windows() -> Result<Vec<WindowItemDto>, String> {
     let my_pid = std::process::id();
-    list_candidate_windows(Some(my_pid))
-        .into_iter()
-        .map(|w| WindowItemDto {
-            hwnd: w.hwnd,
-            label: w.label,
-            title: w.title,
-            x: w.rect.x,
-            y: w.rect.y,
-            width: w.rect.width,
-            height: w.rect.height,
-            priority: w.priority,
-        })
-        .collect()
+    tauri::async_runtime::spawn_blocking(move || {
+        list_candidate_windows(Some(my_pid))
+            .into_iter()
+            .map(|w| WindowItemDto {
+                hwnd: w.hwnd,
+                label: w.label,
+                title: w.title,
+                x: w.rect.x,
+                y: w.rect.y,
+                width: w.rect.width,
+                height: w.rect.height,
+                priority: w.priority,
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Hide the floating Mini HUD cleanly and notify the main window button state.
@@ -749,95 +776,115 @@ pub fn cancel_region_picker(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn list_emulator_instances(state: State<'_, AppState>) -> Vec<EmulatorInstanceDto> {
+pub async fn list_emulator_instances(
+    state: State<'_, AppState>,
+) -> Result<Vec<EmulatorInstanceDto>, String> {
     let adb_path = state.config.lock().unwrap().farm_adb_path.clone();
-    let mut mgr = EmulatorManager::new(&adb_path, "");
-    mgr.list_instances()
-        .into_iter()
-        .map(|i| EmulatorInstanceDto {
-            running: i.is_running(),
-            booting: i.is_booting(),
-            display_label: i.display_label(),
-            instance_key: i.instance_key(),
-            preferred_serial: i.preferred_serial(),
-            index: i.index,
-            name: i.name,
-            android_state: i.android_state,
-            width: i.width,
-            height: i.height,
-        })
-        .collect()
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut mgr = EmulatorManager::new(&adb_path, "");
+        mgr.list_instances()
+            .into_iter()
+            .map(|i| EmulatorInstanceDto {
+                running: i.is_running(),
+                booting: i.is_booting(),
+                display_label: i.display_label(),
+                instance_key: i.instance_key(),
+                preferred_serial: i.preferred_serial(),
+                index: i.index,
+                name: i.name,
+                android_state: i.android_state,
+                width: i.width,
+                height: i.height,
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn list_adb_devices(state: State<'_, AppState>, adb_path: Option<String>) -> Vec<AdbDeviceDto> {
+pub async fn list_adb_devices(
+    state: State<'_, AppState>,
+    adb_path: Option<String>,
+) -> Result<Vec<AdbDeviceDto>, String> {
     let path_str = adb_path.unwrap_or_else(|| state.config.lock().unwrap().farm_adb_path.clone());
-    let resolved = discover_adb_executable(&path_str)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or(path_str);
-    let mut drv = AdbDriver::new(&resolved, "");
-    drv.list_devices(true)
-        .into_iter()
-        .map(|d| AdbDeviceDto {
-            display_label: d.display_label(),
-            serial: d.serial,
-            state: d.state,
-            model: d.model,
-            width: d.width,
-            height: d.height,
-        })
-        .collect()
+    tauri::async_runtime::spawn_blocking(move || {
+        let resolved = discover_adb_executable(&path_str)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or(path_str);
+        let mut drv = AdbDriver::new(&resolved, "");
+        drv.list_devices(true)
+            .into_iter()
+            .map(|d| AdbDeviceDto {
+                display_label: d.display_label(),
+                serial: d.serial,
+                state: d.state,
+                model: d.model,
+                width: d.width,
+                height: d.height,
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn scan_emulator_packages(
+pub async fn scan_emulator_packages(
     state: State<'_, AppState>,
     emulator_index: u32,
 ) -> Result<Value, String> {
     let adb_path = state.config.lock().unwrap().farm_adb_path.clone();
-    let mut mgr = EmulatorManager::new(&adb_path, "");
-    let inst = mgr.get_instance(emulator_index);
-    let mut drv = if let Some(ref i) = inst {
-        mgr.bind_driver_for_instance(i)
-            .ok_or_else(|| format!("模拟器 [{}] 未开机或 ADB 尚未就绪", i.index))?
-    } else {
-        let mut d = AdbDriver::new(&adb_path, "");
-        if d.connect_first_available("").is_none() {
-            return Err("未发现在线 ADB 模拟器".to_string());
-        }
-        d
-    };
-    let pkgs = drv.list_third_party_packages();
-    let key = inst
-        .map(|i| i.instance_key())
-        .unwrap_or_else(|| format!("ldplayer:{emulator_index}"));
-    let mut reg = state.registry.lock().unwrap();
-    reg.record_scanned_packages(&key, &pkgs);
-    for srv in &mut reg.servers {
-        if pkgs.iter().any(|p| p == &srv.package_name) && srv.launcher_component.trim().is_empty() {
-            let comp = drv.resolve_launcher_component(&srv.package_name);
-            if !comp.is_empty() {
-                srv.launcher_component = comp;
+    let registry = Arc::clone(&state.registry);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut mgr = EmulatorManager::new(&adb_path, "");
+        let inst = mgr.get_instance(emulator_index);
+        let mut drv = if let Some(ref i) = inst {
+            mgr.bind_driver_for_instance(i)
+                .ok_or_else(|| format!("模拟器 [{}] 未开机或 ADB 尚未就绪", i.index))?
+        } else {
+            let mut d = AdbDriver::new(&adb_path, "");
+            if d.connect_first_available("").is_none() {
+                return Err("未发现在线 ADB 模拟器".to_string());
+            }
+            d
+        };
+        let pkgs = drv.list_third_party_packages();
+        let key = inst
+            .map(|i| i.instance_key())
+            .unwrap_or_else(|| format!("ldplayer:{emulator_index}"));
+        let mut reg = registry.lock().unwrap();
+        reg.record_scanned_packages(&key, &pkgs);
+        for srv in &mut reg.servers {
+            if pkgs.iter().any(|p| p == &srv.package_name)
+                && srv.launcher_component.trim().is_empty()
+            {
+                let comp = drv.resolve_launcher_component(&srv.package_name);
+                if !comp.is_empty() {
+                    srv.launcher_component = comp;
+                }
             }
         }
-    }
-    let _ = reg.save();
-    let matched: Vec<String> = reg
-        .installed_servers_for_instance(&key)
-        .into_iter()
-        .map(|s| s.server_id.clone())
-        .collect();
-    let unreg = reg.unregistered_packages_for_instance(&key);
-    Ok(json!({
-        "instance_key": key,
-        "packages_count": pkgs.len(),
-        "matched_servers": matched,
-        "unregistered_packages": unreg,
-    }))
+        let _ = reg.save();
+        let matched: Vec<String> = reg
+            .installed_servers_for_instance(&key)
+            .into_iter()
+            .map(|s| s.server_id.clone())
+            .collect();
+        let unreg = reg.unregistered_packages_for_instance(&key);
+        Ok(json!({
+            "instance_key": key,
+            "packages_count": pkgs.len(),
+            "matched_servers": matched,
+            "unregistered_packages": unreg,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn start_battle_ai(
+pub async fn start_battle_ai(
     app: AppHandle,
     state: State<'_, AppState>,
     req: StartBattleAiReq,
@@ -951,9 +998,8 @@ pub fn start_battle_ai(
         let _ = app_stat.emit("pvp-stats", st);
     }))
     .with_on_frame(Arc::new(move |frame, target| {
-        let marked = annotate_target_on_frame(frame, target);
-        if let Some(url) = encode_frame_to_jpeg_data_url(&marked, 640, 360, 72) {
-            *prev_c.lock().unwrap() = Some(url);
+        if let Ok(mut slot) = prev_c.lock() {
+            slot.update_throttled(frame, target, 380);
         }
     }))
     .with_on_stopped(Arc::new(move |reason| {
@@ -982,12 +1028,23 @@ pub fn stop_battle_ai(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-pub fn get_battle_ai_status(state: State<'_, AppState>) -> WorkerStatusDto {
+pub fn get_battle_ai_status(
+    state: State<'_, AppState>,
+    since_preview_seq: Option<u64>,
+    include_logs: Option<bool>,
+) -> WorkerStatusDto {
+    let (preview_seq, preview_url) = state.pvp_preview.lock().unwrap().snapshot_since(since_preview_seq);
+    let logs = if include_logs.unwrap_or(true) {
+        state.pvp_logs.lock().unwrap().iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
     WorkerStatusDto {
         running: state.is_pvp_running(),
         stats: state.pvp_stats.lock().unwrap().clone(),
-        logs: state.pvp_logs.lock().unwrap().iter().cloned().collect(),
-        preview_url: state.pvp_preview.lock().unwrap().clone(),
+        logs,
+        preview_url,
+        preview_seq,
     }
 }
 
@@ -997,7 +1054,7 @@ pub fn clear_battle_ai_logs(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn start_afk_orchestrator(
+pub async fn start_afk_orchestrator(
     app: AppHandle,
     state: State<'_, AppState>,
     req: StartAfkReq,
@@ -1107,9 +1164,8 @@ pub fn start_afk_orchestrator(
         let _ = app_stat.emit("afk-stats", st);
     }))
     .with_on_frame(Arc::new(move |frame, target| {
-        let marked = annotate_target_on_frame(frame, target);
-        if let Some(url) = encode_frame_to_jpeg_data_url(&marked, 640, 360, 72) {
-            *prev_c.lock().unwrap() = Some(url);
+        if let Ok(mut slot) = prev_c.lock() {
+            slot.update_throttled(frame, target, 380);
         }
     }))
     .with_on_ledger_updated(Arc::new(move || {
@@ -1136,12 +1192,23 @@ pub fn stop_afk_orchestrator(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-pub fn get_afk_status(state: State<'_, AppState>) -> WorkerStatusDto {
+pub fn get_afk_status(
+    state: State<'_, AppState>,
+    since_preview_seq: Option<u64>,
+    include_logs: Option<bool>,
+) -> WorkerStatusDto {
+    let (preview_seq, preview_url) = state.afk_preview.lock().unwrap().snapshot_since(since_preview_seq);
+    let logs = if include_logs.unwrap_or(true) {
+        state.afk_logs.lock().unwrap().iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
     WorkerStatusDto {
         running: state.is_afk_running(),
         stats: state.afk_stats.lock().unwrap().clone(),
-        logs: state.afk_logs.lock().unwrap().iter().cloned().collect(),
-        preview_url: state.afk_preview.lock().unwrap().clone(),
+        logs,
+        preview_url,
+        preview_seq,
     }
 }
 
@@ -1151,7 +1218,7 @@ pub fn clear_afk_logs(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn start_city_utility(
+pub async fn start_city_utility(
     app: AppHandle,
     state: State<'_, AppState>,
     req: StartCityUtilityReq,
@@ -1258,9 +1325,8 @@ pub fn start_city_utility(
         let _ = app_stat.emit("util-stats", st);
     }))
     .with_on_frame(Arc::new(move |frame, target| {
-        let marked = annotate_target_on_frame(frame, target);
-        if let Some(url) = encode_frame_to_jpeg_data_url(&marked, 640, 360, 72) {
-            *prev_c.lock().unwrap() = Some(url);
+        if let Ok(mut slot) = prev_c.lock() {
+            slot.update_throttled(frame, target, 380);
         }
     }))
     .with_on_stopped(Arc::new(move |reason| {
@@ -1284,16 +1350,27 @@ pub fn stop_city_utility(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-pub fn get_city_utility_status(state: State<'_, AppState>) -> WorkerStatusDto {
+pub fn get_city_utility_status(
+    state: State<'_, AppState>,
+    since_preview_seq: Option<u64>,
+    include_logs: Option<bool>,
+) -> WorkerStatusDto {
     let mut stats = state.util_stats.lock().unwrap().clone();
     if stats.utility_task.is_empty() {
         stats.utility_task = state.util_task.lock().unwrap().clone();
     }
+    let (preview_seq, preview_url) = state.util_preview.lock().unwrap().snapshot_since(since_preview_seq);
+    let logs = if include_logs.unwrap_or(true) {
+        state.util_logs.lock().unwrap().iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
     WorkerStatusDto {
         running: state.is_util_running(),
         stats,
-        logs: state.util_logs.lock().unwrap().iter().cloned().collect(),
-        preview_url: state.util_preview.lock().unwrap().clone(),
+        logs,
+        preview_url,
+        preview_seq,
     }
 }
 
@@ -1484,7 +1561,7 @@ pub fn reset_account_today(
 }
 
 #[tauri::command]
-pub fn export_feedback_zip(
+pub async fn export_feedback_zip(
     state: State<'_, AppState>,
     reveal: bool,
 ) -> Result<FeedbackExportDto, String> {
@@ -1525,25 +1602,29 @@ pub fn export_feedback_zip(
         ui_logs.insert("util_console".to_string(), util_txt);
     }
 
-    let opts = FeedbackExportOptions {
-        config: Some(&cfg),
-        active_mode: &active_mode,
-        ui_console_logs: ui_logs,
-        ..Default::default()
-    };
-    let res = export_feedback_bundle(&opts, None, None::<fn(usize, usize, u64, u64, &str)>)
-        .map_err(|e| e.to_string())?;
-    if reveal {
-        let _ = reveal_file_in_explorer(&res.zip_path);
-    }
-    Ok(FeedbackExportDto {
-        zip_path: res.zip_path.to_string_lossy().into_owned(),
-        size_bytes: res.size_bytes,
-        file_count: res.included_files.len(),
-        matches_count: res.matches_count,
-        auto_matches_count: res.auto_matches_count,
-        sessions_count: res.sessions_count,
+    tauri::async_runtime::spawn_blocking(move || {
+        let opts = FeedbackExportOptions {
+            config: Some(&cfg),
+            active_mode: &active_mode,
+            ui_console_logs: ui_logs,
+            ..Default::default()
+        };
+        let res = export_feedback_bundle(&opts, None, None::<fn(usize, usize, u64, u64, &str)>)
+            .map_err(|e| e.to_string())?;
+        if reveal {
+            let _ = reveal_file_in_explorer(&res.zip_path);
+        }
+        Ok(FeedbackExportDto {
+            zip_path: res.zip_path.to_string_lossy().into_owned(),
+            size_bytes: res.size_bytes,
+            file_count: res.included_files.len(),
+            matches_count: res.matches_count,
+            auto_matches_count: res.auto_matches_count,
+            sessions_count: res.sessions_count,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Global hotkey dispatch (`F2` / `F3` / `F4` / `F6`).

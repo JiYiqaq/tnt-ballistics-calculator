@@ -444,6 +444,53 @@ fn test_fft_template_ncc_and_hud_helpers() {
         let got = clamp_safe_target_xy(inp[0], inp[1]);
         assert!((got.0 - exp[0]).abs() < 1e-4 && (got.1 - exp[1]).abs() < 1e-4);
     }
+
+    // Verify both spatial fast-path AND packed 4-FFT path match exact brute-force NCC
+    let make_textured = |w: u32, h: u32, seed: u32| -> RgbFrame {
+        let mut f = RgbFrame::filled(w, h, [0, 0, 0]);
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x.wrapping_mul(37) ^ y.wrapping_mul(91) ^ seed).wrapping_mul(2654435761)) >> 24;
+                let p = ((y * w + x) * 3) as usize;
+                f.data[p] = v as u8;
+                f.data[p + 1] = v.wrapping_mul(3) as u8;
+                f.data[p + 2] = (v ^ 0x5A) as u8;
+            }
+        }
+        f
+    };
+
+    // Case A: small ROI -> exercises spatial direct fast-path (oh*ow*th*tw <= 360_000)
+    let mut small_bg = make_textured(240, 160, 11);
+    let small_tpl = make_textured(14, 10, 99);
+    for ty in 0..small_tpl.height {
+        for tx in 0..small_tpl.width {
+            let s = ((ty * small_tpl.width + tx) * 3) as usize;
+            let d = (((55 + ty) * small_bg.width + (82 + tx)) * 3) as usize;
+            small_bg.data[d..d + 3].copy_from_slice(&small_tpl.data[s..s + 3]);
+        }
+    }
+    let small_hit = match_template_ncc(&small_bg, &small_tpl, Some([0.25, 0.25, 0.55, 0.55]), 160)
+        .expect("spatial fast-path NCC hit");
+    assert!(small_hit.2 > 0.999, "spatial NCC score expected ~1.0, got {}", small_hit.2);
+    assert!((small_hit.0 * 240.0 - 89.0).abs() < 1.0);
+    assert!((small_hit.1 * 160.0 - 60.0).abs() < 1.0);
+
+    // Case B: large ROI -> exercises packed 4-FFT path with non-trivial background
+    let mut large_bg = make_textured(640, 360, 23);
+    let large_tpl = make_textured(42, 34, 77);
+    for ty in 0..large_tpl.height {
+        for tx in 0..large_tpl.width {
+            let s = ((ty * large_tpl.width + tx) * 3) as usize;
+            let d = (((142 + ty) * large_bg.width + (318 + tx)) * 3) as usize;
+            large_bg.data[d..d + 3].copy_from_slice(&large_tpl.data[s..s + 3]);
+        }
+    }
+    let large_hit = match_template_ncc(&large_bg, &large_tpl, None, 360)
+        .expect("packed 4-FFT NCC hit");
+    assert!(large_hit.2 > 0.999, "4-FFT NCC score expected ~1.0, got {}", large_hit.2);
+    assert!((large_hit.0 * 640.0 - 339.0).abs() < 1.0);
+    assert!((large_hit.1 * 360.0 - 159.0).abs() < 1.0);
 }
 
 #[test]

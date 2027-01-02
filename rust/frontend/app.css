@@ -8,10 +8,10 @@
 
 :root {
   --mica-base: #eef2f8;
-  --glass-card: rgba(255, 255, 255, 0.80);
-  --glass-card-solid: rgba(255, 255, 255, 0.92);
-  --glass-tile: rgba(255, 255, 255, 0.58);
-  --glass-tile-hover: rgba(255, 255, 255, 0.88);
+  --glass-card: rgba(255, 255, 255, 0.90);
+  --glass-card-solid: rgba(255, 255, 255, 0.96);
+  --glass-tile: rgba(255, 255, 255, 0.68);
+  --glass-tile-hover: rgba(255, 255, 255, 0.92);
   --glass-subtle: rgba(15, 23, 42, 0.045);
   --glass-subtle-hover: rgba(15, 23, 42, 0.075);
 
@@ -418,15 +418,14 @@ body {
 /* ==================== Frosted Glass Cards & Hero Banners ==================== */
 .card {
   background: var(--glass-card);
-  backdrop-filter: blur(18px);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
   padding: 11px 14px;
+  contain: layout style;
 }
 
 .hero-bar {
   background: var(--glass-card-solid);
-  backdrop-filter: blur(18px);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
   padding: 8px 14px;
@@ -543,7 +542,7 @@ kbd {
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.045), inset 0 1px 0 rgba(255, 255, 255, 0.95);
   cursor: pointer;
   white-space: nowrap;
-  transition: all 0.13s ease;
+  transition: background-color 0.1s ease, border-color 0.1s ease, color 0.1s ease;
 }
 
 .btn:hover:not(:disabled) {
@@ -934,12 +933,11 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
 .tier-card {
   background: var(--glass-card);
-  backdrop-filter: blur(16px);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-card);
   padding: 8px 13px 7px;
   cursor: pointer;
-  transition: transform 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+  transition: transform 0.12s ease, box-shadow 0.12s ease, background-color 0.12s ease;
 }
 
 .tier-card:hover {
@@ -1173,8 +1171,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   position: absolute;
   left: 8px;
   top: 8px;
-  background: rgba(18, 22, 33, 0.78);
-  backdrop-filter: blur(8px);
+  background: rgba(18, 22, 33, 0.86);
   color: #cbd5e1;
   font-size: 11px;
   padding: 3px 9px;
@@ -1278,7 +1275,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
   overflow-y: auto;
   border: 1px solid rgba(15, 23, 42, 0.075);
   border-radius: 9px;
-  background: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.84);
+  contain: layout style;
 }
 
 table.data-table {
@@ -1430,7 +1428,6 @@ table.data-table tbody tr.selected {
 
 .kpi-tile {
   background: var(--glass-card);
-  backdrop-filter: blur(14px);
   border-radius: 10px;
   box-shadow: var(--shadow-card);
   padding: 8px 11px;
@@ -1438,6 +1435,7 @@ table.data-table tbody tr.selected {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  contain: layout style;
 }
 
 .kpi-k {
@@ -1579,7 +1577,7 @@ table.data-table tbody tr.selected {
 
 .console-log {
   flex: 1;
-  background: rgba(244, 246, 250, 0.78);
+  background: rgba(244, 246, 250, 0.86);
   color: #27303f;
   border: 1px solid rgba(15, 23, 42, 0.075);
   font-family: var(--font-mono);
@@ -1591,6 +1589,7 @@ table.data-table tbody tr.selected {
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;
+  contain: layout style;
 }
 
 /* ==================== Custom Equipment Chips ==================== */
@@ -1639,8 +1638,7 @@ table.data-table tbody tr.selected {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 23, 42, 0.28);
-  backdrop-filter: blur(6px);
+  background: rgba(15, 23, 42, 0.34);
   display: none;
   align-items: center;
   justify-content: center;
@@ -1654,8 +1652,7 @@ table.data-table tbody tr.selected {
 .modal-card {
   width: min(756px, 92vw);
   max-height: 86vh;
-  background: rgba(248, 250, 253, 0.96);
-  backdrop-filter: blur(22px);
+  background: rgba(248, 250, 253, 0.98);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-modal);
   display: flex;
@@ -1771,8 +1768,7 @@ table.data-table tbody tr.selected {
   position: fixed;
   bottom: 18px;
   right: 18px;
-  background: rgba(22, 27, 38, 0.92);
-  backdrop-filter: blur(12px);
+  background: rgba(22, 27, 38, 0.95);
   color: #f8fafc;
   padding: 9px 15px;
   border-radius: 10px;

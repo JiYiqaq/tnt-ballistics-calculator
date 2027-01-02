@@ -27,10 +27,10 @@ use tnt_vision::{
     detect_battle_info_rows, detect_inworld_character_hp_bar, detect_inworld_character_hp_bar_raw,
     detect_login_or_splash_screen, detect_pass_button, detect_room_matching_countdown,
     detect_server_disconnected_banner, detect_settlement_or_popup, detect_start_game_button,
-    detect_startup_crash_report_screen, detect_turn_countdown, reassign_team_on_detection,
-    AnalyzeRoisOptions, FrameDetection, InWorldHpBar, MinimapTerrainCache, RgbF32,
-    SceneClassification, SceneTracker, MINIMAP_ROI, PASS_ROI, SCENE_BATTLE, SCENE_LOADING,
-    SCENE_ROOM, TALL_MINIMAP_ROI, WIND_ROI,
+    detect_startup_crash_report_screen, detect_turn_countdown, populate_detection_terrain,
+    reassign_team_on_detection, AnalyzeRoisOptions, FrameDetection, InWorldHpBar,
+    MinimapTerrainCache, RgbF32, SceneClassification, SceneTracker, MINIMAP_ROI, PASS_ROI,
+    SCENE_BATTLE, SCENE_LOADING, SCENE_ROOM, TALL_MINIMAP_ROI, WIND_ROI,
 };
 
 use crate::recorder::{
@@ -1362,8 +1362,8 @@ struct FarmerWorker {
 
     started_at: Instant,
     scene_tracker: SceneTracker,
-    terrain_cache: MinimapTerrainCache,
-    tall_terrain_cache: MinimapTerrainCache,
+    terrain_cache: Arc<MinimapTerrainCache>,
+    tall_terrain_cache: Arc<MinimapTerrainCache>,
     power_calibrator: PowerChargeCalibrator,
     match_recorder: AutoBattleMatchRecorder,
     battle_memory_store: BattleMemoryStore,
@@ -1457,8 +1457,8 @@ impl FarmerWorker {
             on_stopped,
             started_at: Instant::now(),
             scene_tracker: SceneTracker::default(),
-            terrain_cache: MinimapTerrainCache::new(5, 2),
-            tall_terrain_cache: MinimapTerrainCache::new(5, 2),
+            terrain_cache: Arc::new(MinimapTerrainCache::new(5, 2)),
+            tall_terrain_cache: Arc::new(MinimapTerrainCache::new(5, 2)),
             power_calibrator,
             match_recorder,
             battle_memory_store: BattleMemoryStore::new(mem_path),
@@ -1669,7 +1669,12 @@ impl FarmerWorker {
         }
     }
 
-    fn analyze_battle_frame(&self, frame: &RgbFrame) -> (SceneClassification, FrameDetection) {
+    fn analyze_battle_frame(
+        &self,
+        frame: &RgbFrame,
+        need_terrain: bool,
+        require_enemy_in_box: bool,
+    ) -> (SceneClassification, FrameDetection) {
         let small = Self::subsample_rgb_f32(frame);
         let mm_rgb = Self::crop_rgb_f32(frame, MINIMAP_ROI);
         let wind_rgb = Self::crop_rgb_f32(frame, WIND_ROI);
@@ -1697,7 +1702,7 @@ impl FarmerWorker {
             return (scene_cls, det);
         }
 
-        let skip_terrain = self.config.combat_mode != "ballistic_ai";
+        let skip_terrain = !need_terrain || self.config.combat_mode != "ballistic_ai";
         let mut det = analyze_rois(
             &mm_rgb,
             &wind_rgb,
@@ -1734,7 +1739,15 @@ impl FarmerWorker {
             (-0.05..=1.05).contains(&u) && (-0.05..=1.05).contains(&v)
         };
 
-        if det.box_rect.is_none() || det.enemy_dot.is_none() || !frames_enemy(&det) {
+        // Only fall back to TALL_MINIMAP_ROI when standard minimap actually misses geometry
+        // (or in sniper enemy-camera mode when enemy dot isn't framed inside box_rect).
+        // Avoids running 2x full minimap + ONNX analysis on ~95% of ballistic_ai frames!
+        let need_tall_fallback = det.box_rect.is_none()
+            || det.enemy_dot.is_none()
+            || (!require_enemy_in_box && det.self_dot.is_none())
+            || (require_enemy_in_box && !frames_enemy(&det));
+
+        if need_tall_fallback {
             let mm_tall = Self::crop_rgb_f32(frame, TALL_MINIMAP_ROI);
             let mut det_tall = analyze_rois(
                 &mm_tall,
@@ -1775,14 +1788,21 @@ impl FarmerWorker {
                 + dot_q(det_tall.self_dot.as_ref())
                 + dot_q(det_tall.enemy_dot.as_ref())
                 + tall_bezel;
-            if frames_enemy(&det_tall)
-                || (!frames_enemy(&det)
-                    && det_tall.box_rect.is_some()
-                    && det_tall.enemy_dot.is_some()
-                    && det.enemy_dot.is_none())
-                || (det.box_rect.is_none() && det_tall.box_rect.is_some())
-                || (!frames_enemy(&det) && det_tall.box_rect.is_some() && tall_q > std_q + 0.25)
-            {
+            let prefer_tall = if require_enemy_in_box {
+                frames_enemy(&det_tall)
+                    || (!frames_enemy(&det)
+                        && det_tall.box_rect.is_some()
+                        && det_tall.enemy_dot.is_some()
+                        && det.enemy_dot.is_none())
+                    || (det.box_rect.is_none() && det_tall.box_rect.is_some())
+                    || (!frames_enemy(&det) && det_tall.box_rect.is_some() && tall_q > std_q + 0.25)
+            } else {
+                (det.box_rect.is_none() && det_tall.box_rect.is_some())
+                    || (det.self_dot.is_none() && det_tall.self_dot.is_some())
+                    || (det.enemy_dot.is_none() && det_tall.enemy_dot.is_some())
+                    || (det_tall.box_rect.is_some() && tall_q > std_q + 0.25)
+            };
+            if prefer_tall {
                 det_tall.used_tall_minimap = true;
                 det = det_tall;
             }
@@ -2077,7 +2097,7 @@ impl FarmerWorker {
             };
 
         for (i, f) in eval_slice.iter().enumerate() {
-            let (_, det) = self.analyze_battle_frame(f);
+            let (_, det) = self.analyze_battle_frame(f, false, true);
             if let Some(hint) = project_enemy_from_minimap(&det, Some(f), Some(enemy_team)) {
                 minimap_hint = Some(hint);
             }
@@ -2380,7 +2400,7 @@ impl FarmerWorker {
             }
         }
 
-        let (_, mut det_post) = self.analyze_battle_frame(&latest_frame);
+        let (_, mut det_post) = self.analyze_battle_frame(&latest_frame, false, true);
         let post_hint = project_enemy_from_minimap(&det_post, Some(&latest_frame), Some(enemy_team));
         let eff_hint = post_hint.or(minimap_hint);
         let bar_post =
@@ -2890,6 +2910,16 @@ impl FarmerWorker {
         if self.match_team != prev_team {
             reassign_team_on_detection(&mut det, &self.match_team, 0, self.config.units_per_screen);
         }
+        // Populate ONNX minimap terrain lazily only when entering our actionable turn (skipping all opponent-turn frames).
+        if det.terrain_mask.is_none() {
+            let (roi, cache) = if det.used_tall_minimap {
+                (TALL_MINIMAP_ROI, &self.tall_terrain_cache)
+            } else {
+                (MINIMAP_ROI, &self.terrain_cache)
+            };
+            let mm_rgb = Self::crop_rgb_f32(&frame, roi);
+            populate_detection_terrain(&mut det, &mm_rgb, Some(cache));
+        }
         let params = self.config.physics_params.unwrap_or(PhysicsParams {
             units_per_screen: self.config.units_per_screen,
             ..Default::default()
@@ -2914,6 +2944,8 @@ impl FarmerWorker {
         let units_per_screen = self.config.units_per_screen;
         let match_team = self.match_team.clone();
         let stop_flag = Arc::clone(&self.stop_flag);
+        let turn_terrain_cache = Arc::clone(&self.terrain_cache);
+        let turn_tall_cache = Arc::clone(&self.tall_terrain_cache);
 
         let (rep, obs_span) = {
             let mut exec = BallisticTurnExecutor::new(
@@ -2952,7 +2984,7 @@ impl FarmerWorker {
                 let wi = Self::crop_rgb_f32(fr, WIND_ROI);
                 let pa = Self::crop_rgb_f32(fr, PASS_ROI);
                 let va = fr.width as f64 / (fr.height.max(1) as f64);
-                analyze_rois(
+                let mut d = analyze_rois(
                     &mm,
                     &wi,
                     &AnalyzeRoisOptions {
@@ -2961,9 +2993,34 @@ impl FarmerWorker {
                         viewport_aspect: Some(va),
                         pass_rgb: Some(&pa),
                         roi_h_frac: MINIMAP_ROI[3] - MINIMAP_ROI[1],
+                        terrain_cache: Some(&turn_terrain_cache),
                         ..Default::default()
                     },
-                )
+                );
+                if d.box_rect.is_none() || d.self_dot.is_none() || d.enemy_dot.is_none() {
+                    let mm_tall = Self::crop_rgb_f32(fr, TALL_MINIMAP_ROI);
+                    let mut d_tall = analyze_rois(
+                        &mm_tall,
+                        &wi,
+                        &AnalyzeRoisOptions {
+                            units_per_screen,
+                            self_team: &match_team,
+                            viewport_aspect: Some(va),
+                            pass_rgb: Some(&pa),
+                            roi_h_frac: TALL_MINIMAP_ROI[3] - TALL_MINIMAP_ROI[1],
+                            terrain_cache: Some(&turn_tall_cache),
+                            ..Default::default()
+                        },
+                    );
+                    if (d.box_rect.is_none() && d_tall.box_rect.is_some())
+                        || (d.self_dot.is_none() && d_tall.self_dot.is_some())
+                        || (d.enemy_dot.is_none() && d_tall.enemy_dot.is_some())
+                    {
+                        d_tall.used_tall_minimap = true;
+                        d = d_tall;
+                    }
+                }
+                d
             });
             let r = exec.execute_turn(
                 frame.clone(),
@@ -3091,7 +3148,7 @@ impl FarmerWorker {
             self.capture_fail_streak = 0;
             self.emit_frame(&frame, None);
 
-            let (mut scene_cls, det) = self.analyze_battle_frame(&frame);
+            let (mut scene_cls, det) = self.analyze_battle_frame(&frame, false, false);
             let (pre_settle_kind, _) = detect_settlement_or_popup(&frame, SCENE_LOADING);
             if matches!(pre_settle_kind, "score_table" | "card_flip" | "vs_loading") {
                 scene_cls = SceneClassification {

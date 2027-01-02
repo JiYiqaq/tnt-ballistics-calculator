@@ -56,6 +56,17 @@
     batchModalCaller: "afk",
     hudVisible: false,
     activeTab: "assist",
+
+    // Incremental render & preview polling caches
+    lastLiveViewRev: 0,
+    lastLiveRunningUi: null,
+    lastPvpRunningUi: null,
+    lastAfkRunningUi: null,
+    lastUtilRunningUi: null,
+    lastUtilTaskUi: null,
+    pvpPreviewSeq: 0,
+    afkPreviewSeq: 0,
+    utilPreviewSeq: 0,
   };
 
   let toastTimer = null;
@@ -228,11 +239,15 @@
     const rect = canvas.getBoundingClientRect();
     if (rect.width < 20 || rect.height < 20) return;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
 
     const ctx = canvas.getContext("2d");
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const W = rect.width;
     const H = rect.height;
 
@@ -627,16 +642,19 @@
   function applyLivePayload(p) {
     if (!p) return;
     state.liveRunning = !!p.running;
-    const dot = $("nav-dot-assist");
-    if (dot) dot.classList.toggle("on", state.liveRunning);
-    syncTitlebarLivePill();
-    const btn = $("btn-live-toggle");
-    if (state.liveRunning) {
-      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 停止实时识别 <kbd>F2</kbd>`;
-      btn.className = "btn btn-danger";
-    } else {
-      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 开始实时识别 <kbd>F2</kbd>`;
-      btn.className = "btn btn-primary";
+    if (state.lastLiveRunningUi !== state.liveRunning) {
+      state.lastLiveRunningUi = state.liveRunning;
+      const dot = $("nav-dot-assist");
+      if (dot) dot.classList.toggle("on", state.liveRunning);
+      syncTitlebarLivePill();
+      const btn = $("btn-live-toggle");
+      if (state.liveRunning) {
+        btn.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 停止实时识别 <kbd>F2</kbd>`;
+        btn.className = "btn btn-danger";
+      } else {
+        btn.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 开始实时识别 <kbd>F2</kbd>`;
+        btn.className = "btn btn-primary";
+      }
     }
 
     const stPill = $("lbl-live-status");
@@ -645,6 +663,7 @@
     $("lbl-frame-ms").textContent = p.frame_ms ? `${p.frame_ms.toFixed(1)} ms` : "-- ms";
 
     if (!p.running) {
+      state.lastLiveViewRev = 0;
       $("live-minimap-row").style.display = "none";
       $("live-dial-bar").style.display = "none";
       $("tele-warn").style.display = "none";
@@ -691,12 +710,16 @@
     }
 
     if (p.dx != null && p.dy != null) {
-      state.lastDx = p.dx;
-      state.lastDy = p.dy;
-      state.lastWindEff = p.wind_eff || 0;
-      state.lastCustomPoints = [];
-      renderTierCards(p.tiers || []);
-      renderStrategyTable(p.strategies || []);
+      const viewRev = p.view_revision || 0;
+      if (viewRev === 0 || viewRev !== state.lastLiveViewRev) {
+        state.lastLiveViewRev = viewRev;
+        state.lastDx = p.dx;
+        state.lastDy = p.dy;
+        state.lastWindEff = p.wind_eff || 0;
+        state.lastCustomPoints = [];
+        renderTierCards(p.tiers || []);
+        renderStrategyTable(p.strategies || []);
+      }
     }
   }
 
@@ -938,17 +961,34 @@
   }
 
   // ==================== PvP & AFK Monitor Rendering ====================
+  function setPreviewImage(boxId, alt, previewUrl) {
+    if (!previewUrl) return;
+    const box = $(boxId);
+    if (!box) return;
+    let img = box.querySelector("img");
+    if (!img) {
+      box.textContent = "";
+      img = document.createElement("img");
+      img.alt = alt;
+      box.appendChild(img);
+    }
+    img.src = previewUrl;
+  }
+
   function renderPvpStats(running, st, previewUrl) {
     state.pvpRunning = !!running;
-    const dot = $("nav-dot-pvp");
-    if (dot) dot.classList.toggle("on", state.pvpRunning);
-    syncTitlebarLivePill();
-    setPvpControlsLocked(state.pvpRunning);
-    const btn = $("btn-pvp-toggle");
-    btn.innerHTML = running
-      ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 急停 AI 对战 <kbd>F4</kbd>`
-      : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 一键全自动 AI 对战 <kbd>F4</kbd>`;
-    btn.className = running ? "btn btn-danger btn-hero" : "btn btn-primary btn-hero";
+    if (state.lastPvpRunningUi !== state.pvpRunning) {
+      state.lastPvpRunningUi = state.pvpRunning;
+      const dot = $("nav-dot-pvp");
+      if (dot) dot.classList.toggle("on", state.pvpRunning);
+      syncTitlebarLivePill();
+      setPvpControlsLocked(state.pvpRunning);
+      const btn = $("btn-pvp-toggle");
+      btn.innerHTML = state.pvpRunning
+        ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 急停 AI 对战 <kbd>F4</kbd>`
+        : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 一键全自动 AI 对战 <kbd>F4</kbd>`;
+      btn.className = state.pvpRunning ? "btn btn-danger btn-hero" : "btn btn-primary btn-hero";
+    }
 
     if (st) {
       const lbl = $("pvp-state-label");
@@ -965,22 +1005,23 @@
       $("pvp-state-label").textContent = "待命中";
       $("pvp-state-label").className = "monitor-state";
     }
-    if (previewUrl) {
-      $("pvp-preview-box").innerHTML = `<img src="${previewUrl}" alt="对战实时画面" />`;
-    }
+    setPreviewImage("pvp-preview-box", "对战实时画面", previewUrl);
   }
 
   function renderAfkStats(running, st, previewUrl) {
     state.afkRunning = !!running;
-    const dot = $("nav-dot-afk");
-    if (dot) dot.classList.toggle("on", state.afkRunning);
-    syncTitlebarLivePill();
-    setAfkControlsLocked(state.afkRunning);
-    const btn = $("btn-afk-toggle");
-    btn.innerHTML = running
-      ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 急停挂机 <kbd>F4</kbd>`
-      : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 一键全自动挂机 <kbd>F4</kbd>`;
-    btn.className = running ? "btn btn-danger btn-hero" : "btn btn-primary btn-hero";
+    if (state.lastAfkRunningUi !== state.afkRunning) {
+      state.lastAfkRunningUi = state.afkRunning;
+      const dot = $("nav-dot-afk");
+      if (dot) dot.classList.toggle("on", state.afkRunning);
+      syncTitlebarLivePill();
+      setAfkControlsLocked(state.afkRunning);
+      const btn = $("btn-afk-toggle");
+      btn.innerHTML = state.afkRunning
+        ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 急停挂机 <kbd>F4</kbd>`
+        : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 一键全自动挂机 <kbd>F4</kbd>`;
+      btn.className = state.afkRunning ? "btn btn-danger btn-hero" : "btn btn-primary btn-hero";
+    }
 
     if (st) {
       const lbl = $("afk-state-label");
@@ -998,9 +1039,7 @@
       $("afk-state-label").textContent = "已停止";
       $("afk-state-label").className = "monitor-state";
     }
-    if (previewUrl) {
-      $("afk-preview-box").innerHTML = `<img src="${previewUrl}" alt="挂机实时画面" />`;
-    }
+    setPreviewImage("afk-preview-box", "挂机实时画面", previewUrl);
   }
 
   // ==================== Tab 4: City Utilities Rendering & Controls ====================
@@ -1053,29 +1092,33 @@
     } else if (!running) {
       state.utilActiveTask = "";
     }
-    const dot = $("nav-dot-util");
-    if (dot) dot.classList.toggle("on", state.utilRunning);
-    syncTitlebarLivePill();
-    setUtilControlsLocked(state.utilRunning);
+    if (state.lastUtilRunningUi !== state.utilRunning || state.lastUtilTaskUi !== state.utilActiveTask) {
+      state.lastUtilRunningUi = state.utilRunning;
+      state.lastUtilTaskUi = state.utilActiveTask;
+      const dot = $("nav-dot-util");
+      if (dot) dot.classList.toggle("on", state.utilRunning);
+      syncTitlebarLivePill();
+      setUtilControlsLocked(state.utilRunning);
 
-    const luckyBtn = $("btn-util-lucky");
-    const packBtn = $("btn-util-pack");
-    const luckyRunning = state.utilRunning && state.utilActiveTask === "lucky_star";
-    const packRunning = state.utilRunning && state.utilActiveTask === "treasure_pack";
+      const luckyBtn = $("btn-util-lucky");
+      const packBtn = $("btn-util-pack");
+      const luckyRunning = state.utilRunning && state.utilActiveTask === "lucky_star";
+      const packRunning = state.utilRunning && state.utilActiveTask === "treasure_pack";
 
-    if (luckyBtn) {
-      luckyBtn.disabled = packRunning;
-      luckyBtn.className = luckyRunning ? "btn btn-danger btn-tool-go" : "btn btn-primary btn-tool-go";
-      luckyBtn.innerHTML = luckyRunning
-        ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 停止抽幸运星`
-        : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 开始抽幸运星`;
-    }
-    if (packBtn) {
-      packBtn.disabled = luckyRunning;
-      packBtn.className = packRunning ? "btn btn-danger btn-tool-go" : "btn btn-primary btn-tool-go";
-      packBtn.innerHTML = packRunning
-        ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 停止开宝物礼包`
-        : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 开始开宝物礼包`;
+      if (luckyBtn) {
+        luckyBtn.disabled = packRunning;
+        luckyBtn.className = luckyRunning ? "btn btn-danger btn-tool-go" : "btn btn-primary btn-tool-go";
+        luckyBtn.innerHTML = luckyRunning
+          ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 停止抽幸运星`
+          : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 开始抽幸运星`;
+      }
+      if (packBtn) {
+        packBtn.disabled = luckyRunning;
+        packBtn.className = packRunning ? "btn btn-danger btn-tool-go" : "btn btn-primary btn-tool-go";
+        packBtn.innerHTML = packRunning
+          ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 停止开宝物礼包`
+          : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 开始开宝物礼包`;
+      }
     }
 
     if (st) {
@@ -1092,15 +1135,48 @@
       $("util-state-label").textContent = "待命中";
       $("util-state-label").className = "monitor-state";
     }
-    if (previewUrl) {
-      $("util-preview-box").innerHTML = `<img src="${previewUrl}" alt="实用工具实时画面" />`;
+    setPreviewImage("util-preview-box", "实用工具实时画面", previewUrl);
+  }
+
+  const MAX_CONSOLE_LINES = 300;
+  const consoleBuffers = new Map();
+  const consoleDirty = new Set();
+  let consoleRafId = 0;
+
+  function flushConsoles() {
+    consoleRafId = 0;
+    for (const elId of consoleDirty) {
+      const el = $(elId);
+      const buf = consoleBuffers.get(elId);
+      if (el && buf) {
+        el.textContent = buf.join("\n");
+        el.scrollTop = el.scrollHeight;
+      }
     }
+    consoleDirty.clear();
   }
 
   function appendConsoleLine(elId, line) {
+    let buf = consoleBuffers.get(elId);
+    if (!buf) {
+      buf = [];
+      consoleBuffers.set(elId, buf);
+    }
+    buf.push(line);
+    if (buf.length > MAX_CONSOLE_LINES) {
+      buf.splice(0, buf.length - MAX_CONSOLE_LINES);
+    }
+    consoleDirty.add(elId);
+    if (!consoleRafId) {
+      consoleRafId = requestAnimationFrame(flushConsoles);
+    }
+  }
+
+  function clearConsole(elId) {
+    consoleBuffers.set(elId, []);
+    consoleDirty.delete(elId);
     const el = $(elId);
-    el.textContent += (el.textContent ? "\n" : "") + line;
-    el.scrollTop = el.scrollHeight;
+    if (el) el.textContent = "";
   }
 
   // ==================== Modal Helpers ====================
@@ -2231,7 +2307,7 @@
   $("btn-pvp-toggle").addEventListener("click", togglePvpAi);
   $("btn-pvp-clear-log").addEventListener("click", async () => {
     await invoke("clear_battle_ai_logs");
-    $("pvp-log").textContent = "";
+    clearConsole("pvp-log");
   });
 
   // AFK controls
@@ -2286,7 +2362,7 @@
   $("btn-afk-toggle").addEventListener("click", toggleAfk);
   $("btn-afk-clear-log").addEventListener("click", async () => {
     await invoke("clear_afk_logs");
-    $("afk-log").textContent = "";
+    clearConsole("afk-log");
   });
 
   // Tab 4: City Utility segmented controls & two independent action buttons
@@ -2386,17 +2462,42 @@
   $("btn-util-pack")?.addEventListener("click", () => toggleCityUtility("treasure_pack"));
   $("btn-util-clear-log")?.addEventListener("click", async () => {
     await invoke("clear_city_utility_logs");
-    $("util-log").textContent = "";
+    clearConsole("util-log");
   });
 
+  function applyOnnxStatus(st) {
+    if (!st) return;
+    const onnxEl = $("lbl-onnx");
+    const onnxTxt = $("lbl-onnx-text");
+    if (!onnxEl) return;
+    if (st.available) {
+      if (onnxTxt) onnxTxt.textContent = "ONNX 地形引擎就绪";
+      onnxEl.classList.add("ok");
+      onnxEl.title = `${st.provider}\n${st.model_path || ""}`;
+    } else if (st.initializing) {
+      if (onnxTxt) onnxTxt.textContent = "ONNX 引擎预热中...";
+      onnxEl.classList.remove("ok");
+      onnxEl.title = st.provider || "后台异步加载地形语义分割模型";
+    } else {
+      if (onnxTxt) onnxTxt.textContent = "ONNX 未启用";
+      onnxEl.classList.remove("ok");
+      onnxEl.title = st.error || "未发现 onnxruntime.dll 或模型";
+    }
+  }
+
   // ==================== Tauri Event Subscriptions & Periodic Preview Poll ====================
+  listen("onnx-status", (ev) => applyOnnxStatus(ev.payload));
   listen("live-update", (ev) => applyLivePayload(ev.payload));
   listen("hud-visibility", (ev) => syncHudButton(ev.payload));
   listen("pvp-log", (ev) => appendConsoleLine("pvp-log", ev.payload));
   listen("pvp-stats", (ev) => renderPvpStats(true, ev.payload, null));
   listen("pvp-stopped", async (ev) => {
     try {
-      const st = await invoke("get_battle_ai_status");
+      const st = await invoke("get_battle_ai_status", {
+        sincePreviewSeq: state.pvpPreviewSeq,
+        includeLogs: false,
+      });
+      if (st.preview_seq != null) state.pvpPreviewSeq = st.preview_seq;
       renderPvpStats(false, st.stats, st.preview_url);
     } catch (_) {
       renderPvpStats(false, null, null);
@@ -2407,7 +2508,11 @@
   listen("afk-stats", (ev) => renderAfkStats(true, ev.payload, null));
   listen("afk-stopped", async (ev) => {
     try {
-      const st = await invoke("get_afk_status");
+      const st = await invoke("get_afk_status", {
+        sincePreviewSeq: state.afkPreviewSeq,
+        includeLogs: false,
+      });
+      if (st.preview_seq != null) state.afkPreviewSeq = st.preview_seq;
       renderAfkStats(false, st.stats, st.preview_url);
     } catch (_) {
       renderAfkStats(false, null, null);
@@ -2418,7 +2523,11 @@
   listen("util-stats", (ev) => renderUtilStats(true, ev.payload, null));
   listen("util-stopped", async (ev) => {
     try {
-      const st = await invoke("get_city_utility_status");
+      const st = await invoke("get_city_utility_status", {
+        sincePreviewSeq: state.utilPreviewSeq,
+        includeLogs: false,
+      });
+      if (st.preview_seq != null) state.utilPreviewSeq = st.preview_seq;
       renderUtilStats(false, st.stats, st.preview_url);
     } catch (_) {
       renderUtilStats(false, null, null);
@@ -2450,22 +2559,50 @@
     }
   });
 
+  let pollInFlight = false;
   setInterval(async () => {
-    if (state.pvpRunning) {
-      const st = await invoke("get_battle_ai_status");
-      renderPvpStats(st.running, st.stats, st.preview_url);
-    }
-    if (state.afkRunning) {
-      const st = await invoke("get_afk_status");
-      renderAfkStats(st.running, st.stats, st.preview_url);
-    }
-    if (state.utilRunning) {
-      const st = await invoke("get_city_utility_status");
-      renderUtilStats(st.running, st.stats, st.preview_url);
+    if (pollInFlight) return;
+    if (!state.pvpRunning && !state.afkRunning && !state.utilRunning) return;
+    pollInFlight = true;
+    try {
+      if (state.pvpRunning) {
+        const st = await invoke("get_battle_ai_status", {
+          sincePreviewSeq: state.pvpPreviewSeq,
+          includeLogs: false,
+        });
+        if (st.preview_seq != null) state.pvpPreviewSeq = st.preview_seq;
+        renderPvpStats(st.running, st.stats, st.preview_url);
+      }
+      if (state.afkRunning) {
+        const st = await invoke("get_afk_status", {
+          sincePreviewSeq: state.afkPreviewSeq,
+          includeLogs: false,
+        });
+        if (st.preview_seq != null) state.afkPreviewSeq = st.preview_seq;
+        renderAfkStats(st.running, st.stats, st.preview_url);
+      }
+      if (state.utilRunning) {
+        const st = await invoke("get_city_utility_status", {
+          sincePreviewSeq: state.utilPreviewSeq,
+          includeLogs: false,
+        });
+        if (st.preview_seq != null) state.utilPreviewSeq = st.preview_seq;
+        renderUtilStats(st.running, st.stats, st.preview_url);
+      }
+    } catch (_) {
+    } finally {
+      pollInFlight = false;
     }
   }, 600);
 
-  window.addEventListener("resize", drawTrajectoryCanvas);
+  let resizeRafId = 0;
+  window.addEventListener("resize", () => {
+    if (resizeRafId) return;
+    resizeRafId = requestAnimationFrame(() => {
+      resizeRafId = 0;
+      drawTrajectoryCanvas();
+    });
+  });
 
   // ==================== Bootstrap ====================
   async function init() {
@@ -2473,17 +2610,7 @@
     $("lbl-version").textContent = `v${boot.app_version}`;
     $("settings-modal-title").textContent = `基础与采集设置 · v${boot.app_version}`;
     state.installedByInstance = boot.installed_servers_by_instance || {};
-
-    const onnxEl = $("lbl-onnx");
-    const onnxTxt = $("lbl-onnx-text");
-    if (boot.onnx_status.available) {
-      if (onnxTxt) onnxTxt.textContent = "ONNX 地形引擎就绪";
-      onnxEl.classList.add("ok");
-      onnxEl.title = `${boot.onnx_status.provider}\n${boot.onnx_status.model_path || ""}`;
-    } else {
-      if (onnxTxt) onnxTxt.textContent = "ONNX 未启用";
-      onnxEl.title = boot.onnx_status.error || "未发现 onnxruntime.dll 或模型";
-    }
+    applyOnnxStatus(boot.onnx_status);
 
     syncConfigToUi(boot.config);
     syncHudButton(boot.hud_visible);

@@ -6,7 +6,7 @@ use tnt_platform::frame::RgbFrame;
 use crate::hud::{detect_room_matching_countdown, detect_start_game_button};
 use crate::image_ops::RgbF32;
 use crate::scene::{classify_game_scene, SCENE_ROOM};
-use crate::templates::{load_template_rgb, match_template_ncc};
+use crate::templates::{load_template_arc, match_template_ncc};
 use crate::{MINIMAP_ROI, WIND_ROI};
 
 /// Calibrated 1920x1080 normalized centers of the 6x6 item grid inside `我的背包`.
@@ -376,7 +376,7 @@ pub fn detect_login_or_splash_screen(frame: &RgbFrame) -> &'static str {
 }
 
 pub fn is_bag_open(frame: &RgbFrame) -> bool {
-    let Some(tpl) = load_template_rgb("assets/templates/common/hdr_my_bag.png") else {
+    let Some(tpl) = load_template_arc("assets/templates/common/hdr_my_bag.png") else {
         return false;
     };
     match_template_ncc(frame, &tpl, Some([0.13, 0.03, 0.32, 0.12]), 1080)
@@ -421,7 +421,7 @@ pub fn find_dock_bag_button(frame: &RgbFrame) -> Option<(f64, f64)> {
         "assets/templates/common/dock_bag_btn.png",
         "assets/templates/common/room_dock_bag_btn.png",
     ] {
-        if let Some(tpl) = load_template_rgb(rel) {
+        if let Some(tpl) = load_template_arc(rel) {
             if let Some((cx, cy, sc)) =
                 match_template_ncc(frame, &tpl, Some([0.42, 0.87, 0.96, 0.998]), 1080)
             {
@@ -441,14 +441,14 @@ pub fn is_room_or_hall_dock_screen(frame: &RgbFrame) -> bool {
     if detect_start_game_button(frame).0 || detect_room_matching_countdown(frame).0 {
         return true;
     }
-    if let Some(tpl) = load_template_rgb("assets/templates/common/btn_create_room.png") {
+    if let Some(tpl) = load_template_arc("assets/templates/common/btn_create_room.png") {
         if match_template_ncc(frame, &tpl, Some([0.55, 0.75, 0.66, 0.82]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.80)
         {
             return true;
         }
     }
-    if let Some(tpl) = load_template_rgb("assets/templates/common/hall_arena_mode_hdr.png") {
+    if let Some(tpl) = load_template_arc("assets/templates/common/hall_arena_mode_hdr.png") {
         if match_template_ncc(frame, &tpl, Some([0.20, 0.22, 0.40, 0.35]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.70)
         {

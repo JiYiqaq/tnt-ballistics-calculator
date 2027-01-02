@@ -10,8 +10,8 @@ use std::sync::atomic::AtomicBool;
 use tnt_core::profiles::AppConfig;
 use tnt_platform::account_vault::{dpapi_decrypt_str, dpapi_encrypt_str, AccountVault};
 use tnt_platform::adb_driver::{
-    canonical_emulator_key, decode_raw_screencap, deduplicate_adb_devices, escape_adb_input_text,
-    parse_adb_devices_output, parse_top_package_from_dumpsys, AdbDevice,
+    canonical_emulator_key, decode_adb_framebuffer, decode_raw_screencap, deduplicate_adb_devices,
+    escape_adb_input_text, parse_adb_devices_output, parse_top_package_from_dumpsys, AdbDevice,
 };
 use tnt_platform::crash_guard::install_crash_handlers;
 use tnt_platform::emulator_manager::parse_ldconsole_list2;
@@ -113,6 +113,61 @@ fn adb_escaping_device_dedup_and_raw_screencap_decoding() {
     raw_bgra[8..12].copy_from_slice(&5u32.to_le_bytes());
     let frame_bgra = decode_raw_screencap(&raw_bgra).expect("BGRA decode failed");
     assert_eq!(frame_bgra.pixel(0, 0), Some([30, 20, 10]));
+
+    // ADB framebuffer: v2 (56-byte header, RGBA_8888) and v1 (52-byte header, BGRA_8888)
+    let mut fb_v2 = Vec::with_capacity(56 + (w * h * 4) as usize);
+    for val in [
+        2u32, // version=2
+        32,   // bpp
+        1,    // color_space
+        w * h * 4,
+        w,
+        h,
+        0,
+        8, // red
+        16,
+        8, // blue
+        8,
+        8, // green
+        24,
+        8, // alpha
+    ] {
+        fb_v2.extend_from_slice(&val.to_le_bytes());
+    }
+    for _ in 0..(w * h) {
+        fb_v2.extend_from_slice(&[12, 34, 56, 255]);
+    }
+    let dec_v2 = decode_adb_framebuffer(&fb_v2).expect("framebuffer v2 RGBA decode failed");
+    assert_eq!((dec_v2.width, dec_v2.height), (160, 120));
+    assert_eq!(dec_v2.pixel(15, 20), Some([12, 34, 56]));
+
+    let mut fb_v1 = Vec::with_capacity(52 + (w * h * 4) as usize);
+    for val in [
+        1u32, // version=1
+        32,   // bpp
+        w * h * 4,
+        w,
+        h,
+        16,
+        8, // red at byte 2 (BGRA)
+        0,
+        8, // blue at byte 0
+        8,
+        8, // green at byte 1
+        24,
+        8, // alpha
+    ] {
+        fb_v1.extend_from_slice(&val.to_le_bytes());
+    }
+    for _ in 0..(w * h) {
+        fb_v1.extend_from_slice(&[90, 80, 70, 255]);
+    }
+    let dec_v1 = decode_adb_framebuffer(&fb_v1).expect("framebuffer v1 BGRA decode failed");
+    assert_eq!(dec_v1.pixel(0, 0), Some([70, 80, 90]));
+
+    // Invalid / truncated framebuffer headers must return None cleanly
+    assert!(decode_adb_framebuffer(&fb_v2[..32]).is_none());
+    assert!(decode_adb_framebuffer(&fb_v2[..100]).is_none());
 
     let dev = AdbDevice {
         serial: "emulator-5554".into(),

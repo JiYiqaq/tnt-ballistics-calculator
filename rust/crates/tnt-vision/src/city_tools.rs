@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tnt_platform::frame::RgbFrame;
 
 use crate::loadout::{is_cell_occupied, BAG_GRID_COLS, BAG_GRID_ROWS};
-use crate::templates::{load_template_rgb, match_template_ncc};
+use crate::templates::{load_template_arc, match_template_ncc};
 
 // ---- Template asset paths (1920x1080 calibrated) ----
 
@@ -339,7 +339,7 @@ fn decode_white_digits_from_gray(
 
 /// Locate the top-right Main City `幸运星` icon dynamically.
 pub fn find_city_lucky_star_button(frame: &RgbFrame) -> (f64, f64, f64) {
-    let Some(tpl) = load_template_rgb(TPL_CITY_LUCKY_STAR_BTN) else {
+    let Some(tpl) = load_template_arc(TPL_CITY_LUCKY_STAR_BTN) else {
         return (
             CITY_LUCKY_STAR_BTN_FALLBACK_XY.0,
             CITY_LUCKY_STAR_BTN_FALLBACK_XY.1,
@@ -367,14 +367,14 @@ pub fn find_city_lucky_star_button(frame: &RgbFrame) -> (f64, f64, f64) {
 
 /// Return `true` if the `超级幸运星` modal window is currently open on screen.
 pub fn detect_lucky_star_open(frame: &RgbFrame) -> bool {
-    if let Some(tpl) = load_template_rgb(TPL_HDR_LUCKY_STAR) {
+    if let Some(tpl) = load_template_arc(TPL_HDR_LUCKY_STAR) {
         if match_template_ncc(frame, &tpl, Some([0.13, 0.06, 0.30, 0.15]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.74)
         {
             return true;
         }
     }
-    if let Some(tpl) = load_template_rgb(TPL_LBL_LUCKY_STAR_COUNT) {
+    if let Some(tpl) = load_template_arc(TPL_LBL_LUCKY_STAR_COUNT) {
         if match_template_ncc(frame, &tpl, Some([0.62, 0.12, 0.76, 0.20]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.76)
         {
@@ -387,7 +387,7 @@ pub fn detect_lucky_star_open(frame: &RgbFrame) -> bool {
 /// Read the remaining `幸运星星: N` integer in the top-right header of `超级幸运星`.
 /// Remains completely unobstructed even when the `恭喜你！` result popup is visible.
 pub fn read_lucky_star_remaining(frame: &RgbFrame) -> Option<u32> {
-    let roi = if let Some(tpl) = load_template_rgb(TPL_LBL_LUCKY_STAR_COUNT) {
+    let roi = if let Some(tpl) = load_template_arc(TPL_LBL_LUCKY_STAR_COUNT) {
         if let Some((rx, ry, sc)) =
             match_template_ncc(frame, &tpl, Some([0.62, 0.12, 0.76, 0.20]), 1080)
         {
@@ -414,7 +414,7 @@ pub fn read_lucky_star_remaining(frame: &RgbFrame) -> Option<u32> {
 /// Returns `Some((cx, cy, is_idle_ready))` where `is_idle_ready` is `true` when the bright
 /// golden outer glow is present (wheel stopped and ready to click) vs `false` while spinning.
 pub fn detect_lucky_start_button(frame: &RgbFrame) -> Option<(f64, f64, bool)> {
-    let tpl = load_template_rgb(TPL_BTN_LUCKY_START)?;
+    let tpl = load_template_arc(TPL_BTN_LUCKY_START)?;
     let (rx, ry, sc) = match_template_ncc(frame, &tpl, Some([0.28, 0.29, 0.41, 0.47]), 1080)?;
     if sc < 0.72 {
         return None;
@@ -471,18 +471,27 @@ pub struct LuckyPopupState {
 /// Detect either the standard `恭喜你！` Lucky Star reward popup OR a special/rebate confirm popup
 /// (e.g. `点券返利` jackpot modal with `确定` / close `×`) centered over the wheel.
 pub fn detect_lucky_popup(frame: &RgbFrame) -> Option<LuckyPopupState> {
-    let hdr_congrats = load_template_rgb(TPL_HDR_LUCKY_CONGRATS).is_some_and(|tpl| {
+    detect_lucky_popup_with_open_hint(frame, None)
+}
+
+/// Variant of [`detect_lucky_popup`] accepting an already-computed `detect_lucky_star_open` result
+/// so callers like `detect_lifecycle_screen` never run duplicate template checks on the same frame.
+pub fn detect_lucky_popup_with_open_hint(
+    frame: &RgbFrame,
+    lucky_open_hint: Option<bool>,
+) -> Option<LuckyPopupState> {
+    let hdr_congrats = load_template_arc(TPL_HDR_LUCKY_CONGRATS).is_some_and(|tpl| {
         match_template_ncc(frame, &tpl, Some([0.29, 0.28, 0.42, 0.40]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.74)
     });
-    let retry_btn = load_template_rgb(TPL_BTN_LUCKY_RETRY).and_then(|tpl| {
+    let retry_btn = load_template_arc(TPL_BTN_LUCKY_RETRY).and_then(|tpl| {
         match_template_ncc(frame, &tpl, Some([0.42, 0.58, 0.58, 0.72]), 1080)
             .filter(|(_, _, sc)| *sc >= 0.74)
             .map(|(rx, ry, _)| (rx, ry))
     });
     if hdr_congrats || retry_btn.is_some() {
         let confirm_btn = if retry_btn.is_none() {
-            load_template_rgb(TPL_BTN_DARK_CONFIRM).and_then(|tpl| {
+            load_template_arc(TPL_BTN_DARK_CONFIRM).and_then(|tpl| {
                 match_template_ncc(frame, &tpl, Some([0.38, 0.52, 0.62, 0.76]), 1080)
                     .filter(|(_, _, sc)| *sc >= 0.76)
                     .map(|(rx, ry, _)| (rx, ry))
@@ -501,8 +510,9 @@ pub fn detect_lucky_popup(frame: &RgbFrame) -> Option<LuckyPopupState> {
 
     // Fallback for special/rebate jackpot modals (`点券返利` etc.) that use a centered `确 定` button
     // over an open `超级幸运星` window while covering `开始 START`.
-    if detect_lucky_star_open(frame) && detect_lucky_start_button(frame).is_none() {
-        let confirm_btn = load_template_rgb(TPL_BTN_DARK_CONFIRM).and_then(|tpl| {
+    let lucky_open = lucky_open_hint.unwrap_or_else(|| detect_lucky_star_open(frame));
+    if lucky_open && detect_lucky_start_button(frame).is_none() {
+        let confirm_btn = load_template_arc(TPL_BTN_DARK_CONFIRM).and_then(|tpl| {
             match_template_ncc(frame, &tpl, Some([0.36, 0.50, 0.64, 0.78]), 1080)
                 .filter(|(_, _, sc)| *sc >= 0.78)
                 .map(|(rx, ry, _)| (rx, ry))
@@ -665,12 +675,12 @@ pub fn find_treasure_pack_cells(
     );
 
     let tpl_random = if want_random {
-        load_template_rgb(TPL_SLOT_PACK_RANDOM)
+        load_template_arc(TPL_SLOT_PACK_RANDOM)
     } else {
         None
     };
     let tpl_premium = if want_premium {
-        load_template_rgb(TPL_SLOT_PACK_PREMIUM)
+        load_template_arc(TPL_SLOT_PACK_PREMIUM)
     } else {
         None
     };
@@ -788,15 +798,23 @@ pub fn verify_pack_tooltip_and_use_button(
     frame: &RgbFrame,
     expected: TreasurePackKind,
 ) -> Option<(f64, f64)> {
-    let tpl_suffix = load_template_rgb(TPL_TITLE_PACK_SUFFIX)?;
+    let tpl_suffix = load_template_arc(TPL_TITLE_PACK_SUFFIX)?;
     let suffix_match =
-        match_template_ncc(frame, &tpl_suffix, Some([0.10, 0.15, 0.96, 0.85]), 1080)?;
+        match_template_ncc(frame, &tpl_suffix, Some([0.16, 0.15, 0.90, 0.80]), 1080)?;
     if suffix_match.2 < 0.72 {
         return None;
     }
 
-    let rand_score = load_template_rgb(TPL_TITLE_PACK_RANDOM)
-        .and_then(|tpl| match_template_ncc(frame, &tpl, Some([0.10, 0.15, 0.96, 0.85]), 1080))
+    // `随机宝物礼包` shares the exact same title row as `宝物礼包` (`suffix_match`), so anchor
+    // the full-title check tightly around `suffix_match` (~50x smaller ROI than rescanning the screen).
+    let rand_roi = [
+        (suffix_match.0 - 0.14).max(0.05),
+        (suffix_match.1 - 0.045).max(0.05),
+        (suffix_match.0 + 0.08).min(0.98),
+        (suffix_match.1 + 0.045).min(0.95),
+    ];
+    let rand_score = load_template_arc(TPL_TITLE_PACK_RANDOM)
+        .and_then(|tpl| match_template_ncc(frame, &tpl, Some(rand_roi), 1080))
         .map(|(_, _, sc)| sc)
         .unwrap_or(0.0);
 
@@ -814,7 +832,7 @@ pub fn verify_pack_tooltip_and_use_button(
     }
 
     // Locate `使用` strictly below the verified title row (`btn_tooltip_use` scores ~0.53 on `购买`, ~1.00 on `使用`).
-    let tpl_use = load_template_rgb(TPL_BTN_TOOLTIP_USE)?;
+    let tpl_use = load_template_arc(TPL_BTN_TOOLTIP_USE)?;
     let y_lo = (suffix_match.1 + 0.10).min(0.88);
     let y_hi = (suffix_match.1 + 0.45).min(0.98);
     let x_lo = (suffix_match.0 - 0.14).max(0.04);
@@ -837,14 +855,14 @@ pub struct PackOpenModalState {
 
 /// Detect the centered Treasure Pack opener modal (`开启` + `宝物礼包` title + bottom count bar).
 pub fn detect_pack_open_modal(frame: &RgbFrame) -> Option<PackOpenModalState> {
-    let tpl_open = load_template_rgb(TPL_BTN_PACK_OPEN)?;
+    let tpl_open = load_template_arc(TPL_BTN_PACK_OPEN)?;
     let (ox, oy, sc_open) =
         match_template_ncc(frame, &tpl_open, Some([0.42, 0.54, 0.58, 0.68]), 1080)?;
     if sc_open < 0.76 {
         return None;
     }
 
-    let hdr_ok = load_template_rgb(TPL_HDR_PACK_MODAL_SUFFIX).is_some_and(|tpl| {
+    let hdr_ok = load_template_arc(TPL_HDR_PACK_MODAL_SUFFIX).is_some_and(|tpl| {
         match_template_ncc(frame, &tpl, Some([0.38, 0.25, 0.56, 0.33]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.72)
     });
@@ -862,14 +880,14 @@ pub fn detect_pack_open_modal(frame: &RgbFrame) -> Option<PackOpenModalState> {
 
 /// Detect the `礼包奖励` confirmation popup after clicking `开启`, returning the `确 定` button `(rx, ry)`.
 pub fn detect_pack_reward_popup(frame: &RgbFrame) -> Option<(f64, f64)> {
-    let hdr_ok = load_template_rgb(TPL_HDR_PACK_REWARD).is_some_and(|tpl| {
+    let hdr_ok = load_template_arc(TPL_HDR_PACK_REWARD).is_some_and(|tpl| {
         match_template_ncc(frame, &tpl, Some([0.33, 0.29, 0.48, 0.37]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.74)
     });
     if !hdr_ok {
         return None;
     }
-    if let Some(tpl_ok) = load_template_rgb(TPL_BTN_DARK_CONFIRM) {
+    if let Some(tpl_ok) = load_template_arc(TPL_BTN_DARK_CONFIRM) {
         if let Some((rx, ry, sc)) =
             match_template_ncc(frame, &tpl_ok, Some([0.42, 0.58, 0.58, 0.73]), 1080)
         {

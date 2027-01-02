@@ -5,6 +5,7 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -22,6 +23,72 @@ use tnt_vision::{ObstructionResult, TierRecommendation};
 use crate::overlay_win32::VirtualScreenRect;
 
 pub const MAX_UI_LOGS: usize = 300;
+
+/// Runtime status of the bundled ONNX Runtime segmentation engines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnnxStatusDto {
+    pub available: bool,
+    #[serde(default)]
+    pub initializing: bool,
+    pub model_path: Option<String>,
+    pub provider: String,
+    pub error: String,
+}
+
+impl Default for OnnxStatusDto {
+    fn default() -> Self {
+        Self {
+            available: false,
+            initializing: true,
+            model_path: None,
+            provider: "ONNX 后台预热中...".to_string(),
+            error: String::new(),
+        }
+    }
+}
+
+/// Throttled, sequence-stamped preview image cache avoiding redundant 1080p clones and IPC transfers.
+#[derive(Debug, Default)]
+pub struct PreviewSlot {
+    pub seq: u64,
+    pub url: Option<String>,
+    pub last_encoded: Option<Instant>,
+}
+
+impl PreviewSlot {
+    /// Downscale directly into a compact `640×360` JPEG preview (zero full-frame clone!)
+    /// and throttle encoding to at most once every `min_interval_ms` unless a crosshair target is given.
+    pub fn update_throttled(
+        &mut self,
+        frame: &RgbFrame,
+        target: Option<(f64, f64)>,
+        min_interval_ms: u64,
+    ) -> bool {
+        if target.is_none()
+            && self
+                .last_encoded
+                .is_some_and(|t| t.elapsed().as_millis() < u128::from(min_interval_ms))
+        {
+            return false;
+        }
+        if let Some(url) = encode_annotated_preview_jpeg_data_url(frame, target, 640, 360, 68) {
+            self.seq = self.seq.wrapping_add(1).max(1);
+            self.url = Some(url);
+            self.last_encoded = Some(Instant::now());
+            return true;
+        }
+        false
+    }
+
+    /// Return `(seq, Option<url>)`, omitting `url` when the caller already rendered `since_seq`.
+    pub fn snapshot_since(&self, since_seq: Option<u64>) -> (u64, Option<String>) {
+        if since_seq.is_some_and(|s| s == self.seq) {
+            (self.seq, None)
+        } else {
+            (self.seq, self.url.clone())
+        }
+    }
+}
 
 /// Serializable single tiered recommendation card (`高抛` / `半抛` / `低抛`) with trajectory points.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +194,8 @@ pub struct LiveAssistPayload {
     pub minimap_preview_url: Option<String>,
     pub full_preview_url: Option<String>,
     pub units_per_screen: f64,
+    #[serde(default)]
+    pub view_revision: u64,
 }
 
 /// Cached desktop screenshot for the F3 fullscreen region picker.
@@ -156,6 +225,7 @@ pub struct AppState {
     pub config: Mutex<AppConfig>,
     pub registry: Arc<Mutex<ServerRegistry>>,
     pub vault: Arc<Mutex<AccountVault>>,
+    pub onnx_status: Arc<Mutex<OnnxStatusDto>>,
 
     pub active_tab: Mutex<String>,
     pub manual_team_override: Arc<Mutex<String>>, // "auto" | "blue" | "red"
@@ -167,18 +237,18 @@ pub struct AppState {
     pub pvp_orch: Mutex<Option<TaskOrchestrator>>,
     pub pvp_stats: Arc<Mutex<AutoFarmStats>>,
     pub pvp_logs: Arc<Mutex<VecDeque<String>>>,
-    pub pvp_preview: Arc<Mutex<Option<String>>>,
+    pub pvp_preview: Arc<Mutex<PreviewSlot>>,
 
     pub afk_orch: Mutex<Option<TaskOrchestrator>>,
     pub afk_stats: Arc<Mutex<AutoFarmStats>>,
     pub afk_logs: Arc<Mutex<VecDeque<String>>>,
-    pub afk_preview: Arc<Mutex<Option<String>>>,
+    pub afk_preview: Arc<Mutex<PreviewSlot>>,
 
     pub util_orch: Mutex<Option<TaskOrchestrator>>,
     pub util_task: Mutex<String>,
     pub util_stats: Arc<Mutex<AutoFarmStats>>,
     pub util_logs: Arc<Mutex<VecDeque<String>>>,
-    pub util_preview: Arc<Mutex<Option<String>>>,
+    pub util_preview: Arc<Mutex<PreviewSlot>>,
 
     pub picker_capture: Mutex<Option<PickerCapture>>,
 }
@@ -193,6 +263,7 @@ impl AppState {
             config: Mutex::new(cfg),
             registry,
             vault,
+            onnx_status: Arc::new(Mutex::new(OnnxStatusDto::default())),
             active_tab: Mutex::new("assist".to_string()),
             manual_team_override: Arc::new(Mutex::new(init_team)),
             manual_enemy_index: Arc::new(AtomicUsize::new(0)),
@@ -201,16 +272,16 @@ impl AppState {
             pvp_orch: Mutex::new(None),
             pvp_stats: Arc::new(Mutex::new(AutoFarmStats::default())),
             pvp_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_UI_LOGS))),
-            pvp_preview: Arc::new(Mutex::new(None)),
+            pvp_preview: Arc::new(Mutex::new(PreviewSlot::default())),
             afk_orch: Mutex::new(None),
             afk_stats: Arc::new(Mutex::new(AutoFarmStats::default())),
             afk_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_UI_LOGS))),
-            afk_preview: Arc::new(Mutex::new(None)),
+            afk_preview: Arc::new(Mutex::new(PreviewSlot::default())),
             util_orch: Mutex::new(None),
             util_task: Mutex::new(String::new()),
             util_stats: Arc::new(Mutex::new(AutoFarmStats::default())),
             util_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_UI_LOGS))),
-            util_preview: Arc::new(Mutex::new(None)),
+            util_preview: Arc::new(Mutex::new(PreviewSlot::default())),
             picker_capture: Mutex::new(None),
         }
     }
@@ -276,9 +347,12 @@ impl AppState {
     }
 }
 
-/// Fast downscaled RGB888 -> JPEG base64 data URL encoder for low-latency UI previews.
-pub fn encode_frame_to_jpeg_data_url(
+/// Fast downscaled RGB888 -> JPEG base64 data URL encoder with optional crosshair marker.
+/// Downscales FIRST into a small preview buffer before drawing the crosshair, avoiding any
+/// full-resolution 6.2 MB frame clone on the automation thread.
+pub fn encode_annotated_preview_jpeg_data_url(
     frame: &RgbFrame,
+    target_norm: Option<(f64, f64)>,
     max_w: u32,
     max_h: u32,
     quality: u8,
@@ -289,7 +363,7 @@ pub fn encode_frame_to_jpeg_data_url(
         return None;
     }
     let scale = ((max_w as f64 / w as f64).min(max_h as f64 / h as f64)).min(1.0);
-    let (out_w, out_h, rgb_bytes) = if scale < 0.999 {
+    let (out_w, out_h, mut rgb_bytes) = if scale < 0.999 {
         let nw = ((w as f64 * scale).round() as u32).max(2);
         let nh = ((h as f64 * scale).round() as u32).max(2);
         let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 3];
@@ -313,6 +387,26 @@ pub fn encode_frame_to_jpeg_data_url(
         (w, h, frame.data.clone())
     };
 
+    if let Some((tx, ty)) = target_norm {
+        let ow = out_w as i32;
+        let oh = out_h as i32;
+        let cx = (tx * ow as f64).round() as i32;
+        let cy = (ty * oh as f64).round() as i32;
+        let rad = ((oh as f64 * 0.032).round() as i32).clamp(6, 16);
+        let mut set_px = |x: i32, y: i32| {
+            if x >= 0 && x < ow && y >= 0 && y < oh {
+                let p = ((y as usize) * (ow as usize) + (x as usize)) * 3;
+                rgb_bytes[p] = 255;
+                rgb_bytes[p + 1] = 64;
+                rgb_bytes[p + 2] = 64;
+            }
+        };
+        for d in -rad..=rad {
+            set_px(cx + d, cy);
+            set_px(cx, cy + d);
+        }
+    }
+
     let mut jpg = Cursor::new(Vec::with_capacity((out_w as usize * out_h as usize) / 4));
     let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality.clamp(35, 95));
     enc.encode(&rgb_bytes, out_w, out_h, ExtendedColorType::Rgb8)
@@ -323,33 +417,14 @@ pub fn encode_frame_to_jpeg_data_url(
     ))
 }
 
-/// Draw a simple crosshair marker on a cloned `RgbFrame` copy before preview encoding.
-pub fn annotate_target_on_frame(frame: &RgbFrame, target_norm: Option<(f64, f64)>) -> RgbFrame {
-    let Some((tx, ty)) = target_norm else {
-        return frame.clone();
-    };
-    let mut out = frame.clone();
-    let w = out.width as i32;
-    let h = out.height as i32;
-    let cx = (tx * w as f64).round() as i32;
-    let cy = (ty * h as f64).round() as i32;
-    let rad = ((h as f64 * 0.022).round() as i32).clamp(8, 24);
-
-    let mut set_px = |x: i32, y: i32| {
-        if x >= 0 && x < w && y >= 0 && y < h {
-            let p = ((y as usize) * (w as usize) + (x as usize)) * 3;
-            out.data[p] = 255;
-            out.data[p + 1] = 64;
-            out.data[p + 2] = 64;
-        }
-    };
-    for d in -rad..=rad {
-        for t in -1..=1 {
-            set_px(cx + d, cy + t);
-            set_px(cx + t, cy + d);
-        }
-    }
-    out
+/// Fast downscaled RGB888 -> JPEG base64 data URL encoder for low-latency UI previews.
+pub fn encode_frame_to_jpeg_data_url(
+    frame: &RgbFrame,
+    max_w: u32,
+    max_h: u32,
+    quality: u8,
+) -> Option<String> {
+    encode_annotated_preview_jpeg_data_url(frame, None, max_w, max_h, quality)
 }
 
 /// Compute effective signed wind from detected direction/magnitude and player facing (`+1` right, `-1` left).
@@ -376,4 +451,36 @@ pub fn compute_effective_wind(
 /// Helper clamping an `AtomicUsize` increment wrap cleanly.
 pub fn bump_enemy_counter(counter: &AtomicUsize) -> usize {
     counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_slot_throttles_dedups_and_encodes_crosshair_without_full_clone() {
+        let frame = RgbFrame::filled(1920, 1080, [36, 72, 128]);
+        let mut slot = PreviewSlot::default();
+        assert_eq!(slot.snapshot_since(Some(0)), (0, None));
+
+        assert!(slot.update_throttled(&frame, None, 500));
+        let (seq1, url1) = slot.snapshot_since(Some(0));
+        assert_eq!(seq1, 1);
+        let url1 = url1.expect("first preview frame must be returned");
+        assert!(url1.starts_with("data:image/jpeg;base64,"));
+
+        // Unchanged sequence must skip returning the base64 payload
+        assert_eq!(slot.snapshot_since(Some(seq1)), (seq1, None));
+
+        // Immediate update without crosshair target is throttled within 500ms
+        assert!(!slot.update_throttled(&frame, None, 500));
+        assert_eq!(slot.seq, seq1);
+
+        // Update WITH crosshair target bypasses throttle immediately
+        assert!(slot.update_throttled(&frame, Some((0.5, 0.5)), 500));
+        let (seq2, url2) = slot.snapshot_since(Some(seq1));
+        assert_eq!(seq2, 2);
+        let url2 = url2.expect("crosshair preview frame must be returned");
+        assert_ne!(url1, url2);
+    }
 }

@@ -342,6 +342,106 @@ pub fn deduplicate_adb_devices(devices: Vec<AdbDevice>) -> Vec<AdbDevice> {
         .collect()
 }
 
+/// Decode Android ADB `framebuffer:` v1 (52-byte header) or v2 (56-byte header) binary dump
+/// directly into a contiguous RGB888 [`RgbFrame`] (zero `screencap` process fork overhead).
+pub fn decode_adb_framebuffer(raw: &[u8]) -> Option<RgbFrame> {
+    if raw.len() < 52 {
+        return None;
+    }
+    let u32_at = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(raw.get(off..off + 4)?.try_into().ok()?))
+    };
+    let ver = u32_at(0)?;
+    let (hdr_len, bpp, size, w, h, r_off, r_len, b_off, b_len, g_off, g_len) = match ver {
+        1 => (
+            52usize,
+            u32_at(4)?,
+            u32_at(8)? as usize,
+            u32_at(12)?,
+            u32_at(16)?,
+            u32_at(20)?,
+            u32_at(24)?,
+            u32_at(28)?,
+            u32_at(32)?,
+            u32_at(36)?,
+            u32_at(40)?,
+        ),
+        2 => {
+            if raw.len() < 56 {
+                return None;
+            }
+            (
+                56usize,
+                u32_at(4)?,
+                u32_at(12)? as usize,
+                u32_at(16)?,
+                u32_at(20)?,
+                u32_at(24)?,
+                u32_at(28)?,
+                u32_at(32)?,
+                u32_at(36)?,
+                u32_at(40)?,
+                u32_at(44)?,
+            )
+        }
+        _ => return None,
+    };
+    if !(120..=8192).contains(&w) || !(120..=8192).contains(&h) {
+        return None;
+    }
+    if !(bpp == 32 || bpp == 24) || r_len != 8 || g_len != 8 || b_len != 8 {
+        return None;
+    }
+    if r_off % 8 != 0 || g_off % 8 != 0 || b_off % 8 != 0 {
+        return None;
+    }
+    let bytes_per_px = (bpp / 8) as usize;
+    let ri = (r_off / 8) as usize;
+    let gi = (g_off / 8) as usize;
+    let bi = (b_off / 8) as usize;
+    if ri >= bytes_per_px || gi >= bytes_per_px || bi >= bytes_per_px {
+        return None;
+    }
+    let expected_payload = (w as usize).checked_mul(h as usize)?.checked_mul(bytes_per_px)?;
+    if size < expected_payload || raw.len() < hdr_len + expected_payload {
+        return None;
+    }
+
+    let payload = &raw[hdr_len..hdr_len + expected_payload];
+    let n_px = (w as usize) * (h as usize);
+    let mut rgb = Vec::with_capacity(n_px * 3);
+    if bytes_per_px == 4 {
+        if ri == 0 && gi == 1 && bi == 2 {
+            for px in payload.as_chunks::<4>().0 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+        } else if ri == 2 && gi == 1 && bi == 0 {
+            for px in payload.as_chunks::<4>().0 {
+                rgb.push(px[2]);
+                rgb.push(px[1]);
+                rgb.push(px[0]);
+            }
+        } else {
+            for px in payload.as_chunks::<4>().0 {
+                rgb.push(px[ri]);
+                rgb.push(px[gi]);
+                rgb.push(px[bi]);
+            }
+        }
+    } else if ri == 0 && gi == 1 && bi == 2 {
+        rgb.extend_from_slice(payload);
+    } else {
+        for px in payload.as_chunks::<3>().0 {
+            rgb.push(px[ri]);
+            rgb.push(px[gi]);
+            rgb.push(px[bi]);
+        }
+    }
+    RgbFrame::new(w, h, rgb)
+}
+
 /// Decode Android raw `screencap` RGBA/RGBX/BGRA framebuffer bytes into contiguous RGB888 [`RgbFrame`].
 pub fn decode_raw_screencap(raw: &[u8]) -> Option<RgbFrame> {
     if raw.len() < 20 {
@@ -469,6 +569,7 @@ pub struct AdbDriver {
     adb_host: String,
     adb_port: u16,
     shell_v2_supported: bool,
+    framebuffer_supported: bool,
 }
 
 impl AdbDriver {
@@ -486,7 +587,51 @@ impl AdbDriver {
             adb_host: "127.0.0.1".to_string(),
             adb_port: 5037,
             shell_v2_supported: true,
+            framebuffer_supported: true,
         }
+    }
+
+    fn expected_capture_bytes(&self) -> usize {
+        if self.screen_width > 0 && self.screen_height > 0 {
+            (self.screen_width as usize)
+                .saturating_mul(self.screen_height as usize)
+                .saturating_mul(4)
+                .saturating_add(128)
+        } else {
+            8_300_000
+        }
+    }
+
+    fn capture_via_framebuffer_socket(&mut self, timeout_s: f64) -> Option<RgbFrame> {
+        if !self.use_direct_socket || !self.framebuffer_supported || self.serial.is_empty() {
+            return None;
+        }
+        let mut stream = self.open_adb_socket(timeout_s).ok()?;
+        if Self::adb_send_req(&mut stream, &format!("host:transport:{}", self.serial))
+            .ok()?
+            .is_err()
+        {
+            return None;
+        }
+        match Self::adb_send_req(&mut stream, "framebuffer:") {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                self.framebuffer_supported = false;
+                return None;
+            }
+            Err(_) => return None,
+        }
+        let mut raw = Vec::with_capacity(self.expected_capture_bytes());
+        if stream.read_to_end(&mut raw).is_err() || raw.len() < 52 {
+            return None;
+        }
+        let Some(frame) = decode_adb_framebuffer(&raw) else {
+            self.framebuffer_supported = false;
+            return None;
+        };
+        self.screen_width = frame.width;
+        self.screen_height = frame.height;
+        Some(frame)
     }
 
     pub fn with_socket_endpoint(mut self, host: &str, port: u16, enabled: bool) -> Self {
@@ -607,7 +752,12 @@ impl AdbDriver {
                 {
                     return None;
                 }
-                let mut raw = Vec::new();
+                let cap = if cmd_str.starts_with("screencap") {
+                    self.expected_capture_bytes()
+                } else {
+                    4096
+                };
+                let mut raw = Vec::with_capacity(cap);
                 if let Err(err) = stream.read_to_end(&mut raw) {
                     if err.kind() == std::io::ErrorKind::TimedOut
                         || err.kind() == std::io::ErrorKind::WouldBlock
@@ -989,6 +1139,10 @@ impl AdbDriver {
             self.last_error = "未选择 ADB 设备".to_string();
             return None;
         }
+        if let Some(frame) = self.capture_via_framebuffer_socket(4.0) {
+            return Some(frame);
+        }
+
         let serial = self.serial.clone();
         let res = self.run(&["-s", &serial, "exec-out", "screencap"], 4.0, false);
         if res.code == 0 && !res.stdout.is_empty() {

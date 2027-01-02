@@ -208,6 +208,7 @@ pub(crate) struct LiveDisplayStabilizer {
     last_valid_s: f64,
     cand_sig: Option<Vec<TierSigItem>>,
     cand_streak: usize,
+    revision: u64,
 }
 
 pub(crate) struct StabilizerInput<'a> {
@@ -235,11 +236,18 @@ impl LiveDisplayStabilizer {
     pub(crate) const LOST_TARGET_HOLD_S: f64 = 2.2;
 
     pub(crate) fn reset(&mut self) {
+        if self.committed.is_some() {
+            self.revision = self.revision.wrapping_add(1).max(1);
+        }
         self.committed = None;
         self.last_commit_s = 0.0;
         self.last_valid_s = 0.0;
         self.cand_sig = None;
         self.cand_streak = 0;
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Keep showing the last locked view across brief battle-animation occlusions (`<= 2.2 s`).
@@ -308,6 +316,7 @@ impl LiveDisplayStabilizer {
         self.last_commit_s = input.now_s;
         self.cand_sig = Some(new_sig.clone());
         self.cand_streak = Self::TIER_DEBOUNCE_FRAMES;
+        self.revision = self.revision.wrapping_add(1).max(1);
         self.committed = Some(StabilizedLiveView {
             dx: input.dx,
             dy: input.dy,
@@ -892,6 +901,7 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
                 payload.tiers = view.tiers;
                 payload.strategies = view.strategies;
                 payload.charging_locked = charging_locked;
+                payload.view_revision = display_stabilizer.revision();
 
                 // Compute live dial force strictly when facing enemy, using stabilized dx/dy/wind
                 // so the `现XX°→YY.Y` pill stays rock-steady without 0.1-force shimmer.
@@ -941,10 +951,10 @@ fn run_live_loop(app: AppHandle, stop: Arc<AtomicBool>) {
             display_stabilizer.reset();
         }
 
-        // Encode crisp minimap preview every 2nd tick (keeps IPC tiny & smooth)
-        if tick_idx.is_multiple_of(2) {
+        // Encode crisp minimap preview every 3rd tick (~540ms in battle) to keep IPC lightweight
+        if tick_idx.is_multiple_of(3) {
             if let Some(mm_u8) = crop_u8_subframe(&frame, MINIMAP_ROI) {
-                payload.minimap_preview_url = encode_frame_to_jpeg_data_url(&mm_u8, 360, 220, 74);
+                payload.minimap_preview_url = encode_frame_to_jpeg_data_url(&mm_u8, 320, 196, 70);
             }
         }
         payload.frame_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;

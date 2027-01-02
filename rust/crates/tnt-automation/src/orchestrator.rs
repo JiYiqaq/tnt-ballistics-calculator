@@ -17,12 +17,12 @@ use tnt_platform::emulator_manager::EmulatorManager;
 use tnt_platform::frame::RgbFrame;
 use tnt_vision::{
     classify_game_scene, configure_onnx_concurrency, detect_login_or_splash_screen,
-    detect_lucky_popup, detect_lucky_star_open, detect_pack_open_modal, detect_pack_reward_popup,
-    detect_room_matching_countdown, detect_server_disconnected_banner, detect_settlement_or_popup,
-    detect_start_game_button, detect_startup_crash_report_screen, find_dock_bag_button,
-    get_onnx_concurrency_config, is_bag_open, load_template_rgb, match_template_ncc, RgbF32,
-    TreasurePackTarget, LUCKY_STAR_CLOSE_X_XY, MINIMAP_ROI, PACK_MODAL_CLOSE_X_XY, SCENE_BATTLE,
-    SCENE_ROOM, WIND_ROI,
+    detect_lucky_popup, detect_lucky_popup_with_open_hint, detect_lucky_star_open,
+    detect_pack_open_modal, detect_pack_reward_popup, detect_room_matching_countdown,
+    detect_server_disconnected_banner, detect_settlement_or_popup, detect_start_game_button,
+    detect_startup_crash_report_screen, find_dock_bag_button, get_onnx_concurrency_config,
+    is_bag_open, load_template_arc, match_template_ncc, RgbF32, TreasurePackTarget,
+    LUCKY_STAR_CLOSE_X_XY, MINIMAP_ROI, PACK_MODAL_CLOSE_X_XY, SCENE_BATTLE, SCENE_ROOM, WIND_ROI,
 };
 
 use crate::auto_farm::{AutoFarmConfig, AutoFarmStats, SniperAutoFarmer};
@@ -162,43 +162,49 @@ pub fn detect_lifecycle_screen(frame: &RgbFrame) -> &'static str {
     if ls != "none" {
         return ls;
     }
-    if detect_pack_reward_popup(frame).is_some() {
-        return "pack_reward_open";
-    }
-    if detect_pack_open_modal(frame).is_some() {
-        return "pack_modal_open";
-    }
-    if detect_lucky_star_open(frame) || detect_lucky_popup(frame).is_some() {
-        return "lucky_star_open";
-    }
-    if is_bag_open(frame) {
+    let bag_open = is_bag_open(frame);
+    if bag_open {
+        // Pack reward/open modals sit on top of `我的背包`, so only probe them when bag is open!
+        if detect_pack_reward_popup(frame).is_some() {
+            return "pack_reward_open";
+        }
+        if detect_pack_open_modal(frame).is_some() {
+            return "pack_modal_open";
+        }
         return "bag_open";
+    }
+    if detect_start_game_button(frame).0 || detect_room_matching_countdown(frame).0 {
+        return "room";
+    }
+    let lucky_open = detect_lucky_star_open(frame);
+    if lucky_open || detect_lucky_popup_with_open_hint(frame, Some(false)).is_some() {
+        return "lucky_star_open";
     }
     if detect_signin_book_open(frame) {
         return "signin_open";
     }
-    if let Some(tpl) = load_template_rgb("assets/templates/common/hdr_create_room_dlg.png") {
+    if let Some(tpl) = load_template_arc("assets/templates/common/hdr_create_room_dlg.png") {
         if match_template_ncc(frame, &tpl, Some([0.31, 0.28, 0.46, 0.39]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.72)
         {
             return "create_room_dialog";
         }
     }
-    if let Some(tpl) = load_template_rgb("assets/templates/common/btn_create_room.png") {
+    if let Some(tpl) = load_template_arc("assets/templates/common/btn_create_room.png") {
         if match_template_ncc(frame, &tpl, Some([0.55, 0.75, 0.66, 0.82]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.83)
         {
             return "room_list";
         }
     }
-    if let Some(tpl) = load_template_rgb("assets/templates/common/hall_arena_mode_hdr.png") {
+    if let Some(tpl) = load_template_arc("assets/templates/common/hall_arena_mode_hdr.png") {
         if match_template_ncc(frame, &tpl, Some([0.20, 0.22, 0.40, 0.35]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.70)
         {
             return "game_hall";
         }
     }
-    if let Some(tpl) = load_template_rgb("assets/templates/common/city_game_hall_label.png") {
+    if let Some(tpl) = load_template_arc("assets/templates/common/city_game_hall_label.png") {
         if match_template_ncc(frame, &tpl, Some([0.50, 0.50, 0.68, 0.65]), 1080)
             .is_some_and(|(_, _, sc)| sc >= 0.68)
         {
@@ -208,9 +214,6 @@ pub fn detect_lifecycle_screen(frame: &RgbFrame) -> &'static str {
     let bag_xy = find_dock_bag_button(frame);
     if bag_xy.is_some_and(|(bx, _)| (0.56..=0.67).contains(&bx)) {
         return "main_city";
-    }
-    if detect_start_game_button(frame).0 || detect_room_matching_countdown(frame).0 {
-        return "room";
     }
 
     let step = ((h as f64 / 225.0).round() as usize).max(1);
