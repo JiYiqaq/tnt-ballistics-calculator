@@ -17,13 +17,18 @@ use tnt_platform::emulator_manager::EmulatorManager;
 use tnt_platform::frame::RgbFrame;
 use tnt_vision::{
     classify_game_scene, configure_onnx_concurrency, detect_login_or_splash_screen,
+    detect_lucky_popup, detect_lucky_star_open, detect_pack_open_modal, detect_pack_reward_popup,
     detect_room_matching_countdown, detect_server_disconnected_banner, detect_settlement_or_popup,
     detect_start_game_button, detect_startup_crash_report_screen, find_dock_bag_button,
     get_onnx_concurrency_config, is_bag_open, load_template_rgb, match_template_ncc, RgbF32,
-    MINIMAP_ROI, SCENE_BATTLE, SCENE_ROOM, WIND_ROI,
+    TreasurePackTarget, LUCKY_STAR_CLOSE_X_XY, MINIMAP_ROI, PACK_MODAL_CLOSE_X_XY, SCENE_BATTLE,
+    SCENE_ROOM, WIND_ROI,
 };
 
 use crate::auto_farm::{AutoFarmConfig, AutoFarmStats, SniperAutoFarmer};
+use crate::city_tools_flow::{
+    LuckyStarConfig, LuckyStarRunner, TreasurePackConfig, TreasurePackRunner,
+};
 use crate::daily_rewards::{
     detect_reward_confirm_button, detect_signin_book_open, SignInBookInspector,
 };
@@ -71,6 +76,17 @@ pub struct AutomationPipelineConfig {
     pub quick_flip_card: bool,
     pub save_debug_screens: bool,
     pub fallback_team: String,
+
+    /// Optional standalone Main City utility mode: `"none" | "lucky_star" | "treasure_pack"`.
+    pub utility_task: String,
+    pub lucky_max_draws: u32,
+    pub lucky_reserve_stars: u32,
+    pub lucky_close_on_finish: bool,
+    /// `"both" | "random_only" | "premium_only"`
+    pub pack_target: String,
+    pub pack_max_opens: u32,
+    pub pack_reserve_packs: u32,
+    pub pack_close_on_finish: bool,
 }
 
 impl Default for AutomationPipelineConfig {
@@ -111,6 +127,14 @@ impl Default for AutomationPipelineConfig {
             quick_flip_card: true,
             save_debug_screens: true,
             fallback_team: "red".to_string(),
+            utility_task: "none".to_string(),
+            lucky_max_draws: 0,
+            lucky_reserve_stars: 0,
+            lucky_close_on_finish: true,
+            pack_target: "both".to_string(),
+            pack_max_opens: 0,
+            pack_reserve_packs: 0,
+            pack_close_on_finish: true,
         }
     }
 }
@@ -137,6 +161,15 @@ pub fn detect_lifecycle_screen(frame: &RgbFrame) -> &'static str {
     let ls = detect_login_or_splash_screen(frame);
     if ls != "none" {
         return ls;
+    }
+    if detect_pack_reward_popup(frame).is_some() {
+        return "pack_reward_open";
+    }
+    if detect_pack_open_modal(frame).is_some() {
+        return "pack_modal_open";
+    }
+    if detect_lucky_star_open(frame) || detect_lucky_popup(frame).is_some() {
+        return "lucky_star_open";
     }
     if is_bag_open(frame) {
         return "bag_open";
@@ -1029,6 +1062,230 @@ impl OrchestratorRunner {
                     farmed_in_room_since_city = false;
                 }
 
+                // Step B1.5: Standalone Main City Utility Task (`lucky_star` / `treasure_pack`)
+                if matches!(self.cfg.utility_task.as_str(), "lucky_star" | "treasure_pack") {
+                    let task_name = self.cfg.utility_task.clone();
+                    let acc_label = acc
+                        .as_ref()
+                        .map_or_else(|| srv.name.clone(), |a| a.display_label());
+                    let prev_done = self.shared_stats.lock().unwrap().utility_done;
+                    let prev_special = self.shared_stats.lock().unwrap().utility_special_hits;
+
+                    if task_name == "lucky_star" {
+                        self.set_state(
+                            "LUCKY_STAR",
+                            "正在执行【自动抽幸运星】",
+                            &acc_label,
+                        );
+                        let already_in_lucky = driver.capture_frame().is_some_and(|f| {
+                            detect_lucky_star_open(&f) || detect_lucky_popup(&f).is_some()
+                        });
+                        if !already_in_lucky && !self.return_to_main_city(driver, &srv, &tag) {
+                            let on_login = driver.capture_frame().is_some_and(|f| {
+                                detect_login_or_splash_screen(&f) != "none"
+                                    || detect_server_disconnected_banner(&f)
+                            });
+                            if on_login
+                                && self.cfg.auto_launch_and_login
+                                && self.cfg.watchdog_auto_heal
+                                && retries < self.cfg.max_watchdog_retries
+                            {
+                                retries += 1;
+                                self.log(
+                                    &format!(
+                                        "⚠ 幸运星前检测到登录/断线界面，触发第 {retries}/{} 次自动重连...",
+                                        self.cfg.max_watchdog_retries
+                                    ),
+                                    &tag,
+                                );
+                                continue;
+                            }
+                        }
+
+                        let rep = {
+                            let lcfg = LuckyStarConfig {
+                                max_draws: self.cfg.lucky_max_draws,
+                                reserve_stars: self.cfg.lucky_reserve_stars,
+                                close_on_finish: self.cfg.lucky_close_on_finish || jobs.len() > 1,
+                            };
+                            let mut runner = LuckyStarRunner::new(driver, lcfg, 0.55)
+                                .with_debug_dir(if self.cfg.save_debug_screens {
+                                    self.debug_dir.clone()
+                                } else {
+                                    None
+                                })
+                                .with_stop_flag(Arc::clone(&self.stop_flag))
+                                .with_on_log(|m| self.log(m, &tag))
+                                .with_on_frame(|f, pt| self.emit_frame(f, pt))
+                                .with_on_progress(|done, rem, spec, detail| {
+                                    let snap = {
+                                        let mut g = self.shared_stats.lock().unwrap();
+                                        g.state = "LUCKY_STAR".to_string();
+                                        g.state_label = "正在自动抽幸运星".to_string();
+                                        g.detail = format!("{acc_label} · {detail}");
+                                        g.utility_task = "lucky_star".to_string();
+                                        g.utility_done = prev_done + done;
+                                        g.utility_remaining = rem;
+                                        g.utility_special_hits = prev_special + spec;
+                                        g.elapsed_secs =
+                                            (self.started_at.elapsed().as_secs_f64() * 10.0)
+                                                .round()
+                                                / 10.0;
+                                        g.clone()
+                                    };
+                                    if let Some(ref cb) = self.on_stats {
+                                        cb(&snap);
+                                    }
+                                });
+                            runner.run()
+                        };
+
+                        if rep.disconnected_or_login
+                            && self.cfg.watchdog_auto_heal
+                            && retries < self.cfg.max_watchdog_retries
+                        {
+                            retries += 1;
+                            self.log(
+                                &format!(
+                                    "🛡 幸运星过程中检测到断线/掉登，第 {retries}/{} 次自动重拉续抽...",
+                                    self.cfg.max_watchdog_retries
+                                ),
+                                &tag,
+                            );
+                            continue;
+                        }
+
+                        let snap = {
+                            let mut g = self.shared_stats.lock().unwrap();
+                            g.utility_task = "lucky_star".to_string();
+                            g.utility_done = prev_done + rep.draws_completed;
+                            g.utility_remaining = rep.remaining_stars;
+                            g.utility_special_hits = prev_special + rep.special_popups_handled;
+                            if rep.opened {
+                                g.utility_accounts_done += 1;
+                            }
+                            g.detail = format!("{acc_label} · {}", rep.stop_reason);
+                            g.elapsed_secs =
+                                (self.started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                            g.clone()
+                        };
+                        if let Some(ref cb) = self.on_stats {
+                            cb(&snap);
+                        }
+                        if !rep.opened {
+                            all_ok = false;
+                        }
+                        break;
+                    } else {
+                        self.set_state(
+                            "TREASURE_PACK",
+                            "正在执行【自动开宝物礼包】",
+                            &acc_label,
+                        );
+                        let already_in_bag = driver.capture_frame().is_some_and(|f| {
+                            is_bag_open(&f)
+                                || detect_pack_open_modal(&f).is_some()
+                                || detect_pack_reward_popup(&f).is_some()
+                        });
+                        if !already_in_bag && !self.return_to_main_city(driver, &srv, &tag) {
+                            let on_login = driver.capture_frame().is_some_and(|f| {
+                                detect_login_or_splash_screen(&f) != "none"
+                                    || detect_server_disconnected_banner(&f)
+                            });
+                            if on_login
+                                && self.cfg.auto_launch_and_login
+                                && self.cfg.watchdog_auto_heal
+                                && retries < self.cfg.max_watchdog_retries
+                            {
+                                retries += 1;
+                                self.log(
+                                    &format!(
+                                        "⚠ 开礼包前检测到登录/断线界面，触发第 {retries}/{} 次自动重连...",
+                                        self.cfg.max_watchdog_retries
+                                    ),
+                                    &tag,
+                                );
+                                continue;
+                            }
+                        }
+
+                        let rep = {
+                            let pcfg = TreasurePackConfig {
+                                target: TreasurePackTarget::from_str_lossy(&self.cfg.pack_target),
+                                max_opens: self.cfg.pack_max_opens,
+                                reserve_packs: self.cfg.pack_reserve_packs,
+                                close_bag_on_finish: self.cfg.pack_close_on_finish
+                                    || jobs.len() > 1,
+                            };
+                            let mut runner = TreasurePackRunner::new(driver, pcfg, 0.50)
+                                .with_debug_dir(if self.cfg.save_debug_screens {
+                                    self.debug_dir.clone()
+                                } else {
+                                    None
+                                })
+                                .with_stop_flag(Arc::clone(&self.stop_flag))
+                                .with_on_log(|m| self.log(m, &tag))
+                                .with_on_frame(|f, pt| self.emit_frame(f, pt))
+                                .with_on_progress(|done, rem, _, detail| {
+                                    let snap = {
+                                        let mut g = self.shared_stats.lock().unwrap();
+                                        g.state = "TREASURE_PACK".to_string();
+                                        g.state_label = "正在自动开宝物礼包".to_string();
+                                        g.detail = format!("{acc_label} · {detail}");
+                                        g.utility_task = "treasure_pack".to_string();
+                                        g.utility_done = prev_done + done;
+                                        g.utility_remaining = rem;
+                                        g.elapsed_secs =
+                                            (self.started_at.elapsed().as_secs_f64() * 10.0)
+                                                .round()
+                                                / 10.0;
+                                        g.clone()
+                                    };
+                                    if let Some(ref cb) = self.on_stats {
+                                        cb(&snap);
+                                    }
+                                });
+                            runner.run()
+                        };
+
+                        if rep.disconnected_or_login
+                            && self.cfg.watchdog_auto_heal
+                            && retries < self.cfg.max_watchdog_retries
+                        {
+                            retries += 1;
+                            self.log(
+                                &format!(
+                                    "🛡 开礼包过程中检测到断线/掉登，第 {retries}/{} 次自动重拉续开...",
+                                    self.cfg.max_watchdog_retries
+                                ),
+                                &tag,
+                            );
+                            continue;
+                        }
+
+                        let snap = {
+                            let mut g = self.shared_stats.lock().unwrap();
+                            g.utility_task = "treasure_pack".to_string();
+                            g.utility_done = prev_done + rep.total_opened;
+                            g.utility_remaining = rep.remaining_last;
+                            if rep.bag_opened {
+                                g.utility_accounts_done += 1;
+                            }
+                            g.detail = format!("{acc_label} · {}", rep.stop_reason);
+                            g.elapsed_secs =
+                                (self.started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+                            g.clone()
+                        };
+                        if let Some(ref cb) = self.on_stats {
+                            cb(&snap);
+                        }
+                        if !rep.bag_opened {
+                            all_ok = false;
+                        }
+                        break;
+                    }
+                }
+
                 // Step B2: Stage 1 Sign-in
                 let daily_rem_prod = remaining_quota();
                 let st_now = signin_stage(pre_signin_done, post_signin_done);
@@ -1877,6 +2134,30 @@ impl OrchestratorRunner {
                         return false;
                     }
                 }
+                "pack_reward_open" => {
+                    if let Some((px, py)) = detect_pack_reward_popup(&frame) {
+                        driver.tap_norm(px, py);
+                    }
+                    if !self.sleep_check(0.75) {
+                        return false;
+                    }
+                }
+                "pack_modal_open" => {
+                    driver.tap_norm(PACK_MODAL_CLOSE_X_XY.0, PACK_MODAL_CLOSE_X_XY.1);
+                    if !self.sleep_check(0.75) {
+                        return false;
+                    }
+                }
+                "lucky_star_open" => {
+                    if let Some(popup) = detect_lucky_popup(&frame) {
+                        driver.tap_norm(popup.close_x_xy.0, popup.close_x_xy.1);
+                    } else {
+                        driver.tap_norm(LUCKY_STAR_CLOSE_X_XY.0, LUCKY_STAR_CLOSE_X_XY.1);
+                    }
+                    if !self.sleep_check(0.8) {
+                        return false;
+                    }
+                }
                 "bag_open" => {
                     driver.tap_norm(0.816, 0.071);
                     if !self.sleep_check(0.8) {
@@ -1979,6 +2260,30 @@ impl OrchestratorRunner {
                         driver.tap_norm(px, py);
                     } else {
                         driver.tap_norm(nav.signin_close_x_xy[0], nav.signin_close_x_xy[1]);
+                    }
+                    if !self.sleep_check(0.85) {
+                        return false;
+                    }
+                }
+                "pack_reward_open" => {
+                    if let Some((px, py)) = detect_pack_reward_popup(&frame) {
+                        driver.tap_norm(px, py);
+                    }
+                    if !self.sleep_check(0.75) {
+                        return false;
+                    }
+                }
+                "pack_modal_open" => {
+                    driver.tap_norm(PACK_MODAL_CLOSE_X_XY.0, PACK_MODAL_CLOSE_X_XY.1);
+                    if !self.sleep_check(0.75) {
+                        return false;
+                    }
+                }
+                "lucky_star_open" => {
+                    if let Some(popup) = detect_lucky_popup(&frame) {
+                        driver.tap_norm(popup.close_x_xy.0, popup.close_x_xy.1);
+                    } else {
+                        driver.tap_norm(LUCKY_STAR_CLOSE_X_XY.0, LUCKY_STAR_CLOSE_X_XY.1);
                     }
                     if !self.sleep_check(0.85) {
                         return false;

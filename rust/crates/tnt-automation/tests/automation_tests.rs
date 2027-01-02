@@ -764,3 +764,305 @@ fn v3_4_0_real_match_foundation_and_pit_vs_dps_replay() {
         );
     }
 }
+
+#[test]
+fn v3_6_0_lucky_star_and_treasure_pack_runners_respect_limits_reserves_and_never_hit_buy() {
+    use tnt_ai::BattleDevice;
+    use tnt_automation::{
+        LuckyStarConfig, LuckyStarRunner, TreasurePackConfig, TreasurePackRunner,
+    };
+    use tnt_vision::city_tools::{
+        TreasurePackTarget, TPL_BTN_DARK_CONFIRM, TPL_BTN_LUCKY_RETRY, TPL_BTN_LUCKY_START,
+        TPL_BTN_PACK_OPEN, TPL_BTN_TOOLTIP_USE, TPL_CITY_LUCKY_STAR_BTN, TPL_HDR_LUCKY_CONGRATS,
+        TPL_HDR_LUCKY_STAR, TPL_HDR_PACK_MODAL_SUFFIX, TPL_HDR_PACK_REWARD,
+        TPL_LBL_LUCKY_STAR_COUNT, TPL_SLOT_PACK_RANDOM, TPL_TITLE_PACK_RANDOM,
+    };
+    use tnt_vision::load_template_rgb;
+
+    fn blit(frame: &mut RgbFrame, rel: &str, x0: usize, y0: usize) {
+        let t = load_template_rgb(rel).unwrap();
+        let tw = t.width as usize;
+        let th = t.height as usize;
+        for y in 0..th {
+            for x in 0..tw {
+                let fx = x0 + x;
+                let fy = y0 + y;
+                if fx < frame.width as usize && fy < frame.height as usize {
+                    let s = (y * tw + x) * 3;
+                    let d = (fy * frame.width as usize + fx) * 3;
+                    frame.data[d] = t.data[s];
+                    frame.data[d + 1] = t.data[s + 1];
+                    frame.data[d + 2] = t.data[s + 2];
+                }
+            }
+        }
+    }
+
+    fn draw_num(frame: &mut RgbFrame, val: u32, x0: usize, y0: usize) {
+        const MASKS: [[u16; 16]; 10] = [
+            [0x030, 0x0FC, 0x1EE, 0x186, 0x387, 0x383, 0x303, 0x303, 0x303, 0x303, 0x383, 0x387, 0x186, 0x1CE, 0x0FE, 0x07C],
+            [0x000, 0x07F, 0x3FF, 0x3FF, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007],
+            [0x070, 0x0FC, 0x1DE, 0x38E, 0x106, 0x006, 0x00E, 0x00C, 0x01C, 0x038, 0x030, 0x060, 0x0E0, 0x1C0, 0x3FF, 0x3FF],
+            [0x000, 0x3FE, 0x3FE, 0x00C, 0x018, 0x030, 0x070, 0x0FE, 0x0FE, 0x007, 0x003, 0x003, 0x303, 0x387, 0x1FE, 0x0FC],
+            [0x000, 0x01C, 0x03C, 0x03C, 0x074, 0x064, 0x0E4, 0x0C4, 0x084, 0x184, 0x3FF, 0x3FF, 0x00E, 0x00C, 0x004, 0x004],
+            [0x000, 0x1FE, 0x3FE, 0x380, 0x380, 0x300, 0x300, 0x3FE, 0x3FE, 0x007, 0x003, 0x003, 0x307, 0x386, 0x1FE, 0x0FC],
+            [0x000, 0x030, 0x070, 0x060, 0x0E0, 0x0C0, 0x1C0, 0x1FE, 0x1FE, 0x387, 0x387, 0x387, 0x387, 0x186, 0x1FE, 0x0FC],
+            [0x000, 0x3FF, 0x3FF, 0x006, 0x006, 0x00E, 0x00C, 0x01C, 0x038, 0x038, 0x030, 0x070, 0x060, 0x0E0, 0x0C0, 0x1C0],
+            [0x070, 0x0FC, 0x1CE, 0x186, 0x386, 0x186, 0x1CE, 0x0FC, 0x1FE, 0x386, 0x307, 0x303, 0x307, 0x386, 0x1FE, 0x0FC],
+            [0x030, 0x0FC, 0x1CE, 0x387, 0x387, 0x303, 0x303, 0x387, 0x1FF, 0x0FE, 0x00E, 0x00C, 0x01C, 0x038, 0x038, 0x030],
+        ];
+        let s = val.to_string();
+        for (i, ch) in s.chars().enumerate() {
+            let d = (ch as u8 - b'0') as usize;
+            for (r, &row) in MASKS[d].iter().enumerate() {
+                for c in 0..10usize {
+                    if (row & (1 << (9 - c))) != 0 {
+                        let p = ((y0 + r) * 1920 + (x0 + i * 13 + c)) * 3;
+                        frame.data[p] = 245;
+                        frame.data[p + 1] = 245;
+                        frame.data[p + 2] = 245;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Mock 1: Lucky Star full cycle (Main City -> Open -> Draw 1 -> 再试一次 -> Draw 2 -> Close X -> Close Lucky Star) ----
+    #[derive(Clone, Copy, PartialEq)]
+    enum LsState {
+        City,
+        Idle,
+        Spinning(u8),
+        Congrats,
+        RebatePopup,
+    }
+    struct MockLuckyDev {
+        st: LsState,
+        stars: u32,
+        next_is_rebate: bool,
+        taps: Vec<(f64, f64)>,
+    }
+    impl BattleDevice for MockLuckyDev {
+        fn capture_frame(&mut self) -> Option<RgbFrame> {
+            let mut f = RgbFrame::filled(1920, 1080, [14, 24, 38]);
+            match self.st {
+                LsState::City => {
+                    blit(&mut f, TPL_CITY_LUCKY_STAR_BTN, 1186, 22);
+                }
+                LsState::Idle => {
+                    blit(&mut f, TPL_HDR_LUCKY_STAR, 296, 88);
+                    blit(&mut f, TPL_LBL_LUCKY_STAR_COUNT, 1254, 152);
+                    draw_num(&mut f, self.stars, 1364, 160);
+                    for y in 342..474 {
+                        for x in 576..726 {
+                            if (594..704).contains(&x) && (360..456).contains(&y) {
+                                continue;
+                            }
+                            let p = (y * 1920 + x) * 3;
+                            f.data[p] = 242;
+                            f.data[p + 1] = 198;
+                            f.data[p + 2] = 42;
+                        }
+                    }
+                    blit(&mut f, TPL_BTN_LUCKY_START, 594, 364);
+                }
+                LsState::Spinning(rem) => {
+                    blit(&mut f, TPL_HDR_LUCKY_STAR, 296, 88);
+                    blit(&mut f, TPL_LBL_LUCKY_STAR_COUNT, 1254, 152);
+                    draw_num(&mut f, self.stars, 1364, 160);
+                    blit(&mut f, TPL_BTN_LUCKY_START, 594, 364);
+                    if rem <= 1 {
+                        self.st = if self.next_is_rebate {
+                            self.next_is_rebate = false;
+                            LsState::RebatePopup
+                        } else {
+                            LsState::Congrats
+                        };
+                    } else {
+                        self.st = LsState::Spinning(rem - 1);
+                    }
+                }
+                LsState::Congrats => {
+                    blit(&mut f, TPL_HDR_LUCKY_STAR, 296, 88);
+                    blit(&mut f, TPL_LBL_LUCKY_STAR_COUNT, 1254, 152);
+                    draw_num(&mut f, self.stars, 1364, 160);
+                    blit(&mut f, TPL_HDR_LUCKY_CONGRATS, 616, 342);
+                    blit(&mut f, TPL_BTN_LUCKY_RETRY, 898, 674);
+                }
+                LsState::RebatePopup => {
+                    blit(&mut f, TPL_HDR_LUCKY_STAR, 296, 88);
+                    blit(&mut f, TPL_LBL_LUCKY_STAR_COUNT, 1254, 152);
+                    draw_num(&mut f, self.stars, 1364, 160);
+                    blit(&mut f, TPL_BTN_DARK_CONFIRM, 908, 692);
+                }
+            }
+            Some(f)
+        }
+        fn tap_norm(&mut self, rx: f64, ry: f64) -> (bool, (i32, i32)) {
+            self.taps.push((rx, ry));
+            // Assert NEVER clicking `购买` button region (x=0.78..0.85, y=0.13..0.19)
+            assert!(
+                !(rx > 0.78 && rx < 0.85 && ry > 0.13 && ry < 0.19),
+                "LuckyStarRunner MUST NEVER click the Buy button! tap=({rx:.3},{ry:.3})"
+            );
+            match self.st {
+                LsState::City if (rx - 0.642).abs() < 0.05 && ry < 0.15 => {
+                    self.st = LsState::Idle;
+                }
+                LsState::Idle if (rx - 0.34).abs() < 0.06 && (ry - 0.38).abs() < 0.06 => {
+                    self.stars = self.stars.saturating_sub(1);
+                    self.st = LsState::Spinning(1);
+                }
+                LsState::Idle if rx > 0.82 && ry < 0.12 => {
+                    self.st = LsState::City;
+                }
+                LsState::Congrats if (rx - 0.50).abs() < 0.06 && (ry - 0.64).abs() < 0.05 => {
+                    self.stars = self.stars.saturating_sub(1);
+                    self.st = LsState::Spinning(1);
+                }
+                LsState::Congrats if rx > 0.64 && ry < 0.40 => {
+                    self.st = LsState::Idle;
+                }
+                LsState::RebatePopup if (rx - 0.50).abs() < 0.06 && (ry - 0.65).abs() < 0.06 => {
+                    self.st = LsState::Idle;
+                }
+                _ => {}
+            }
+            (true, ((rx * 1920.0) as i32, (ry * 1080.0) as i32))
+        }
+        fn touch_hold_norm(&mut self, rx: f64, ry: f64, _: i32) -> (bool, (i32, i32)) {
+            (true, ((rx * 1920.0) as i32, (ry * 1080.0) as i32))
+        }
+    }
+
+    let mut ldev = MockLuckyDev {
+        st: LsState::City,
+        stars: 5,
+        next_is_rebate: true, // First draw triggers special rebate popup, second draw hits standard congrats and stops at reserve=3!
+        taps: Vec::new(),
+    };
+    let lrep = LuckyStarRunner::new(
+        &mut ldev,
+        LuckyStarConfig {
+            max_draws: 0,
+            reserve_stars: 3,
+            close_on_finish: true,
+        },
+        0.01,
+    )
+    .run();
+    assert!(lrep.opened && lrep.closed_cleanly);
+    assert_eq!(lrep.draws_completed, 2, "5 stars with reserve=3 must draw exactly 2 times");
+    assert_eq!(lrep.special_popups_handled, 1, "rebate popup must be recorded & safely dismissed");
+    assert_eq!(ldev.stars, 3, "must NEVER consume below reserve_stars=3");
+
+    // ---- Mock 2: Treasure Pack full cycle (Bag -> 其他 -> Random cell -> Tooltip `使用` -> Modal `开启` -> `礼包奖励 确 定` -> stop at reserve=1) ----
+    #[derive(Clone, Copy, PartialEq)]
+    enum TpState {
+        BagAll,
+        BagOther,
+        Tooltip,
+        PackModal,
+        RewardPopup,
+        Closed,
+    }
+    struct MockPackDev {
+        st: TpState,
+        packs: u32,
+        taps: Vec<(f64, f64)>,
+    }
+    impl BattleDevice for MockPackDev {
+        fn capture_frame(&mut self) -> Option<RgbFrame> {
+            let mut f = RgbFrame::filled(1920, 1080, [16, 26, 44]);
+            if self.st == TpState::Closed {
+                return Some(f);
+            }
+            blit(&mut f, "assets/templates/common/hdr_my_bag.png", 320, 52);
+            match self.st {
+                TpState::BagAll => {
+                    // Occupied dummy cell to make bag content ready
+                    blit(&mut f, TPL_SLOT_PACK_RANDOM, 945, 249);
+                }
+                TpState::BagOther => {
+                    if self.packs > 0 {
+                        blit(&mut f, TPL_SLOT_PACK_RANDOM, 1058, 249); // row 0 col 1
+                    }
+                }
+                TpState::Tooltip => {
+                    blit(&mut f, TPL_SLOT_PACK_RANDOM, 1058, 249);
+                    blit(&mut f, TPL_TITLE_PACK_RANDOM, 1164, 238);
+                    blit(&mut f, TPL_BTN_TOOLTIP_USE, 1194, 550);
+                }
+                TpState::PackModal => {
+                    blit(&mut f, TPL_HDR_PACK_MODAL_SUFFIX, 833, 293);
+                    blit(&mut f, TPL_BTN_PACK_OPEN, 892, 634);
+                    draw_num(&mut f, self.packs, 972, 738);
+                }
+                TpState::RewardPopup => {
+                    blit(&mut f, TPL_HDR_PACK_REWARD, 696, 333);
+                    blit(&mut f, TPL_BTN_DARK_CONFIRM, 908, 692);
+                }
+                TpState::Closed => {}
+            }
+            Some(f)
+        }
+        fn tap_norm(&mut self, rx: f64, ry: f64) -> (bool, (i32, i32)) {
+            self.taps.push((rx, ry));
+            // Assert NEVER clicking tooltip `购买` (y ~ 0.475) or modal `购买` (x ~ 0.56, y ~ 0.69)
+            assert!(
+                !(rx > 0.53 && rx < 0.59 && ry > 0.67 && ry < 0.72),
+                "TreasurePackRunner MUST NEVER click modal Buy button! tap=({rx:.3},{ry:.3})"
+            );
+            match self.st {
+                TpState::BagAll if (rx - 0.720).abs() < 0.03 && (ry - 0.133).abs() < 0.03 => {
+                    self.st = TpState::BagOther;
+                }
+                TpState::BagOther if (rx - 0.570).abs() < 0.03 && (ry - 0.266).abs() < 0.04 => {
+                    self.st = TpState::Tooltip;
+                }
+                TpState::BagOther if (rx - 0.816).abs() < 0.03 && (ry - 0.071).abs() < 0.03 => {
+                    self.st = TpState::Closed;
+                }
+                TpState::Tooltip if (rx - 0.647).abs() < 0.04 && (ry - 0.529).abs() < 0.03 => {
+                    self.st = TpState::PackModal;
+                }
+                TpState::PackModal if (rx - 0.500).abs() < 0.05 && (ry - 0.606).abs() < 0.04 => {
+                    self.packs = self.packs.saturating_sub(1);
+                    self.st = TpState::RewardPopup;
+                }
+                TpState::PackModal if (rx - 0.591).abs() < 0.03 && (ry - 0.289).abs() < 0.03 => {
+                    self.st = TpState::BagOther;
+                }
+                TpState::RewardPopup if (rx - 0.500).abs() < 0.05 && (ry - 0.654).abs() < 0.04 => {
+                    self.st = TpState::PackModal;
+                }
+                _ => {}
+            }
+            (true, ((rx * 1920.0) as i32, (ry * 1080.0) as i32))
+        }
+        fn touch_hold_norm(&mut self, rx: f64, ry: f64, _: i32) -> (bool, (i32, i32)) {
+            (true, ((rx * 1920.0) as i32, (ry * 1080.0) as i32))
+        }
+    }
+
+    let mut pdev = MockPackDev {
+        st: TpState::BagAll,
+        packs: 3,
+        taps: Vec::new(),
+    };
+    let prep = TreasurePackRunner::new(
+        &mut pdev,
+        TreasurePackConfig {
+            target: TreasurePackTarget::RandomOnly,
+            max_opens: 0,
+            reserve_packs: 1,
+            close_bag_on_finish: true,
+        },
+        0.01,
+    )
+    .run();
+    assert!(prep.bag_opened && prep.closed_cleanly);
+    assert_eq!(prep.random_opened, 2, "3 packs with reserve=1 must open exactly 2 packs");
+    assert_eq!(prep.total_opened, 2);
+    assert_eq!(pdev.packs, 1, "must stop cleanly at reserve_packs=1");
+}

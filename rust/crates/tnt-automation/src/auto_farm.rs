@@ -159,6 +159,16 @@ pub struct AutoFarmStats {
     pub last_target_norm: Option<(f64, f64)>,
     pub elapsed_secs: f64,
     pub paused_reason: String,
+    #[serde(default)]
+    pub utility_task: String,
+    #[serde(default)]
+    pub utility_done: u32,
+    #[serde(default)]
+    pub utility_remaining: Option<u32>,
+    #[serde(default)]
+    pub utility_special_hits: u32,
+    #[serde(default)]
+    pub utility_accounts_done: u32,
 }
 
 impl Default for AutoFarmStats {
@@ -182,6 +192,11 @@ impl Default for AutoFarmStats {
             last_target_norm: None,
             elapsed_secs: 0.0,
             paused_reason: String::new(),
+            utility_task: String::new(),
+            utility_done: 0,
+            utility_remaining: None,
+            utility_special_hits: 0,
+            utility_accounts_done: 0,
         }
     }
 }

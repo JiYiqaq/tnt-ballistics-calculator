@@ -1134,3 +1134,238 @@ fn test_v350_map_edge_clamped_hp_bar_guard_and_unclamped_foot_anchor() {
         .expect("centered foot norm");
     assert!((cfx - 0.512).abs() < 1e-4);
 }
+
+#[test]
+fn v3_6_0_city_tools_templates_and_white_digit_ocr() {
+    use tnt_vision::city_tools::{
+        detect_lucky_popup, detect_lucky_start_button, detect_lucky_star_open,
+        detect_pack_open_modal, detect_pack_reward_popup, find_city_lucky_star_button,
+        find_treasure_pack_cells, read_hud_white_integer, read_lucky_star_remaining,
+        verify_pack_tooltip_and_use_button, TreasurePackKind, TreasurePackTarget,
+        TPL_BTN_LUCKY_RETRY, TPL_BTN_LUCKY_START, TPL_BTN_PACK_OPEN, TPL_BTN_TOOLTIP_USE,
+        TPL_CITY_LUCKY_STAR_BTN, TPL_HDR_LUCKY_CONGRATS, TPL_HDR_LUCKY_STAR,
+        TPL_HDR_PACK_MODAL_SUFFIX, TPL_HDR_PACK_REWARD, TPL_LBL_LUCKY_STAR_COUNT,
+        TPL_SLOT_PACK_PREMIUM, TPL_SLOT_PACK_RANDOM, TPL_TITLE_PACK_RANDOM, TPL_TITLE_PACK_SUFFIX,
+    };
+
+    // 1. All 14 newly added templates must load cleanly.
+    for rel in [
+        TPL_CITY_LUCKY_STAR_BTN,
+        TPL_HDR_LUCKY_STAR,
+        TPL_BTN_LUCKY_START,
+        TPL_HDR_LUCKY_CONGRATS,
+        TPL_BTN_LUCKY_RETRY,
+        TPL_LBL_LUCKY_STAR_COUNT,
+        TPL_SLOT_PACK_RANDOM,
+        TPL_SLOT_PACK_PREMIUM,
+        TPL_TITLE_PACK_RANDOM,
+        TPL_TITLE_PACK_SUFFIX,
+        TPL_BTN_TOOLTIP_USE,
+        TPL_BTN_PACK_OPEN,
+        TPL_HDR_PACK_MODAL_SUFFIX,
+        TPL_HDR_PACK_REWARD,
+    ] {
+        let tpl = load_template_rgb(rel).unwrap_or_else(|| panic!("missing template: {rel}"));
+        assert!(tpl.width >= 20 && tpl.height >= 20, "invalid template size for {rel}");
+    }
+
+    // 2. Helper to blit a loaded template (`RgbFrame`) onto a 1920x1080 dark canvas.
+    let blit = |frame: &mut RgbFrame, rel: &str, x0: usize, y0: usize| {
+        let t = load_template_rgb(rel).unwrap();
+        let tw = t.width as usize;
+        let th = t.height as usize;
+        for y in 0..th {
+            for x in 0..tw {
+                let fx = x0 + x;
+                let fy = y0 + y;
+                if fx < frame.width as usize && fy < frame.height as usize {
+                    let s = (y * tw + x) * 3;
+                    let d = (fy * frame.width as usize + fx) * 3;
+                    frame.data[d] = t.data[s];
+                    frame.data[d + 1] = t.data[s + 1];
+                    frame.data[d + 2] = t.data[s + 2];
+                }
+            }
+        }
+    };
+
+    // Draw crisp synthetic white digits at (x0, y0) using a clean 10x17 stroke.
+    let draw_digit = |frame: &mut RgbFrame, d_char: char, x0: usize, y0: usize| {
+        const MASKS: [[u16; 16]; 10] = [
+            [0x030, 0x0FC, 0x1EE, 0x186, 0x387, 0x383, 0x303, 0x303, 0x303, 0x303, 0x383, 0x387, 0x186, 0x1CE, 0x0FE, 0x07C],
+            [0x000, 0x07F, 0x3FF, 0x3FF, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007, 0x007],
+            [0x070, 0x0FC, 0x1DE, 0x38E, 0x106, 0x006, 0x00E, 0x00C, 0x01C, 0x038, 0x030, 0x060, 0x0E0, 0x1C0, 0x3FF, 0x3FF],
+            [0x000, 0x3FE, 0x3FE, 0x00C, 0x018, 0x030, 0x070, 0x0FE, 0x0FE, 0x007, 0x003, 0x003, 0x303, 0x387, 0x1FE, 0x0FC],
+            [0x000, 0x01C, 0x03C, 0x03C, 0x074, 0x064, 0x0E4, 0x0C4, 0x084, 0x184, 0x3FF, 0x3FF, 0x00E, 0x00C, 0x004, 0x004],
+            [0x000, 0x1FE, 0x3FE, 0x380, 0x380, 0x300, 0x300, 0x3FE, 0x3FE, 0x007, 0x003, 0x003, 0x307, 0x386, 0x1FE, 0x0FC],
+            [0x000, 0x030, 0x070, 0x060, 0x0E0, 0x0C0, 0x1C0, 0x1FE, 0x1FE, 0x387, 0x387, 0x387, 0x387, 0x186, 0x1FE, 0x0FC],
+            [0x000, 0x3FF, 0x3FF, 0x006, 0x006, 0x00E, 0x00C, 0x01C, 0x038, 0x038, 0x030, 0x070, 0x060, 0x0E0, 0x0C0, 0x1C0],
+            [0x070, 0x0FC, 0x1CE, 0x186, 0x386, 0x186, 0x1CE, 0x0FC, 0x1FE, 0x386, 0x307, 0x303, 0x307, 0x386, 0x1FE, 0x0FC],
+            [0x030, 0x0FC, 0x1CE, 0x387, 0x387, 0x303, 0x303, 0x387, 0x1FF, 0x0FE, 0x00E, 0x00C, 0x01C, 0x038, 0x038, 0x030],
+        ];
+        let d = (d_char as u8 - b'0') as usize;
+        for (r, &row) in MASKS[d].iter().enumerate() {
+            for c in 0..10usize {
+                if (row & (1 << (9 - c))) != 0 {
+                    let p = ((y0 + r) * 1920 + (x0 + c)) * 3;
+                    frame.data[p] = 245;
+                    frame.data[p + 1] = 245;
+                    frame.data[p + 2] = 245;
+                }
+            }
+        }
+    };
+    let draw_number = |frame: &mut RgbFrame, s: &str, x0: usize, y0: usize| {
+        for (i, ch) in s.chars().enumerate() {
+            draw_digit(frame, ch, x0 + i * 13, y0);
+        }
+    };
+
+    // 3. Verify Main City Lucky Star button + Lucky Star open + START idle vs spin + OCR + congrats popup
+    let mut city = RgbFrame::filled(1920, 1080, [40, 90, 150]);
+    blit(&mut city, TPL_CITY_LUCKY_STAR_BTN, 1186, 22);
+    let (bx, by, bsc) = find_city_lucky_star_button(&city);
+    assert!(bsc >= 0.90 && (bx - 0.642).abs() < 0.02 && (by - 0.070).abs() < 0.02);
+
+    let mut ls = RgbFrame::filled(1920, 1080, [14, 24, 38]);
+    blit(&mut ls, TPL_HDR_LUCKY_STAR, 296, 88);
+    blit(&mut ls, TPL_LBL_LUCKY_STAR_COUNT, 1254, 152);
+    draw_number(&mut ls, "104", 1364, 160);
+    blit(&mut ls, TPL_BTN_LUCKY_START, 594, 364);
+    assert!(detect_lucky_star_open(&ls));
+    assert_eq!(read_lucky_star_remaining(&ls), Some(104));
+    // Without golden glow ring -> spinning (is_idle_ready = false)
+    let (_, _, idle_no_glow) = detect_lucky_start_button(&ls).expect("START visible");
+    assert!(!idle_no_glow, "START without gold ring must be classified as spinning");
+    // Add golden glow border -> idle ready (is_idle_ready = true)
+    for y in 342..474 {
+        for x in 576..726 {
+            if (594..704).contains(&x) && (360..456).contains(&y) {
+                continue;
+            }
+            let p = (y * 1920 + x) * 3;
+            ls.data[p] = 242;
+            ls.data[p + 1] = 198;
+            ls.data[p + 2] = 42;
+        }
+    }
+    let (_, _, idle_with_glow) = detect_lucky_start_button(&ls).expect("START idle");
+    assert!(idle_with_glow, "START with gold ring must be classified as idle ready");
+
+    // Standard congrats popup with `再试一次`
+    let mut ls_pop = ls.clone();
+    blit(&mut ls_pop, TPL_HDR_LUCKY_CONGRATS, 616, 342);
+    blit(&mut ls_pop, TPL_BTN_LUCKY_RETRY, 898, 674);
+    let pop = detect_lucky_popup(&ls_pop).expect("congrats popup must be detected");
+    assert!(pop.is_standard_congrats && pop.retry_xy.is_some());
+
+    // 4. Verify Treasure Pack bag detection (both random & premium), tooltip triple-check, modal OCR & reward popup
+    let mut bag = RgbFrame::filled(1920, 1080, [16, 26, 44]);
+    blit(&mut bag, TPL_SLOT_PACK_RANDOM, 1058, 249); // row 0 col 1
+    blit(&mut bag, TPL_SLOT_PACK_PREMIUM, 1171, 249); // row 0 col 2
+    let found_both = find_treasure_pack_cells(&bag, TreasurePackTarget::Both);
+    assert_eq!(found_both.len(), 2, "must detect both random and premium packs: {found_both:?}");
+    let found_r = find_treasure_pack_cells(&bag, TreasurePackTarget::RandomOnly);
+    assert_eq!(found_r.len(), 1);
+    assert_eq!(found_r[0].kind, TreasurePackKind::Random);
+    let found_p = find_treasure_pack_cells(&bag, TreasurePackTarget::PremiumOnly);
+    assert_eq!(found_p.len(), 1);
+    assert_eq!(found_p[0].kind, TreasurePackKind::Premium);
+
+    // Tooltip check: random title + `使用` matches Random, rejects Premium
+    let mut tip = RgbFrame::filled(1920, 1080, [18, 28, 42]);
+    blit(&mut tip, TPL_TITLE_PACK_RANDOM, 1164, 238);
+    blit(&mut tip, TPL_BTN_TOOLTIP_USE, 1194, 550);
+    assert!(verify_pack_tooltip_and_use_button(&tip, TreasurePackKind::Random).is_some());
+    assert!(verify_pack_tooltip_and_use_button(&tip, TreasurePackKind::Premium).is_none());
+
+    // Pack rolling modal + white count OCR (`25`) + reward popup
+    let mut pmodal = RgbFrame::filled(1920, 1080, [16, 24, 38]);
+    blit(&mut pmodal, TPL_HDR_PACK_MODAL_SUFFIX, 833, 293);
+    blit(&mut pmodal, TPL_BTN_PACK_OPEN, 892, 634);
+    draw_number(&mut pmodal, "25", 972, 738);
+    let pm = detect_pack_open_modal(&pmodal).expect("pack open modal detected");
+    assert_eq!(pm.remaining, Some(25));
+
+    let mut prew = RgbFrame::filled(1920, 1080, [16, 24, 38]);
+    blit(&mut prew, TPL_HDR_PACK_REWARD, 696, 333);
+    blit(&mut prew, "assets/templates/common/btn_dark_confirm.png", 908, 692);
+    let (okx, oky) = detect_pack_reward_popup(&prew).expect("pack reward popup detected");
+    assert!((okx - 0.500).abs() < 0.02 && (oky - 0.654).abs() < 0.02);
+
+    // Multi-digit OCR check across 0..9
+    let mut ocr_f = RgbFrame::filled(1920, 1080, [14, 24, 38]);
+    draw_number(&mut ocr_f, "987650", 400, 300);
+    assert_eq!(
+        read_hud_white_integer(&ocr_f, [390.0 / 1920.0, 290.0 / 1080.0, 520.0 / 1920.0, 330.0 / 1080.0]),
+        Some(987650)
+    );
+
+    // Optional live-capture replay when `TNT_TEST_CITY_TOOLS_DIR` points to real 1080p captures.
+    if let Ok(dir) = std::env::var("TNT_TEST_CITY_TOOLS_DIR") {
+        let base = std::path::PathBuf::from(dir);
+        let load = |rel: &str| -> RgbFrame {
+            let p = base.join(rel);
+            let img = image::open(&p).unwrap_or_else(|e| panic!("open {p:?}: {e}")).to_rgb8();
+            RgbFrame {
+                width: img.width(),
+                height: img.height(),
+                data: img.into_raw(),
+            }
+        };
+
+        let f_city = load("lucky_star/01_main_city.png");
+        let (cbx, cby, csc) = find_city_lucky_star_button(&f_city);
+        assert!(csc >= 0.85, "city lucky star button NCC too low: {csc}");
+        assert!((cbx - 0.642).abs() < 0.02 && (cby - 0.070).abs() < 0.02);
+        assert!(!detect_lucky_star_open(&f_city));
+
+        let f_ls_idle = load("lucky_star/02_lucky_star_open.png");
+        assert!(detect_lucky_star_open(&f_ls_idle));
+        assert_eq!(read_lucky_star_remaining(&f_ls_idle), Some(104));
+        let (_, _, idle_ok) = detect_lucky_start_button(&f_ls_idle).expect("idle START");
+        assert!(idle_ok, "real 02_lucky_star_open must be idle_ready=true");
+        assert!(detect_lucky_popup(&f_ls_idle).is_none());
+
+        let f_ls_spin = load("lucky_star/03_after_456ms.png");
+        assert!(detect_lucky_star_open(&f_ls_spin));
+        assert_eq!(read_lucky_star_remaining(&f_ls_spin), Some(103));
+        let (_, _, spin_idle) = detect_lucky_start_button(&f_ls_spin).expect("spinning START");
+        assert!(!spin_idle, "real 03_after_456ms must be idle_ready=false (spinning)");
+
+        let f_ls_win = load("lucky_star/06_after_4848ms.png");
+        assert!(detect_lucky_star_open(&f_ls_win));
+        assert_eq!(read_lucky_star_remaining(&f_ls_win), Some(103));
+        let p_win = detect_lucky_popup(&f_ls_win).expect("real congrats popup");
+        assert!(p_win.is_standard_congrats && p_win.retry_xy.is_some());
+
+        let f_ls_102 = load("lucky_star/08_after_retry_600ms.png");
+        assert_eq!(read_lucky_star_remaining(&f_ls_102), Some(102));
+
+        let f_bag = load("treasure_pack/01_bag_other.png");
+        assert!(tnt_vision::is_bag_open(&f_bag));
+        let cells = find_treasure_pack_cells(&f_bag, TreasurePackTarget::Both);
+        assert_eq!(cells.len(), 1, "real bag must match exactly the 1 random pack: {cells:?}");
+        assert_eq!((cells[0].kind, cells[0].row, cells[0].col), (TreasurePackKind::Random, 0, 1));
+        assert!(find_treasure_pack_cells(&f_bag, TreasurePackTarget::PremiumOnly).is_empty());
+
+        let f_tip = load("treasure_pack/02_pack_tooltip.png");
+        let (ux, uy) = verify_pack_tooltip_and_use_button(&f_tip, TreasurePackKind::Random)
+            .expect("real random pack tooltip must match Use button");
+        assert!(uy > 0.51 && uy < 0.55 && (ux - 0.647).abs() < 0.03, "Use button xy=({ux:.4},{uy:.4})");
+        assert!(verify_pack_tooltip_and_use_button(&f_tip, TreasurePackKind::Premium).is_none());
+
+        let f_mod1 = load("treasure_pack/05_pack_modal_1080p.png");
+        let m1 = detect_pack_open_modal(&f_mod1).expect("real pack modal 1");
+        assert_eq!(m1.remaining, Some(1));
+        assert!(detect_pack_reward_popup(&f_mod1).is_none());
+
+        let f_rew = load("treasure_pack/09_open_after_5562ms.png");
+        let (rx, ry) = detect_pack_reward_popup(&f_rew).expect("real pack reward popup");
+        assert!((rx - 0.500).abs() < 0.02 && (ry - 0.654).abs() < 0.02);
+
+        let f_mod0 = load("treasure_pack/10_after_confirm.png");
+        let m0 = detect_pack_open_modal(&f_mod0).expect("real pack modal 0");
+        assert_eq!(m0.remaining, Some(0));
+    }
+}

@@ -49,6 +49,8 @@ pub struct BootstrapPayload {
     pub live_running: bool,
     pub pvp_running: bool,
     pub afk_running: bool,
+    pub util_running: bool,
+    pub util_task: String,
     pub hud_visible: bool,
     pub live_snapshot: LiveAssistPayload,
     pub installed_servers_by_instance: BTreeMap<String, Vec<String>>,
@@ -202,6 +204,27 @@ pub struct StartAfkReq {
     pub fallback_team: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct StartCityUtilityReq {
+    /// `"lucky_star" | "treasure_pack"`
+    pub task: String,
+    /// `"current" | "queue"`
+    pub run_scope: String,
+    pub jobs: Vec<AutomationJob>,
+    pub concurrent_multi_instance: bool,
+    pub post_finish_action: String,
+    // Lucky Star options
+    pub lucky_max_draws: u32,
+    pub lucky_reserve_stars: u32,
+    pub lucky_close_on_finish: bool,
+    // Treasure Pack options
+    /// `"both" | "random_only" | "premium_only"`
+    pub pack_target: String,
+    pub pack_max_opens: u32,
+    pub pack_reserve_packs: u32,
+    pub pack_close_on_finish: bool,
+}
+
 #[derive(Debug, Serialize)]
 pub struct FeedbackExportDto {
     pub zip_path: String,
@@ -259,6 +282,8 @@ pub fn get_bootstrap_state(app: AppHandle, state: State<'_, AppState>) -> Bootst
         live_running: state.is_live_running(),
         pvp_running: state.is_pvp_running(),
         afk_running: state.is_afk_running(),
+        util_running: state.is_util_running(),
+        util_task: state.util_task.lock().unwrap().clone(),
         hud_visible,
         live_snapshot: live_snap,
         installed_servers_by_instance,
@@ -823,6 +848,9 @@ pub fn start_battle_ai(
     if state.is_afk_running() {
         return Err("请先停止【挂机一条龙】再启动对战 AI，避免争抢模拟器控制权".to_string());
     }
+    if state.is_util_running() {
+        return Err("请先停止【实用工具】任务再启动对战 AI，避免争抢模拟器控制权".to_string());
+    }
 
     let (adb_path, params, save_dbg, eff_ms_per_force, eff_offset_ms, eff_crater_mode, fallback_team) = {
         let mut cfg = state.config.lock().unwrap();
@@ -980,6 +1008,9 @@ pub fn start_afk_orchestrator(
     if state.is_pvp_running() {
         return Err("请先停止【对战 AI】再启动挂机一条龙，避免争抢模拟器控制权".to_string());
     }
+    if state.is_util_running() {
+        return Err("请先停止【实用工具】任务再启动挂机一条龙，避免争抢模拟器控制权".to_string());
+    }
     if req.jobs.is_empty() {
         return Err("请至少配置 1 个挂机任务（模拟器 + 游戏服）".to_string());
     }
@@ -1117,6 +1148,158 @@ pub fn get_afk_status(state: State<'_, AppState>) -> WorkerStatusDto {
 #[tauri::command]
 pub fn clear_afk_logs(state: State<'_, AppState>) {
     state.afk_logs.lock().unwrap().clear();
+}
+
+#[tauri::command]
+pub fn start_city_utility(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: StartCityUtilityReq,
+) -> Result<bool, String> {
+    if !matches!(req.task.as_str(), "lucky_star" | "treasure_pack") {
+        return Err(format!("未知实用工具任务类型: {}", req.task));
+    }
+    if state.is_util_running() {
+        return Err("实用工具任务已在运行中，请先停止当前任务".to_string());
+    }
+    if state.is_pvp_running() {
+        return Err("请先停止【AI 对战】再启动实用工具，避免争抢模拟器控制权".to_string());
+    }
+    if state.is_afk_running() {
+        return Err("请先停止【日常挂机】再启动实用工具，避免争抢模拟器控制权".to_string());
+    }
+    if req.jobs.is_empty() {
+        return Err("请先选择目标模拟器与私服，或配置轮刷队列".to_string());
+    }
+
+    let is_queue = req.run_scope == "queue" || req.jobs.len() > 1;
+    let first_has_account = req
+        .jobs
+        .first()
+        .is_some_and(|j| !j.account_id.trim().is_empty());
+    let auto_boot_and_login = is_queue || first_has_account;
+
+    let (adb_path, save_dbg) = {
+        let mut cfg = state.config.lock().unwrap();
+        if let Some(first) = req.jobs.first() {
+            cfg.util_emulator_index = first.emulator_index as i32;
+            cfg.util_server_id = first.server_id.clone();
+            cfg.util_account_id = first.account_id.clone();
+        }
+        cfg.util_run_scope = if is_queue { "queue" } else { "current" }.to_string();
+        cfg.util_lucky_max_draws = req.lucky_max_draws as i32;
+        cfg.util_lucky_reserve = req.lucky_reserve_stars as i32;
+        cfg.util_lucky_close_on_finish = req.lucky_close_on_finish;
+        cfg.util_pack_target = req.pack_target.clone();
+        cfg.util_pack_max_opens = req.pack_max_opens as i32;
+        cfg.util_pack_reserve = req.pack_reserve_packs as i32;
+        cfg.util_pack_close_on_finish = req.pack_close_on_finish;
+        cfg.util_concurrent_multi = req.concurrent_multi_instance;
+        cfg.util_post_action = req.post_finish_action.clone();
+        cfg.normalize();
+        let _ = cfg.save(None);
+        (cfg.farm_adb_path.clone(), cfg.record_matches)
+    };
+
+    let pipe_cfg = AutomationPipelineConfig {
+        auto_boot_emulator: auto_boot_and_login,
+        auto_launch_and_login: auto_boot_and_login,
+        auto_daily_signin: false,
+        verify_and_equip_loadout: false,
+        stop_if_loadout_missing: false,
+        auto_enter_hall_create_room: false,
+        run_sniper_farm: false,
+        watchdog_auto_heal: auto_boot_and_login,
+        respect_daily_quota: false,
+        post_finish_action: req.post_finish_action,
+        concurrent_multi_instance: is_queue && req.concurrent_multi_instance,
+        adb_path,
+        save_debug_screens: save_dbg,
+        utility_task: req.task.clone(),
+        lucky_max_draws: req.lucky_max_draws,
+        lucky_reserve_stars: req.lucky_reserve_stars,
+        lucky_close_on_finish: req.lucky_close_on_finish,
+        pack_target: req.pack_target,
+        pack_max_opens: req.pack_max_opens,
+        pack_reserve_packs: req.pack_reserve_packs,
+        pack_close_on_finish: req.pack_close_on_finish,
+        ..Default::default()
+    };
+
+    {
+        let mut st = state.util_stats.lock().unwrap();
+        *st = AutoFarmStats {
+            utility_task: req.task.clone(),
+            ..Default::default()
+        };
+    }
+    *state.util_task.lock().unwrap() = req.task.clone();
+
+    let debug_dir = save_dbg.then(|| get_rust_user_data_dir().join("battle_logs").join("auto_farm"));
+    let logs_c = Arc::clone(&state.util_logs);
+    let stats_c = Arc::clone(&state.util_stats);
+    let prev_c = Arc::clone(&state.util_preview);
+    let app_log = app.clone();
+    let app_stat = app.clone();
+    let app_done = app.clone();
+
+    let mut orch = TaskOrchestrator::new(
+        Arc::clone(&state.registry),
+        Arc::clone(&state.vault),
+        pipe_cfg,
+        debug_dir,
+    )
+    .with_on_log(Arc::new(move |line| {
+        AppState::push_log(&logs_c, line);
+        let _ = app_log.emit("util-log", line);
+    }))
+    .with_on_stats(Arc::new(move |st| {
+        *stats_c.lock().unwrap() = st.clone();
+        let _ = app_stat.emit("util-stats", st);
+    }))
+    .with_on_frame(Arc::new(move |frame, target| {
+        let marked = annotate_target_on_frame(frame, target);
+        if let Some(url) = encode_frame_to_jpeg_data_url(&marked, 640, 360, 72) {
+            *prev_c.lock().unwrap() = Some(url);
+        }
+    }))
+    .with_on_stopped(Arc::new(move |reason| {
+        let _ = app_done.emit("util-stopped", reason);
+    }));
+
+    let ok = orch.start(req.jobs);
+    if ok {
+        *state.util_orch.lock().unwrap() = Some(orch);
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+pub fn stop_city_utility(state: State<'_, AppState>) -> bool {
+    if let Some(ref orch) = *state.util_orch.lock().unwrap() {
+        orch.stop("用户点击停止");
+        return true;
+    }
+    false
+}
+
+#[tauri::command]
+pub fn get_city_utility_status(state: State<'_, AppState>) -> WorkerStatusDto {
+    let mut stats = state.util_stats.lock().unwrap().clone();
+    if stats.utility_task.is_empty() {
+        stats.utility_task = state.util_task.lock().unwrap().clone();
+    }
+    WorkerStatusDto {
+        running: state.is_util_running(),
+        stats,
+        logs: state.util_logs.lock().unwrap().iter().cloned().collect(),
+        preview_url: state.util_preview.lock().unwrap().clone(),
+    }
+}
+
+#[tauri::command]
+pub fn clear_city_utility_logs(state: State<'_, AppState>) {
+    state.util_logs.lock().unwrap().clear();
 }
 
 #[tauri::command]
@@ -1330,6 +1513,17 @@ pub fn export_feedback_zip(
     if !afk_txt.is_empty() {
         ui_logs.insert("afk_console".to_string(), afk_txt);
     }
+    let util_txt: String = state
+        .util_logs
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !util_txt.is_empty() {
+        ui_logs.insert("util_console".to_string(), util_txt);
+    }
 
     let opts = FeedbackExportOptions {
         config: Some(&cfg),
@@ -1410,7 +1604,17 @@ pub fn dispatch_global_hotkey(app: &AppHandle, key_name: &str) {
             } else {
                 false
             };
-            if !stopped_pvp && !stopped_afk {
+            let stopped_util = if let Some(ref o) = *state.util_orch.lock().unwrap() {
+                if o.is_running() {
+                    o.stop("全局热键 F4 急停");
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !stopped_pvp && !stopped_afk && !stopped_util {
                 let _ = app.emit("hotkey-triggered", "F4");
             }
         }

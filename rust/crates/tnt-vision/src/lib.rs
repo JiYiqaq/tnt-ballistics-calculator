@@ -1,6 +1,7 @@
 //! Real-time pure-Rust computer vision, FFT template NCC, full-screen HUD detectors,
 //! and ONNX Runtime minimap terrain & overhead-ceiling segmentation (`TNTMinimapSegNet`).
 
+pub mod city_tools;
 pub mod hud;
 pub mod image_ops;
 pub mod loadout;
@@ -12,6 +13,17 @@ pub mod templates;
 pub mod wind;
 pub mod world_terrain;
 
+pub use city_tools::{
+    detect_center_modal_close_x, detect_lucky_popup, detect_lucky_start_button,
+    detect_lucky_star_open, detect_pack_open_modal, detect_pack_reward_popup,
+    find_city_lucky_star_button, find_treasure_pack_cells, read_hud_white_integer,
+    read_lucky_star_remaining, verify_pack_tooltip_and_use_button, LuckyPopupState,
+    PackOpenModalState, TreasurePackCellMatch, TreasurePackKind, TreasurePackTarget,
+    CITY_LUCKY_STAR_BTN_FALLBACK_XY, LUCKY_CONGRATS_CLOSE_X_XY, LUCKY_CONGRATS_RETRY_FALLBACK_XY,
+    LUCKY_STAR_CLOSE_X_XY, LUCKY_STAR_START_FALLBACK_XY, PACK_MODAL_CLOSE_X_XY,
+    PACK_MODAL_COUNT_ROI, PACK_MODAL_OPEN_FALLBACK_XY, PACK_REWARD_CLOSE_X_XY,
+    PACK_REWARD_CONFIRM_FALLBACK_XY,
+};
 pub use hud::{
     clamp_safe_target_xy, detect_active_stage_x_norm, detect_active_turn_team_from_top_bar,
     detect_angle_dial_facing, detect_battle_chat_open, detect_battle_info_rows,

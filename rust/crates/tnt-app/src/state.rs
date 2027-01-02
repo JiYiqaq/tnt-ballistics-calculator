@@ -174,6 +174,12 @@ pub struct AppState {
     pub afk_logs: Arc<Mutex<VecDeque<String>>>,
     pub afk_preview: Arc<Mutex<Option<String>>>,
 
+    pub util_orch: Mutex<Option<TaskOrchestrator>>,
+    pub util_task: Mutex<String>,
+    pub util_stats: Arc<Mutex<AutoFarmStats>>,
+    pub util_logs: Arc<Mutex<VecDeque<String>>>,
+    pub util_preview: Arc<Mutex<Option<String>>>,
+
     pub picker_capture: Mutex<Option<PickerCapture>>,
 }
 
@@ -200,6 +206,11 @@ impl AppState {
             afk_stats: Arc::new(Mutex::new(AutoFarmStats::default())),
             afk_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_UI_LOGS))),
             afk_preview: Arc::new(Mutex::new(None)),
+            util_orch: Mutex::new(None),
+            util_task: Mutex::new(String::new()),
+            util_stats: Arc::new(Mutex::new(AutoFarmStats::default())),
+            util_logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_UI_LOGS))),
+            util_preview: Arc::new(Mutex::new(None)),
             picker_capture: Mutex::new(None),
         }
     }
@@ -229,6 +240,14 @@ impl AppState {
             .is_some_and(TaskOrchestrator::is_running)
     }
 
+    pub fn is_util_running(&self) -> bool {
+        self.util_orch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(TaskOrchestrator::is_running)
+    }
+
     pub fn push_log(buf: &Arc<Mutex<VecDeque<String>>>, line: &str) {
         if let Ok(mut g) = buf.lock() {
             if g.len() >= MAX_UI_LOGS {
@@ -249,6 +268,10 @@ impl AppState {
         if let Some(mut ao) = self.afk_orch.lock().unwrap().take() {
             ao.stop("应用退出");
             ao.join();
+        }
+        if let Some(mut uo) = self.util_orch.lock().unwrap().take() {
+            uo.stop("应用退出");
+            uo.join();
         }
     }
 }

@@ -285,6 +285,21 @@ pub struct AppConfig {
     pub auto_post_action: String,
     pub auto_concurrent_multi: bool,
 
+    // Non-battle Main City Utilities (Lucky Star & Treasure Packs)
+    pub util_emulator_index: i32,
+    pub util_server_id: String,
+    pub util_account_id: String,
+    pub util_run_scope: String,
+    pub util_lucky_max_draws: i32,
+    pub util_lucky_reserve: i32,
+    pub util_lucky_close_on_finish: bool,
+    pub util_pack_target: String,
+    pub util_pack_max_opens: i32,
+    pub util_pack_reserve: i32,
+    pub util_pack_close_on_finish: bool,
+    pub util_concurrent_multi: bool,
+    pub util_post_action: String,
+
     pub profiles: Vec<ServerProfile>,
 }
 
@@ -353,6 +368,19 @@ impl Default for AppConfig {
             auto_respect_quota: true,
             auto_post_action: "none".to_string(),
             auto_concurrent_multi: false,
+            util_emulator_index: 0,
+            util_server_id: "qseven".to_string(),
+            util_account_id: String::new(),
+            util_run_scope: "current".to_string(),
+            util_lucky_max_draws: 0,
+            util_lucky_reserve: 0,
+            util_lucky_close_on_finish: true,
+            util_pack_target: "both".to_string(),
+            util_pack_max_opens: 0,
+            util_pack_reserve: 0,
+            util_pack_close_on_finish: true,
+            util_concurrent_multi: false,
+            util_post_action: "none".to_string(),
             profiles: build_default_profiles(),
         }
     }
@@ -467,6 +495,36 @@ impl AppConfig {
             self.pvp_power_offset_ms = self.pvp_power_offset_ms.clamp(-150.0, 450.0);
         }
         self.pvp_max_matches = self.pvp_max_matches.max(0);
+
+        self.util_emulator_index = self.util_emulator_index.max(0);
+        self.util_server_id = {
+            let s = self.util_server_id.trim();
+            if s.is_empty() {
+                "qseven".to_string()
+            } else {
+                s.to_string()
+            }
+        };
+        self.util_account_id = self.util_account_id.trim().to_string();
+        if !matches!(self.util_run_scope.as_str(), "current" | "queue") {
+            self.util_run_scope = "current".to_string();
+        }
+        self.util_lucky_max_draws = self.util_lucky_max_draws.max(0);
+        self.util_lucky_reserve = self.util_lucky_reserve.max(0);
+        if !matches!(
+            self.util_pack_target.as_str(),
+            "both" | "random_only" | "premium_only"
+        ) {
+            self.util_pack_target = "both".to_string();
+        }
+        self.util_pack_max_opens = self.util_pack_max_opens.max(0);
+        self.util_pack_reserve = self.util_pack_reserve.max(0);
+        if !matches!(
+            self.util_post_action.as_str(),
+            "none" | "close_app" | "quit_emulator"
+        ) {
+            self.util_post_action = "none".to_string();
+        }
 
         if !matches!(self.auto_mode.as_str(), "full" | "room") {
             self.auto_mode = "full".to_string();

@@ -18,7 +18,7 @@
           </svg>
         </div>
         <span class="tb-title">TNT 弹道计算器</span>
-        <span id="lbl-version" class="tb-ver">v3.5.1</span>
+        <span id="lbl-version" class="tb-ver">v3.6.0</span>
       </div>
 
       <div class="tb-drag-spacer" data-tauri-drag-region>
@@ -60,6 +60,11 @@
             <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
             <span class="nav-label">日常挂机</span>
             <span id="nav-dot-afk" class="nav-live-dot"></span>
+          </button>
+          <button class="nav-item tab-btn" data-tab="util">
+            <svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+            <span class="nav-label">实用工具</span>
+            <span id="nav-dot-util" class="nav-live-dot"></span>
           </button>
         </nav>
 
@@ -526,6 +531,181 @@
                   <button id="btn-afk-clear-log" class="btn btn-xs">清空日志</button>
                 </div>
                 <div id="afk-log" class="console-log"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 4: 实用工具（无复选框独立按钮交互） ==================== -->
+        <section id="tab-util" class="tab-pane">
+          <div class="hero-bar">
+            <div class="hero-meta">
+              <div class="hero-title-row">
+                <span class="hero-heading">主城实用工具</span>
+                <span id="lbl-util-queue-badge" class="status-pill live" style="display:none; height:22px; font-size:11px;"></span>
+              </div>
+              <div class="util-hero-sub">独立一键启动 · 实时余量监控 · 绝不误触「购买」按钮 · 支持 F4 全局急停</div>
+            </div>
+            <div class="seg-group" id="seg-util-scope" style="width:230px; flex-shrink:0;">
+              <button type="button" class="seg-btn active" data-val="current" title="直接操控当前已打开的模拟器，支持指定或保持当前账号">当前模拟器直跑</button>
+              <button type="button" class="seg-btn" data-val="queue" title="按多账号/多开队列依次自动登录执行并切换下一账号">多账号队列轮跑</button>
+            </div>
+          </div>
+
+          <div class="split-auto">
+            <div class="col-scroll">
+              <!-- 目标环境卡片 -->
+              <div class="card">
+                <div class="section-title">目标模拟器与执行范围</div>
+                <div id="util-single-env" class="form-grid">
+                  <span class="lbl">模拟器</span>
+                  <select id="util-emu"></select>
+                  <button id="btn-util-refresh-emu" class="btn btn-sm">刷新实例</button>
+
+                  <span class="lbl">游戏服</span>
+                  <select id="util-srv"></select>
+                  <div class="btn-pair">
+                    <button id="btn-util-scan" class="btn btn-sm" title="扫描模拟器内已安装的私服客户端">扫描</button>
+                    <button id="btn-util-manage-srv" class="btn btn-sm">新服/规则</button>
+                  </div>
+
+                  <span class="lbl">登录号</span>
+                  <select id="util-acc"></select>
+                  <button id="btn-util-manage-acc" class="btn btn-sm">账号密码库</button>
+                </div>
+
+                <div id="util-queue-env" style="display:none; flex-direction:column; gap:7px;">
+                  <div class="field-inline">
+                    <button id="btn-util-batch" class="btn btn-sm" style="flex:1;">配置多账号 / 多开轮刷队列</button>
+                    <button id="btn-util-queue-acc" class="btn btn-sm">账号密码库</button>
+                  </div>
+                  <div class="field-inline">
+                    <span class="lbl">调度方式</span>
+                    <div class="seg-group" id="seg-util-multi" style="flex:1;">
+                      <button type="button" class="seg-btn active" data-val="seq">顺序切号轮跑</button>
+                      <button type="button" class="seg-btn" data-val="concurrent">多实例并发</button>
+                    </div>
+                  </div>
+                  <div id="util-queue-summary" class="rule-hint-box">尚未配置队列：点击上方【配置多账号 / 多开轮刷队列】导入账号。</div>
+                </div>
+
+                <div class="field-inline" style="margin-top:6px;">
+                  <span class="lbl">收工动作</span>
+                  <select id="util-post-action" style="flex:1;">
+                    <option value="none">完成后：停留在游戏内（多号则自动切下一号）</option>
+                    <option value="close_app">完成后：自动关闭游戏客户端</option>
+                    <option value="quit_emulator">完成后：自动关闭模拟器</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- 独立功能卡片 1：自动抽幸运星 -->
+              <div class="card tool-action-card">
+                <div class="tool-card-head">
+                  <div class="tool-card-title-wrap">
+                    <span class="tool-badge star">★</span>
+                    <div>
+                      <div class="tool-card-title">自动抽幸运星</div>
+                      <div class="tool-card-desc">极速连点「再试一次」 · 实时读取剩余星数 · 兼容点券返利窗</div>
+                    </div>
+                  </div>
+                  <button id="btn-util-lucky" class="btn btn-primary btn-tool-go">
+                    <svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                    开始抽幸运星
+                  </button>
+                </div>
+                <div class="field-inline" style="margin-top:8px;">
+                  <span class="lbl">抽取上限</span>
+                  <div class="unit-input" style="flex:1;">
+                    <input id="util-lucky-max" type="number" min="0" max="99999" value="0" title="0 表示抽到余量触及保留底线为止" />
+                    <span id="util-lucky-max-unit">次 (抽光)</span>
+                  </div>
+                  <span class="lbl">保留底线</span>
+                  <div class="unit-input" style="width:112px;">
+                    <input id="util-lucky-reserve" type="number" min="0" max="99999" value="0" title="至少保留多少颗幸运星不抽" />
+                    <span>颗</span>
+                  </div>
+                </div>
+                <div class="field-inline" style="margin-top:6px;">
+                  <span class="lbl">结束后</span>
+                  <div class="seg-group" id="seg-util-lucky-close" style="flex:1;">
+                    <button type="button" class="seg-btn active" data-val="close">自动关窗回主城</button>
+                    <button type="button" class="seg-btn" data-val="stay">停留在幸运星界面</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 独立功能卡片 2：自动开宝物礼包 -->
+              <div class="card tool-action-card" style="flex:1;">
+                <div class="tool-card-head">
+                  <div class="tool-card-title-wrap">
+                    <span class="tool-badge pack">🎁</span>
+                    <div>
+                      <div class="tool-card-title">自动开宝物礼包</div>
+                      <div class="tool-card-desc">背包「其他」三重校验进弹窗 · 自动「开启 → 确定」极速连开</div>
+                    </div>
+                  </div>
+                  <button id="btn-util-pack" class="btn btn-primary btn-tool-go">
+                    <svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                    开始开宝物礼包
+                  </button>
+                </div>
+                <div class="field-inline" style="margin-top:8px;">
+                  <span class="lbl">开启目标</span>
+                  <div class="seg-group" id="seg-util-pack-target" style="flex:1;">
+                    <button type="button" class="seg-btn active" data-val="both">全部开启</button>
+                    <button type="button" class="seg-btn" data-val="random_only">仅随机礼包</button>
+                    <button type="button" class="seg-btn" data-val="premium_only">仅精品礼包</button>
+                  </div>
+                </div>
+                <div class="field-inline" style="margin-top:6px;">
+                  <span class="lbl">开启上限</span>
+                  <div class="unit-input" style="flex:1;">
+                    <input id="util-pack-max" type="number" min="0" max="99999" value="0" title="0 表示开到余量触及保留底线为止" />
+                    <span id="util-pack-max-unit">个 (开完)</span>
+                  </div>
+                  <span class="lbl">保留底线</span>
+                  <div class="unit-input" style="width:112px;">
+                    <input id="util-pack-reserve" type="number" min="0" max="99999" value="0" title="每种礼包至少保留多少个不开" />
+                    <span>个</span>
+                  </div>
+                </div>
+                <div class="field-inline" style="margin-top:6px;">
+                  <span class="lbl">结束后</span>
+                  <div class="seg-group" id="seg-util-pack-close" style="flex:1;">
+                    <button type="button" class="seg-btn active" data-val="close">自动关背包回主城</button>
+                    <button type="button" class="seg-btn" data-val="stay">停留在背包界面</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="col-flex">
+              <!-- Visual 4-Tile Utility KPI Strip -->
+              <div class="kpi-grid">
+                <div class="kpi-tile"><span class="kpi-k">本次完成次数</span><span class="kpi-v accent" id="util-k-done">0</span></div>
+                <div class="kpi-tile"><span class="kpi-k">当前剩余余量</span><span class="kpi-v green" id="util-k-rem">--</span></div>
+                <div class="kpi-tile"><span class="kpi-k">已完成账号</span><span class="kpi-v" id="util-k-acc">0</span></div>
+                <div class="kpi-tile"><span class="kpi-k">特殊 / 返利窗</span><span class="kpi-v force" id="util-k-spec">0</span></div>
+              </div>
+
+              <div class="card monitor-card">
+                <div class="monitor-head">
+                  <span id="util-state-label" class="monitor-state">待命中</span>
+                  <span id="util-m-time" class="elapsed-badge">00:00</span>
+                </div>
+                <div id="util-detail" class="monitor-detail">直接点击左侧【开始抽幸运星】或【开始开宝物礼包】即可启动，运行中按 F4 可随时急停。</div>
+                <div class="preview-box" id="util-preview-box">
+                  <span>后台实时画面监控（运行中实时展示幸运星余量、背包开包与点击准星）</span>
+                </div>
+              </div>
+
+              <div class="card console-card">
+                <div class="console-head">
+                  <span class="section-title" style="margin:0;">实用工具执行日志</span>
+                  <button id="btn-util-clear-log" class="btn btn-xs">清空日志</button>
+                </div>
+                <div id="util-log" class="console-log"></div>
               </div>
             </div>
           </div>

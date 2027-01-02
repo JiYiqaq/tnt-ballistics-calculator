@@ -19,6 +19,7 @@ pub const BAG_TAB_ALL_XY: (f64, f64) = (0.518, 0.130);
 pub const BAG_TAB_WEAPON_XY: (f64, f64) = (0.571, 0.130);
 pub const BAG_TAB_TALISMAN_XY: (f64, f64) = (0.624, 0.130);
 pub const BAG_TAB_COSTUME_XY: (f64, f64) = (0.676, 0.130);
+pub const BAG_TAB_OTHER_XY: (f64, f64) = (0.7201, 0.1329);
 pub const BAG_PAGE_PREV_XY: (f64, f64) = (0.597, 0.910);
 pub const BAG_PAGE_NEXT_XY: (f64, f64) = (0.723, 0.910);
 

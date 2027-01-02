@@ -46,6 +46,14 @@
     liveRunning: false,
     pvpRunning: false,
     afkRunning: false,
+    utilRunning: false,
+    utilActiveTask: "",
+    utilRunScope: "current",
+    utilConcurrentMulti: false,
+    utilLuckyClose: true,
+    utilPackTarget: "both",
+    utilPackClose: true,
+    batchModalCaller: "afk",
     hudVisible: false,
     activeTab: "assist",
   };
@@ -552,6 +560,9 @@
     } else if (state.afkRunning) {
       pill.classList.add("show");
       txt.textContent = "日常挂机运行中";
+    } else if (state.utilRunning) {
+      pill.classList.add("show");
+      txt.textContent = state.utilActiveTask === "treasure_pack" ? "自动开宝物礼包中" : "自动抽幸运星中";
     } else if (state.liveRunning) {
       pill.classList.add("show");
       txt.textContent = "实时弹道识别中";
@@ -662,12 +673,17 @@
       : `<option value="0">[0] 默认模拟器实例</option>`;
     $("pvp-emu").innerHTML = html;
     $("afk-emu").innerHTML = html;
+    if ($("util-emu")) $("util-emu").innerHTML = html;
     if (state.config) {
       $("pvp-emu").value = String(state.config.pvp_emulator_index ?? 0);
       $("afk-emu").value = String(state.config.auto_emulator_index ?? 0);
+      if ($("util-emu")) $("util-emu").value = String(state.config.util_emulator_index ?? 0);
     }
     fillServerSelectFor("pvp-emu", "pvp-srv", $("pvp-srv").value || state.config?.pvp_server_id);
     fillServerSelectFor("afk-emu", "afk-srv", $("afk-srv").value || state.config?.auto_server_id);
+    if ($("util-emu")) {
+      fillServerSelectFor("util-emu", "util-srv", $("util-srv").value || state.config?.util_server_id);
+    }
   }
 
   function fillServerSelectFor(emuSelId, srvSelId, preferredId) {
@@ -686,6 +702,9 @@
   function fillAllServerSelects() {
     fillServerSelectFor("pvp-emu", "pvp-srv", $("pvp-srv").value || state.config?.pvp_server_id);
     fillServerSelectFor("afk-emu", "afk-srv", $("afk-srv").value || state.config?.auto_server_id);
+    if ($("util-emu")) {
+      fillServerSelectFor("util-emu", "util-srv", $("util-srv").value || state.config?.util_server_id);
+    }
 
     const vaHtml = state.servers.map((s) => {
       const desc = s.drop_summary || `每日${s.daily_match_quota}局`;
@@ -695,8 +714,24 @@
 
     fillPvpAccountSelect($("pvp-acc").value || state.config?.pvp_account_id);
     fillAfkAccountSelect($("afk-acc").value || state.config?.auto_account_id);
+    fillUtilAccountSelect($("util-acc")?.value || state.config?.util_account_id);
     updateAfkRuleHint();
     syncAfkMatchLimitUi();
+  }
+
+  function fillUtilAccountSelect(preferredId) {
+    const sel = $("util-acc");
+    if (!sel) return;
+    const sid = $("util-srv").value;
+    const filtered = state.accounts.filter((a) => a.server_id === sid && a.enabled);
+    let html = `<option value="">（当前模拟器直跑 / 保持已登录账号）</option>`;
+    html += filtered
+      .map((a) => `<option value="${escHtml(a.account_id)}">${escHtml(a.display_label)}</option>`)
+      .join("");
+    sel.innerHTML = html;
+    if (preferredId && filtered.some((a) => a.account_id === preferredId)) {
+      sel.value = preferredId;
+    }
   }
 
   function fillPvpAccountSelect(preferredId) {
@@ -906,6 +941,100 @@
     }
   }
 
+  // ==================== Tab 4: City Utilities Rendering & Controls ====================
+  function syncUtilUnits() {
+    const lm = parseInt($("util-lucky-max")?.value, 10) || 0;
+    if ($("util-lucky-max-unit")) {
+      $("util-lucky-max-unit").textContent = lm === 0 ? "次 (抽光)" : "次";
+    }
+    const pm = parseInt($("util-pack-max")?.value, 10) || 0;
+    if ($("util-pack-max-unit")) {
+      $("util-pack-max-unit").textContent = pm === 0 ? "个 (开完)" : "个";
+    }
+  }
+
+  function syncUtilScopeUi() {
+    const isQueue = state.utilRunScope === "queue";
+    syncSegmentedControl("seg-util-scope", isQueue ? "queue" : "current");
+    syncSegmentedControl("seg-util-multi", state.utilConcurrentMulti ? "concurrent" : "seq");
+    if ($("util-single-env")) $("util-single-env").style.display = isQueue ? "none" : "grid";
+    if ($("util-queue-env")) $("util-queue-env").style.display = isQueue ? "flex" : "none";
+    updateQueueBadge();
+  }
+
+  function setUtilControlsLocked(locked) {
+    const ids = [
+      "util-emu", "btn-util-refresh-emu", "util-srv", "btn-util-scan", "btn-util-manage-srv",
+      "util-acc", "btn-util-manage-acc", "btn-util-batch", "btn-util-queue-acc",
+      "util-post-action", "util-lucky-max", "util-lucky-reserve",
+      "util-pack-max", "util-pack-reserve",
+    ];
+    ids.forEach((id) => {
+      const el = $(id);
+      if (el) el.disabled = locked;
+    });
+    [
+      "#seg-util-scope .seg-btn",
+      "#seg-util-multi .seg-btn",
+      "#seg-util-lucky-close .seg-btn",
+      "#seg-util-pack-target .seg-btn",
+      "#seg-util-pack-close .seg-btn",
+    ].forEach((sel) => {
+      document.querySelectorAll(sel).forEach((b) => { b.disabled = locked; });
+    });
+  }
+
+  function renderUtilStats(running, st, previewUrl) {
+    state.utilRunning = !!running;
+    if (st && st.utility_task) {
+      state.utilActiveTask = st.utility_task;
+    } else if (!running) {
+      state.utilActiveTask = "";
+    }
+    const dot = $("nav-dot-util");
+    if (dot) dot.classList.toggle("on", state.utilRunning);
+    syncTitlebarLivePill();
+    setUtilControlsLocked(state.utilRunning);
+
+    const luckyBtn = $("btn-util-lucky");
+    const packBtn = $("btn-util-pack");
+    const luckyRunning = state.utilRunning && state.utilActiveTask === "lucky_star";
+    const packRunning = state.utilRunning && state.utilActiveTask === "treasure_pack";
+
+    if (luckyBtn) {
+      luckyBtn.disabled = packRunning;
+      luckyBtn.className = luckyRunning ? "btn btn-danger btn-tool-go" : "btn btn-primary btn-tool-go";
+      luckyBtn.innerHTML = luckyRunning
+        ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 停止抽幸运星`
+        : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 开始抽幸运星`;
+    }
+    if (packBtn) {
+      packBtn.disabled = luckyRunning;
+      packBtn.className = packRunning ? "btn btn-danger btn-tool-go" : "btn btn-primary btn-tool-go";
+      packBtn.innerHTML = packRunning
+        ? `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg> 停止开宝物礼包`
+        : `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><polygon points="6 4 20 12 6 20 6 4"/></svg> 开始开宝物礼包`;
+    }
+
+    if (st) {
+      const lbl = $("util-state-label");
+      lbl.textContent = st.state_label || (running ? "运行中" : "待命中");
+      lbl.className = "monitor-state" + (st.state === "ERROR" ? " error" : (running ? " running" : ""));
+      if (st.detail) $("util-detail").textContent = st.detail;
+      $("util-m-time").textContent = fmtTime(st.elapsed_secs);
+      $("util-k-done").textContent = String(st.utility_done || 0);
+      $("util-k-rem").textContent = st.utility_remaining != null ? String(st.utility_remaining) : "--";
+      $("util-k-acc").textContent = String(st.utility_accounts_done || 0);
+      $("util-k-spec").textContent = String(st.utility_special_hits || 0);
+    } else if (!running) {
+      $("util-state-label").textContent = "待命中";
+      $("util-state-label").className = "monitor-state";
+    }
+    if (previewUrl) {
+      $("util-preview-box").innerHTML = `<img src="${previewUrl}" alt="实用工具实时画面" />`;
+    }
+  }
+
   function appendConsoleLine(elId, line) {
     const el = $(elId);
     el.textContent += (el.textContent ? "\n" : "") + line;
@@ -1089,6 +1218,28 @@
     } else {
       badge.style.display = "none";
     }
+    const uBadge = $("lbl-util-queue-badge");
+    const uSum = $("util-queue-summary");
+    if (uBadge) {
+      if (state.utilRunScope === "queue" && state.batchJobs.length > 0) {
+        uBadge.style.display = "inline-block";
+        uBadge.textContent = `队列：${state.batchJobs.length} 个账号`;
+      } else {
+        uBadge.style.display = "none";
+      }
+    }
+    if (uSum) {
+      if (state.batchJobs.length === 0) {
+        uSum.textContent = "尚未配置队列：点击上方【配置多账号 / 多开轮刷队列】导入账号，选好后点击下方【开始抽幸运星】或【开始开宝物礼包】即可轮跑。";
+      } else {
+        const preview = state.batchJobs.slice(0, 4).map((j) => {
+          const acc = state.accounts.find((a) => a.account_id === j.account_id);
+          return `[实例${j.emulator_index}] ${acc ? acc.display_label : (j.account_id || "当前号")}`;
+        }).join(" → ");
+        const more = state.batchJobs.length > 4 ? ` 等共 ${state.batchJobs.length} 项` : `（共 ${state.batchJobs.length} 项）`;
+        uSum.textContent = `当前队列：${preview}${more}`;
+      }
+    }
   }
 
   function renderBatchTable() {
@@ -1120,7 +1271,8 @@
     updateQueueBadge();
   }
 
-  function openBatchModal() {
+  function openBatchModal(caller = "afk") {
+    state.batchModalCaller = caller;
     const instSel = $("batch-inst");
     if (state.emulators.length > 0) {
       instSel.innerHTML = state.emulators
@@ -1136,7 +1288,12 @@
       const sname = srv ? srv.name : a.server_id;
       return `<option value="${escHtml(a.account_id)}">[${escHtml(sname)}] ${escHtml(a.display_label)}</option>`;
     }).join("");
-    $("batch-concurrent").checked = !!state.config?.auto_concurrent_multi;
+    $("batch-concurrent").checked = caller === "util"
+      ? !!state.utilConcurrentMulti
+      : !!state.config?.auto_concurrent_multi;
+    if ($("btn-batch-run")) {
+      $("btn-batch-run").textContent = caller === "util" ? "保存队列并返回" : "立即启动队列";
+    }
     renderBatchTable();
     openModal("modal-batch");
   }
@@ -1192,6 +1349,23 @@
 
     syncAfkStrategyInputs();
     syncAfkMatchLimitUi();
+
+    // City Utility controls (zero-checkbox segmented & button state)
+    state.utilRunScope = cfg.util_run_scope === "queue" ? "queue" : "current";
+    state.utilConcurrentMulti = !!cfg.util_concurrent_multi;
+    state.utilLuckyClose = cfg.util_lucky_close_on_finish !== false;
+    state.utilPackTarget = cfg.util_pack_target || "both";
+    state.utilPackClose = cfg.util_pack_close_on_finish !== false;
+    if ($("util-lucky-max")) $("util-lucky-max").value = cfg.util_lucky_max_draws ?? 0;
+    if ($("util-lucky-reserve")) $("util-lucky-reserve").value = cfg.util_lucky_reserve ?? 0;
+    if ($("util-pack-max")) $("util-pack-max").value = cfg.util_pack_max_opens ?? 0;
+    if ($("util-pack-reserve")) $("util-pack-reserve").value = cfg.util_pack_reserve ?? 0;
+    if ($("util-post-action")) $("util-post-action").value = cfg.util_post_action || "none";
+    syncSegmentedControl("seg-util-lucky-close", state.utilLuckyClose ? "close" : "stay");
+    syncSegmentedControl("seg-util-pack-target", state.utilPackTarget);
+    syncSegmentedControl("seg-util-pack-close", state.utilPackClose ? "close" : "stay");
+    syncUtilUnits();
+    syncUtilScopeUi();
   }
 
   async function savePartialConfig(mutator) {
@@ -1645,6 +1819,7 @@
       renderAccountsTable();
       fillPvpAccountSelect($("pvp-acc").value);
       fillAfkAccountSelect($("afk-acc").value);
+      fillUtilAccountSelect($("util-acc")?.value);
       showToast("账号已通过 Windows DPAPI 加密保存");
     } catch (err) {
       showToast(String(err), 3500);
@@ -1664,6 +1839,7 @@
     renderAccountsTable();
     fillPvpAccountSelect($("pvp-acc").value);
     fillAfkAccountSelect($("afk-acc").value);
+    fillUtilAccountSelect($("util-acc")?.value);
     showToast(`已清零 ${acc.username} 今日已刷记录`);
   });
 
@@ -1677,6 +1853,7 @@
     renderAccountsTable();
     fillPvpAccountSelect("");
     fillAfkAccountSelect("");
+    fillUtilAccountSelect("");
     showToast("已删除选中账号");
   });
 
@@ -1818,9 +1995,11 @@
   });
 
   // Modal 4: Batch Queue bindings
-  $("btn-afk-batch").addEventListener("click", openBatchModal);
+  $("btn-afk-batch").addEventListener("click", () => openBatchModal("afk"));
+  $("btn-util-batch")?.addEventListener("click", () => openBatchModal("util"));
   $("btn-batch-all-one").addEventListener("click", () => {
-    const emuIdx = parseInt($("afk-emu").value, 10) || 0;
+    const emuId = state.batchModalCaller === "util" ? "util-emu" : "afk-emu";
+    const emuIdx = parseInt($(emuId).value, 10) || 0;
     state.batchJobs = state.accounts
       .filter((a) => a.enabled)
       .map((a) => ({ emulator_index: emuIdx, server_id: a.server_id, account_id: a.account_id }));
@@ -1856,12 +2035,19 @@
   });
   $("btn-batch-run").addEventListener("click", async () => {
     if (state.batchJobs.length === 0) {
-      showToast("队列为空，请先导入或添加至少一个挂机账号任务");
+      showToast("队列为空，请先导入或添加至少一个账号任务");
       return;
     }
     const concurrent = $("batch-concurrent").checked;
     closeAllModals();
-    await startAfkWithJobs(state.batchJobs, concurrent);
+    if (state.batchModalCaller === "util") {
+      state.utilConcurrentMulti = concurrent;
+      state.utilRunScope = "queue";
+      syncUtilScopeUi();
+      showToast(`已保存 ${state.batchJobs.length} 个队列任务，点击【开始抽幸运星】或【开始开宝物礼包】即可启动`);
+    } else {
+      await startAfkWithJobs(state.batchJobs, concurrent);
+    }
   });
 
   // Tab 2 & Tab 3 shared env & scan bindings
@@ -1996,6 +2182,106 @@
     $("afk-log").textContent = "";
   });
 
+  // Tab 4: City Utility segmented controls & two independent action buttons
+  document.querySelectorAll("#seg-util-scope .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (state.utilRunning) return;
+      state.utilRunScope = b.dataset.val === "queue" ? "queue" : "current";
+      syncUtilScopeUi();
+    });
+  });
+  document.querySelectorAll("#seg-util-multi .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (state.utilRunning) return;
+      state.utilConcurrentMulti = b.dataset.val === "concurrent";
+      syncSegmentedControl("seg-util-multi", state.utilConcurrentMulti ? "concurrent" : "seq");
+    });
+  });
+  document.querySelectorAll("#seg-util-lucky-close .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (state.utilRunning) return;
+      state.utilLuckyClose = b.dataset.val === "close";
+      syncSegmentedControl("seg-util-lucky-close", state.utilLuckyClose ? "close" : "stay");
+    });
+  });
+  document.querySelectorAll("#seg-util-pack-target .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (state.utilRunning) return;
+      state.utilPackTarget = b.dataset.val || "both";
+      syncSegmentedControl("seg-util-pack-target", state.utilPackTarget);
+    });
+  });
+  document.querySelectorAll("#seg-util-pack-close .seg-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      if (state.utilRunning) return;
+      state.utilPackClose = b.dataset.val === "close";
+      syncSegmentedControl("seg-util-pack-close", state.utilPackClose ? "close" : "stay");
+    });
+  });
+
+  $("util-lucky-max")?.addEventListener("input", syncUtilUnits);
+  $("util-pack-max")?.addEventListener("input", syncUtilUnits);
+  $("btn-util-refresh-emu")?.addEventListener("click", refreshEmulators);
+  $("util-emu")?.addEventListener("change", () => fillServerSelectFor("util-emu", "util-srv", $("util-srv").value));
+  $("util-srv")?.addEventListener("change", () => fillUtilAccountSelect(""));
+  $("btn-util-scan")?.addEventListener("click", () => scanPackages("util-emu"));
+  $("btn-util-manage-srv")?.addEventListener("click", () => openServersModal($("util-srv").value));
+  $("btn-util-manage-acc")?.addEventListener("click", () => openAccountsModal($("util-srv").value));
+  $("btn-util-queue-acc")?.addEventListener("click", () => openAccountsModal($("util-srv").value));
+
+  async function toggleCityUtility(task) {
+    if (state.utilRunning) {
+      if (state.utilActiveTask === task) {
+        await invoke("stop_city_utility");
+      } else {
+        showToast("另一个实用工具正在运行中，请先停止它");
+      }
+      return;
+    }
+    const isQueue = state.utilRunScope === "queue";
+    const jobs = isQueue
+      ? state.batchJobs
+      : [{
+          emulator_index: parseInt($("util-emu").value, 10) || 0,
+          server_id: $("util-srv").value || "qseven",
+          account_id: $("util-acc").value || "",
+        }];
+    if (isQueue && jobs.length === 0) {
+      showToast("多账号队列为空，请先点击【配置多账号 / 多开轮刷队列】导入账号", 3600);
+      openBatchModal("util");
+      return;
+    }
+    try {
+      await invoke("start_city_utility", {
+        req: {
+          task,
+          run_scope: isQueue ? "queue" : "current",
+          jobs,
+          concurrent_multi_instance: !!state.utilConcurrentMulti,
+          post_finish_action: $("util-post-action").value || "none",
+          lucky_max_draws: Math.max(0, parseInt($("util-lucky-max").value, 10) || 0),
+          lucky_reserve_stars: Math.max(0, parseInt($("util-lucky-reserve").value, 10) || 0),
+          lucky_close_on_finish: !!state.utilLuckyClose,
+          pack_target: state.utilPackTarget || "both",
+          pack_max_opens: Math.max(0, parseInt($("util-pack-max").value, 10) || 0),
+          pack_reserve_packs: Math.max(0, parseInt($("util-pack-reserve").value, 10) || 0),
+          pack_close_on_finish: !!state.utilPackClose,
+        },
+      });
+      state.utilActiveTask = task;
+      renderUtilStats(true, { utility_task: task, state_label: "启动中..." }, null);
+    } catch (err) {
+      showToast(String(err), 3800);
+    }
+  }
+
+  $("btn-util-lucky")?.addEventListener("click", () => toggleCityUtility("lucky_star"));
+  $("btn-util-pack")?.addEventListener("click", () => toggleCityUtility("treasure_pack"));
+  $("btn-util-clear-log")?.addEventListener("click", async () => {
+    await invoke("clear_city_utility_logs");
+    $("util-log").textContent = "";
+  });
+
   // ==================== Tauri Event Subscriptions & Periodic Preview Poll ====================
   listen("live-update", (ev) => applyLivePayload(ev.payload));
   listen("hud-visibility", (ev) => syncHudButton(ev.payload));
@@ -2021,11 +2307,23 @@
     }
     showToast(`挂机已停止: ${ev.payload}`);
   });
+  listen("util-log", (ev) => appendConsoleLine("util-log", ev.payload));
+  listen("util-stats", (ev) => renderUtilStats(true, ev.payload, null));
+  listen("util-stopped", async (ev) => {
+    try {
+      const st = await invoke("get_city_utility_status");
+      renderUtilStats(false, st.stats, st.preview_url);
+    } catch (_) {
+      renderUtilStats(false, null, null);
+    }
+    showToast(`实用工具已结束: ${ev.payload}`);
+  });
   listen("ledger-updated", async () => {
     state.accounts = await invoke("list_accounts", { serverId: null });
     renderAccountsTable();
     fillPvpAccountSelect($("pvp-acc").value);
     fillAfkAccountSelect($("afk-acc").value);
+    fillUtilAccountSelect($("util-acc")?.value);
     renderBatchTable();
   });
   listen("region-updated", (ev) => {
@@ -2053,6 +2351,10 @@
     if (state.afkRunning) {
       const st = await invoke("get_afk_status");
       renderAfkStats(st.running, st.stats, st.preview_url);
+    }
+    if (state.utilRunning) {
+      const st = await invoke("get_city_utility_status");
+      renderUtilStats(st.running, st.stats, st.preview_url);
     }
   }, 600);
 

@@ -3,6 +3,7 @@
 //! auto-farmer, and multi-instance self-healing orchestrator.
 
 pub mod auto_farm;
+pub mod city_tools_flow;
 pub mod daily_rewards;
 pub mod loadout_flow;
 pub mod orchestrator;
@@ -12,6 +13,10 @@ pub use auto_farm::{
     choose_self_move_direction, detect_center_loading_spinner, detect_enemy_highlight,
     detect_sniper_active_badge, detect_sniper_scope, detect_sniper_skill_ready,
     project_enemy_from_minimap, AutoFarmConfig, AutoFarmStats, SniperAutoFarmer,
+};
+pub use city_tools_flow::{
+    LuckyStarConfig, LuckyStarReport, LuckyStarRunner, TreasurePackConfig, TreasurePackReport,
+    TreasurePackRunner,
 };
 pub use daily_rewards::{
     detect_reward_confirm_button, detect_signin_book_open, find_city_signin_button,
