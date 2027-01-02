@@ -56,13 +56,15 @@ pub use templates::{
 };
 pub use wind::{detect_wind, WindDetection};
 pub use world_terrain::{
-    build_minimap_prior_world_grid, build_world_hud_occlusion_mask, crop_world_roi_rgb_f32,
-    estimate_foot_norm_from_hp_bar, estimate_world_camera_scroll_norm_x,
-    extract_world_surface_profile, get_world_terrain_onnx_status, is_camera_clamped_at_edge,
-    is_world_terrain_onnx_available, predict_world_terrain_probs, reset_world_session_for_tests,
-    resolve_world_model_path, screen_norm_to_world_grid, should_tap_own_name_to_center,
-    world_grid_to_screen_norm, WorldSurfacePoint, WorldSurfaceProfile, FOOT_Y_OFFSET_FROM_BAR,
-    WORLD_MODEL_H, WORLD_MODEL_W, WORLD_ROI,
+    build_minimap_prior_world_grid, build_world_hud_occlusion_mask,
+    check_world_flight_takeoff_clearance, crop_world_roi_rgb_f32, estimate_foot_norm_from_hp_bar,
+    estimate_world_camera_scroll_norm_x, extract_world_surface_profile,
+    get_world_terrain_onnx_status, is_camera_clamped_at_edge, is_world_terrain_onnx_available,
+    predict_world_terrain_probs, reset_world_session_for_tests, resolve_world_model_path,
+    screen_norm_to_world_grid, should_tap_own_name_to_center, world_grid_to_screen_norm,
+    WorldFlightClearance, WorldFlightTakeoffContext, WorldSurfacePoint, WorldSurfaceProfile,
+    FLIGHT_LAUNCH_Y_OFFSET_FROM_FOOT, FOOT_Y_OFFSET_FROM_BAR, WORLD_MODEL_H, WORLD_MODEL_W,
+    WORLD_ROI,
 };
 
 /// Normalized ROI bounds inside the game battle viewport (resolution-independent).

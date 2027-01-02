@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use ort::session::Session;
 use ort::value::TensorRef;
 use serde::{Deserialize, Serialize};
+use tnt_core::physics::{position_at, velocity_at, PhysicsParams};
 use tnt_core::profiles::{get_exe_dir, get_rust_user_data_dir};
 use tnt_platform::frame::RgbFrame;
 
@@ -963,4 +964,217 @@ pub fn extract_world_surface_profile(
         right_max_rx,
         points,
     })
+}
+
+/// Empirically measured vertical offset from character shoe sole (`foot_ry`) up to the
+/// paper-airplane launch origin (mid-body / weapon hand height, ~28 px @ 1080p above shoes).
+pub const FLIGHT_LAUNCH_Y_OFFSET_FROM_FOOT: f64 = -0.026;
+
+/// C-space obstacle inflation radius (in grid pixels, `1 px ≈ 4.8 px @ 1080p`) during near-field
+/// Paper Airplane climb: `ONNX edge tolerance (~5.6 px) + paper-airplane hitbox (~9 px) ≈ 14.5 px ≈ 3.0 grid px`.
+const FLIGHT_CLIMB_CSPACE_RADIUS_GRID: f64 = 3.0;
+
+/// Main-screen 7-ch ONNX context used to verify near-field Paper Airplane takeoff clearance
+/// (eliminates the coarse minimap's `t < 0.28s` blind hole that caused collisions with nearby walls/spokes/lips).
+#[derive(Debug, Clone)]
+pub struct WorldFlightTakeoffContext<'a> {
+    pub solid_prob: &'a GridF32,
+    pub valid_hud: &'a Mask2D,
+    pub foot_rx: f64,
+    pub foot_ry: f64,
+    pub viewport_aspect: f64,
+}
+
+/// Result of high-resolution main-screen flight takeoff & near-field corridor check.
+#[derive(Debug, Clone)]
+pub struct WorldFlightClearance {
+    /// True iff the near-field takeoff/climb corridor inside the 1080p main screen is obstacle-free.
+    pub takeoff_clear: bool,
+    /// If blocked during takeoff, approximate 1080p pixel distance from muzzle to the blocking terrain.
+    pub blocked_dist_px_1080: Option<f64>,
+    /// If the plane climbed cleanly and then descended into terrain still visible inside `WORLD_ROI`,
+    /// the physical unit distance of that main-screen impact (compared against minimap landing distance).
+    pub in_screen_descent_hit_u: Option<f64>,
+    /// Minimum grid-pixel clearance (1 grid px ≈ 4.8 px @ 1080p, capped at 8.0) along the first ~380 px of flight.
+    pub min_clearance_grid_px: f64,
+    /// True if the flight arc exited above the top of `WORLD_ROI` (`ry < 0.14`) into open sky.
+    pub exited_top_sky: bool,
+}
+
+/// Ray-cast a candidate Paper Airplane trajectory `(angle_deg, force, facing_sign)` across the
+/// high-resolution main-screen terrain segmentation (`solid_prob`, `384x160`), starting immediately
+/// outside the shooter's own chest bubble (`24 px` @ 1080p) with HUD-occlusion immunity.
+pub fn check_world_flight_takeoff_clearance(
+    ctx: &WorldFlightTakeoffContext<'_>,
+    angle_deg: f64,
+    force: f64,
+    facing_sign: i32,
+    flight_params: &PhysicsParams,
+) -> WorldFlightClearance {
+    if ctx.solid_prob.height != WORLD_MODEL_H || ctx.solid_prob.width != WORLD_MODEL_W {
+        return WorldFlightClearance {
+            takeoff_clear: true,
+            blocked_dist_px_1080: None,
+            in_screen_descent_hit_u: None,
+            min_clearance_grid_px: 4.0,
+            exited_top_sky: false,
+        };
+    }
+
+    let launch_rx = ctx.foot_rx.clamp(0.02, 0.98);
+    let launch_ry = (ctx.foot_ry + FLIGHT_LAUNCH_Y_OFFSET_FROM_FOOT).clamp(0.06, 0.88);
+    let ups = flight_params.units_per_screen.max(1.0);
+    let aspect = if (1.2..=2.4).contains(&ctx.viewport_aspect) {
+        ctx.viewport_aspect
+    } else {
+        16.0 / 9.0
+    };
+    let norm_x_per_unit = (WORLD_ROI[2] - WORLD_ROI[0]) / ups;
+    let norm_y_per_unit = norm_x_per_unit * aspect;
+
+    let dt = 0.015f64;
+    let max_t = 5.0f64;
+    let mut t = dt;
+    let mut min_clear_grid = 8.0f64;
+    let mut exited_top_sky = false;
+    let mut in_screen_descent_hit_u: Option<f64> = None;
+
+    const DIRS8: [(isize, isize); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
+
+    while t <= max_t {
+        let (x_u, y_u) = position_at(t, angle_deg, force, 0.0, flight_params, None);
+        let (_, vy) = velocity_at(t, angle_deg, force, 0.0, flight_params);
+        let rx = launch_rx + (facing_sign as f64) * x_u * norm_x_per_unit;
+        let ry = launch_ry - y_u * norm_y_per_unit;
+
+        let dist_px_1080 = ((rx - launch_rx) * 1920.0).hypot((ry - launch_ry) * 1080.0);
+        // Skip only the shooter's own body sprite bubble (~28 px @ 1080p)
+        if dist_px_1080 < 28.0 {
+            t += dt;
+            continue;
+        }
+
+        let (gx_f, gy_f) = screen_norm_to_world_grid(rx, ry);
+        // Exited left/right/bottom of main screen -> far-field arc handed off to minimap
+        if gx_f < 2.0 || gx_f >= (WORLD_MODEL_W - 2) as f64 || gy_f >= (WORLD_MODEL_H - 2) as f64 {
+            break;
+        }
+        // Climbed above top of WORLD_ROI (`ry < 0.14`) into open sky; keep stepping in case
+        // a steep short-force arc descends back into the main screen.
+        if gy_f < 2.0 {
+            if vy >= 0.0 {
+                exited_top_sky = true;
+            }
+            t += dt;
+            continue;
+        }
+
+        let gx = gx_f.round() as usize;
+        let gy = gy_f.round() as usize;
+        // Fixed battle HUD overlays (Angle Dial / Minimap / Skill Bar / Fire Button) are never walls
+        if !ctx.valid_hud.get(gy, gx) {
+            t += dt;
+            continue;
+        }
+
+        // Paper-airplane physical clearance disc (`3x3` grid ≈ `14x14 px` @ 1080p)
+        let center_p = ctx.solid_prob.get(gy, gx);
+        let mut vis_cnt = 0usize;
+        let mut solid_cnt = 0usize;
+        for dy_i in -1..=1isize {
+            let yy = (gy as isize + dy_i).clamp(0, WORLD_MODEL_H as isize - 1) as usize;
+            for dx_i in -1..=1isize {
+                let xx = (gx as isize + dx_i).clamp(0, WORLD_MODEL_W as isize - 1) as usize;
+                if ctx.valid_hud.get(yy, xx) {
+                    vis_cnt += 1;
+                    if ctx.solid_prob.get(yy, xx) >= 0.56 {
+                        solid_cnt += 1;
+                    }
+                }
+            }
+        }
+        let hit = center_p >= 0.55 || (vis_cnt >= 5 && solid_cnt >= 4);
+
+        if hit {
+            // Any hit while ascending/cruising (`vy >= -0.05`) OR crashing within `< 210 px` (~1.4 units)
+            // directly in front of the player is a fatal near-field obstacle collision!
+            if vy >= -0.05 || dist_px_1080 < 210.0 {
+                return WorldFlightClearance {
+                    takeoff_clear: false,
+                    blocked_dist_px_1080: Some(dist_px_1080),
+                    in_screen_descent_hit_u: None,
+                    min_clearance_grid_px: 0.0,
+                    exited_top_sky,
+                };
+            }
+            // Cleanly climbed and now descending onto an in-screen surface -> record impact distance
+            in_screen_descent_hit_u = Some(x_u.hypot(y_u));
+            break;
+        }
+
+        // Measure clearance margin along the critical near-field takeoff zone (`<= 380 px`)
+        if dist_px_1080 <= 380.0 && vy >= -0.10 {
+            let mut local_clr = 8.0f64;
+            'rad: for r in 1..=7isize {
+                let rf = r as f64;
+                if rf >= local_clr {
+                    break;
+                }
+                for &(dx_d, dy_d) in &DIRS8 {
+                    let xx = gx as isize + dx_d * r;
+                    let yy = gy as isize + dy_d * r;
+                    if (2..(WORLD_MODEL_W as isize - 2)).contains(&xx)
+                        && (2..(WORLD_MODEL_H as isize - 2)).contains(&yy)
+                    {
+                        let xu = xx as usize;
+                        let yu = yy as usize;
+                        if ctx.valid_hud.get(yu, xu) && ctx.solid_prob.get(yu, xu) >= 0.56 {
+                            let d_eff = if dx_d != 0 && dy_d != 0 {
+                                rf * 1.414
+                            } else {
+                                rf
+                            };
+                            if d_eff < local_clr {
+                                local_clr = d_eff;
+                            }
+                            break 'rad;
+                        }
+                    }
+                }
+            }
+            if local_clr < min_clear_grid {
+                min_clear_grid = local_clr;
+            }
+            // C-space safety check: paper airplane (~9px radius) + ONNX edge margin (~5.6px)
+            // cannot skim closer than ~14.5 px (`3.0` grid px) to foreground terrain while climbing!
+            if vy >= -0.05 && local_clr < FLIGHT_CLIMB_CSPACE_RADIUS_GRID {
+                return WorldFlightClearance {
+                    takeoff_clear: false,
+                    blocked_dist_px_1080: Some(dist_px_1080),
+                    in_screen_descent_hit_u: None,
+                    min_clearance_grid_px: local_clr,
+                    exited_top_sky,
+                };
+            }
+        }
+
+        t += dt;
+    }
+
+    WorldFlightClearance {
+        takeoff_clear: true,
+        blocked_dist_px_1080: None,
+        in_screen_descent_hit_u,
+        min_clearance_grid_px: min_clear_grid,
+        exited_top_sky,
+    }
 }

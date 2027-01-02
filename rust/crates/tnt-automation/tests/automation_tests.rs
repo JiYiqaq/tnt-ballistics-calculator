@@ -555,3 +555,112 @@ fn v3_2_0_world_onnx_real_frame_e2e_replay() {
         assert!(replayed >= 2, "expected real local frames to replay cleanly");
     }
 }
+
+#[test]
+fn v3_3_0_real_pirateship_flight_crime_scene_replay() {
+    use std::path::PathBuf;
+    use tnt_ai::{
+        get_flight_physics_params, plan_flight_escape_with_world, read_angle_dial_state,
+        FlightTakeoffMode,
+    };
+    use tnt_core::physics::PhysicsParams;
+    use tnt_vision::{
+        analyze_battle_frame, build_world_hud_occlusion_mask, check_world_flight_takeoff_clearance,
+        detect_inworld_hp_bars_both, estimate_foot_norm_from_hp_bar,
+        is_world_terrain_onnx_available, predict_world_terrain_probs, RgbF32,
+        WorldFlightTakeoffContext,
+    };
+
+    if !is_world_terrain_onnx_available() {
+        return;
+    }
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+        .unwrap();
+    // Real PirateShip Turn 6 recording where the legacy minimap-only `t < 0.28s` flight
+    // launched 57° / 32 force LEFT straight into the golden ship-wheel spoke ~70px ahead!
+    let crime_scene = repo_root.join(
+        "dist/battle_logs/auto_matches/auto_match_20261229_202507_113_103/frames/f018_t06_pvp_pre_fire.jpg",
+    );
+    if !crime_scene.is_file() {
+        return;
+    }
+
+    let img = image::open(&crime_scene).expect("decode crime scene jpg").to_rgb8();
+    let frame = RgbFrame {
+        width: img.width(),
+        height: img.height(),
+        data: img.into_raw(),
+    };
+    let params = PhysicsParams::default();
+    let flight_params = get_flight_physics_params(params.units_per_screen);
+    let game_f32 = RgbF32::from_u8_frame(&frame);
+    let (det, _, _) = analyze_battle_frame(&game_f32, params.units_per_screen, "blue", 0, None, false);
+    let (b_bar, _) = detect_inworld_hp_bars_both(&frame, None, None, false, false);
+    let self_bar = b_bar.expect("blue self HP bar must be detected on PirateShip T6");
+    let (foot_rx, foot_ry) = estimate_foot_norm_from_hp_bar(&self_bar);
+    let (solid_p, _) = predict_world_terrain_probs(&frame, Some(&det), Some((foot_rx, foot_ry)))
+        .expect("7ch world ONNX must succeed on PirateShip T6");
+    let valid_hud = build_world_hud_occlusion_mask();
+    let wctx = WorldFlightTakeoffContext {
+        solid_prob: &solid_p,
+        valid_hud: &valid_hud,
+        foot_rx,
+        foot_ry,
+        viewport_aspect: 16.0 / 9.0,
+    };
+
+    // 1. Verify the exact legacy 57° / 32 force LEFT flight IS CAUGHT & BLOCKED by the wheel spoke!
+    let clr_57 = check_world_flight_takeoff_clearance(&wctx, 57.0, 32.0, -1, &flight_params);
+    assert!(
+        !clr_57.takeoff_clear,
+        "legacy 57°/32 force PirateShip flight MUST be rejected by main-screen wheel spoke! got {clr_57:?}"
+    );
+
+    // 2. Verify high-angle 80° / 38 force LEFT clears OVER the wheel spoke cleanly!
+    let clr_80 = check_world_flight_takeoff_clearance(&wctx, 80.0, 38.0, -1, &flight_params);
+    assert!(
+        clr_80.takeoff_clear,
+        "80°/38 force left flight must clear cleanly over PirateShip wheel spoke: {clr_80:?}"
+    );
+
+    // 3. Verify full dual-scale planner avoids 57° and selects a genuinely clear angle on this real frame!
+    let dial = read_angle_dial_state(&frame);
+    let lo = dial.sector_min_deg.unwrap_or(45.0).round() as i32;
+    let hi = dial.sector_max_deg.unwrap_or(82.0).round() as i32;
+    let modes = [FlightTakeoffMode {
+        char_facing_sign: -1,
+        flight_dir_sign: -1,
+        world_angle_lo: lo.max(15),
+        world_angle_hi: hi.min(86),
+        use_reverse_takeoff: false,
+    }];
+    let eval_ok = |_d: &FrameDetection, _dx: f64, _dy: f64, _w: f64, _f: i32| (true, 30.0, Some(60));
+    let fp = plan_flight_escape_with_world(
+        &det,
+        0.0,
+        &modes,
+        -1,
+        &params,
+        &[],
+        Some(&eval_ok),
+        20.0,
+        false,
+        true,
+        false,
+        &[],
+        Some(&wctx),
+    );
+    if let Some(ref p) = fp {
+        assert!(p.world_verified);
+        assert!(
+            p.target_angle_deg >= 68,
+            "dual-scale planner must pick a wheel-clearing angle >=68° on PirateShip T6, got {}°",
+            p.target_angle_deg
+        );
+    }
+}

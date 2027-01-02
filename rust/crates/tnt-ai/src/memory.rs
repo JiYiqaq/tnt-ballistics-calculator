@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use tnt_core::physics::{position_at, velocity_at, PhysicsParams};
 use tnt_platform::frame::RgbFrame;
 use tnt_vision::{
-    detect_battle_info_rows, detect_overhead_ceiling, median_f64, DotCandidate, FrameDetection,
+    check_world_flight_takeoff_clearance, detect_battle_info_rows, detect_overhead_ceiling,
+    median_f64, DotCandidate, FrameDetection, WorldFlightTakeoffContext,
 };
 
 pub const FLIGHT_V_SCALE_BASE: f64 = 0.095_386;
@@ -196,6 +197,12 @@ pub struct FlightEscapePlan {
     pub land_xy_norm: (f64, f64),
     pub unlocks_clean_attack: bool,
     pub post_land_angle_deg: Option<i32>,
+    /// True when the near-field takeoff corridor was verified clear on 1080p main-screen ONNX terrain.
+    #[serde(default)]
+    pub world_verified: bool,
+    /// Minimum grid-pixel obstacle clearance along the near-field main-screen takeoff corridor (`1 px ≈ 4.8 px @ 1080p`).
+    #[serde(default)]
+    pub world_clearance_grid_px: Option<f64>,
     pub score: f64,
     pub reason: String,
 }
@@ -979,6 +986,7 @@ fn trace_flight_landing(
     ppu_x: f64,
     ppu_y: f64,
     pit_escape: bool,
+    world_takeoff_verified: bool,
 ) -> Option<(f64, f64, f64)> {
     let mask = det.terrain_mask.as_ref()?;
     let sd = det.self_dot.as_ref()?;
@@ -1053,7 +1061,12 @@ fn trace_flight_landing(
             }
 
             if hit_solid {
-                if t < 0.28 {
+                // When high-res 1080p main-screen ONNX already verified the near-field takeoff
+                // corridor (`24 px..screen edge`) is obstacle-free, safely ignore blurry minimap
+                // foot-dot pixels for `t < 0.28s`; without main-screen verification, tighten the
+                // blind skip down to `t < 0.16s` to reduce near-field wall collisions.
+                let min_ignore_t = if world_takeoff_verified { 0.28 } else { 0.16 };
+                if t < min_ignore_t {
                     prev_t = t;
                     t += dt;
                     continue;
@@ -1062,7 +1075,8 @@ fn trace_flight_landing(
                 if vy >= -0.05 {
                     let rise_u = (sy - my) / ppu_y.max(1e-3);
                     let horiz_u = (mx - sx).abs() / ppu_x.max(1e-3);
-                    if pit_escape
+                    if !world_takeoff_verified
+                        && pit_escape
                         && angle_deg >= 58.0
                         && vy > 0.15
                         && (0.0..=2.8).contains(&rise_u)
@@ -1070,7 +1084,7 @@ fn trace_flight_landing(
                     {
                         climb_solid_streak += 1;
                         climb_solid_total += 1;
-                        if climb_solid_streak <= 3 && climb_solid_total <= 4 {
+                        if climb_solid_streak <= 2 && climb_solid_total <= 3 {
                             prev_t = t;
                             t += dt;
                             continue;
@@ -1218,9 +1232,9 @@ fn trace_flight_landing(
 }
 
 /// Search for a cliff-safe TNT Flight relocation using explicit physically achievable dial takeoff modes
-/// (including `> 90°` reverse-dial takeoffs on steep slopes where forward angles are impossible).
+/// fused with optional 1080p main-screen 7-ch ONNX near-field takeoff obstacle & clearance verification.
 #[allow(clippy::too_many_arguments)]
-pub fn plan_flight_escape_with_modes<F>(
+pub fn plan_flight_escape_with_world<F>(
     det: &FrameDetection,
     wind_eff: f64,
     modes: &[FlightTakeoffMode],
@@ -1233,6 +1247,7 @@ pub fn plan_flight_escape_with_modes<F>(
     allow_elev_escape: bool,
     sector_trapped_backward: bool,
     failed_flights: &[FailedFlight],
+    world_ctx: Option<&WorldFlightTakeoffContext<'_>>,
 ) -> Option<FlightEscapePlan>
 where
     F: Fn(&FrameDetection, f64, f64, f64, i32) -> (bool, f64, Option<i32>),
@@ -1265,13 +1280,15 @@ where
     let cur_dx = det.dx.unwrap_or_else(|| (ex - sd.x).abs() / ppu_x.max(1e-3));
 
     const CAND_FORCES: [f64; 10] = [20.0, 26.0, 32.0, 38.0, 44.0, 50.0, 58.0, 66.0, 74.0, 82.0];
-    let ang_step = if pit_escape || sector_trapped_backward {
+    let ang_step = if world_ctx.is_some() {
+        2
+    } else if pit_escape || sector_trapped_backward {
         3
     } else {
         4
     };
-    let ang_cap_hi = if pit_escape || sector_trapped_backward {
-        84
+    let ang_cap_hi = if world_ctx.is_some() || pit_escape || sector_trapped_backward {
+        85
     } else {
         82
     };
@@ -1319,6 +1336,28 @@ where
             };
 
             for &force in &CAND_FORCES {
+                // Stage 1: High-res 1080p main-screen near-field obstacle & clearance gate!
+                let mut world_clearance_bonus = 0.0f64;
+                let mut world_descent_hit_u: Option<f64> = None;
+                let mut world_min_clr: Option<f64> = None;
+                if let Some(wctx) = world_ctx {
+                    let clr = check_world_flight_takeoff_clearance(
+                        wctx,
+                        ang as f64,
+                        force,
+                        f_sign,
+                        &flight_params,
+                    );
+                    if !clr.takeoff_clear {
+                        continue;
+                    }
+                    world_descent_hit_u = clr.in_screen_descent_hit_u;
+                    world_min_clr = Some(round_n(clr.min_clearance_grid_px, 2));
+                    world_clearance_bonus = (clr.min_clearance_grid_px.min(6.0) * 1.25)
+                        + if clr.exited_top_sky { 1.5 } else { 0.0 };
+                }
+
+                // Stage 2: Full-map minimap trajectory + landing pad & headroom verification
                 let Some((lx, ly, fly_dist_u)) = trace_flight_landing(
                     det,
                     ang as f64,
@@ -1328,9 +1367,19 @@ where
                     ppu_x,
                     ppu_y,
                     pit_escape || sector_trapped_backward,
+                    world_ctx.is_some(),
                 ) else {
                     continue;
                 };
+
+                // Dual-scale cross-check: reject if a foreground obstacle on the main screen
+                // intercepted the descending arc noticeably short of the minimap's intended landing pad!
+                if let Some(wh_u) = world_descent_hit_u {
+                    if wh_u + 1.2 < fly_dist_u {
+                        continue;
+                    }
+                }
+
                 let new_dx_px = ex - lx;
                 let new_dx = new_dx_px.abs() / ppu_x.max(1e-3);
                 let new_dy = (ly - ey) / ppu_y.max(1e-3);
@@ -1398,7 +1447,7 @@ where
                     }
                 }
 
-                let mut score = attack_quality + (climb_u * 1.8).max(0.0);
+                let mut score = attack_quality + (climb_u * 1.8).max(0.0) + world_clearance_bonus;
                 if unlocks_clean {
                     score += 40.0;
                 } else if sector_trapped_backward {
@@ -1416,20 +1465,25 @@ where
                 if score >= min_improvement_score
                     && best_plan.as_ref().is_none_or(|b| score > b.score)
                 {
+                    let world_tag = if world_ctx.is_some() {
+                        "·主画面近场核验通过"
+                    } else {
+                        ""
+                    };
                     let reason = if unlocks_clean {
                         if mode.use_reverse_takeoff {
-                            "反身起飞落地解锁无障碍直击".to_string()
+                            format!("反身起飞落地解锁无障碍直击{world_tag}")
                         } else {
-                            "落地解锁无障碍直击".to_string()
+                            format!("落地解锁无障碍直击{world_tag}")
                         }
                     } else if sector_trapped_backward {
                         if mode.use_reverse_takeoff {
-                            "反身起飞脱离超90°陡坡死角".to_string()
+                            format!("反身起飞脱离超90°陡坡死角{world_tag}")
                         } else {
-                            "飞行脱离超90°陡坡死角".to_string()
+                            format!("飞行脱离超90°陡坡死角{world_tag}")
                         }
                     } else {
-                        format!("深坑爬高 +{climb_u:.1}距脱困")
+                        format!("深坑爬高 +{climb_u:.1}距脱困{world_tag}")
                     };
                     best_plan = Some(FlightEscapePlan {
                         target_facing: f_name.to_string(),
@@ -1442,6 +1496,8 @@ where
                         land_xy_norm: land_norm,
                         unlocks_clean_attack: unlocks_clean,
                         post_land_angle_deg: post_ang,
+                        world_verified: world_ctx.is_some(),
+                        world_clearance_grid_px: world_min_clr,
                         score: round_n(score, 2),
                         reason,
                     });
@@ -1451,6 +1507,42 @@ where
     }
 
     best_plan
+}
+
+/// Backward-compatible wrapper calling `plan_flight_escape_with_world` without main-screen context.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_flight_escape_with_modes<F>(
+    det: &FrameDetection,
+    wind_eff: f64,
+    modes: &[FlightTakeoffMode],
+    req_facing_sign: i32,
+    attack_params: &PhysicsParams,
+    indestructible_zones: &[IndestructibleZone],
+    eval_landing_fn: Option<&F>,
+    min_improvement_score: f64,
+    pit_escape: bool,
+    allow_elev_escape: bool,
+    sector_trapped_backward: bool,
+    failed_flights: &[FailedFlight],
+) -> Option<FlightEscapePlan>
+where
+    F: Fn(&FrameDetection, f64, f64, f64, i32) -> (bool, f64, Option<i32>),
+{
+    plan_flight_escape_with_world(
+        det,
+        wind_eff,
+        modes,
+        req_facing_sign,
+        attack_params,
+        indestructible_zones,
+        eval_landing_fn,
+        min_improvement_score,
+        pit_escape,
+        allow_elev_escape,
+        sector_trapped_backward,
+        failed_flights,
+        None,
+    )
 }
 
 /// Search for a cliff-safe TNT Flight relocation that escapes an indestructible/trapped spot.

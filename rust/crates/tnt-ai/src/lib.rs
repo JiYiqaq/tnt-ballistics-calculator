@@ -18,11 +18,11 @@ pub use hud_battle::{
 pub use memory::{
     compute_minimap_fingerprint, evaluate_previous_shot, fingerprint_hamming,
     get_flight_physics_params, measure_solid_ratio_at_norm, minimap_point_to_norm,
-    plan_flight_escape, plan_flight_escape_with_modes, read_enemy_hp_ratio,
-    read_enemy_hp_ratio_with_source, read_top_hud_hp_ratios, BattleMemoryStore, BlockedAngleBand,
-    FailedFlight, FlightEscapePlan, FlightTakeoffMode, IndestructibleZone, MatchMemory,
-    ShotEvaluationResult, ShotOutcomeSnapshot, FLIGHT_DRAG_BASE, FLIGHT_REF_UNITS_PER_SCREEN,
-    FLIGHT_V_SCALE_BASE,
+    plan_flight_escape, plan_flight_escape_with_modes, plan_flight_escape_with_world,
+    read_enemy_hp_ratio, read_enemy_hp_ratio_with_source, read_top_hud_hp_ratios,
+    BattleMemoryStore, BlockedAngleBand, FailedFlight, FlightEscapePlan, FlightTakeoffMode,
+    IndestructibleZone, MatchMemory, ShotEvaluationResult, ShotOutcomeSnapshot, FLIGHT_DRAG_BASE,
+    FLIGHT_REF_UNITS_PER_SCREEN, FLIGHT_V_SCALE_BASE,
 };
 pub use planner::{
     best_range_angle_in_sector, estimate_slope_reposition_direction, has_thick_ground_under_self,

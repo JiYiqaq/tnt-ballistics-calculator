@@ -75,7 +75,7 @@ $manualText = @"
 - TNT弹道计算器.exe                原生 Tauri v2 + Win32 桌面主程序
 - onnxruntime.dll                 ONNX Runtime 推理动态库 (CPUExecutionProvider)
 - assets/tnt_minimap_seg.onnx     小地图地形与顶棚语义分割模型 (82图 / 3.94 MB)
-- assets/tnt_world_terrain.onnx   主画面广域地表轮廓与坡度分割模型 (3.94 MB)
+- assets/tnt_world_terrain.onnx   主画面 7 通道跨视角广域地形与飞行起飞避障模型 (71图 / 3.95 MB)
 - assets/templates/common/*.png   界面与背包装备识别模板 (22 张)
 - 使用说明.txt                    本说明文件
 

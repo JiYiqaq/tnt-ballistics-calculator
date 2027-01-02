@@ -1356,3 +1356,102 @@ fn v3_2_0_wide_world_walk_multi_turn_full_stamina_investment_and_edge_safety() {
         wplan_near.target_dx_screen_norm
     );
 }
+
+#[test]
+fn v3_3_0_dual_scale_flight_planner_avoids_near_main_screen_wall() {
+    use tnt_ai::{plan_flight_escape_with_world, FlightTakeoffMode};
+    use tnt_vision::{
+        build_world_hud_occlusion_mask, GridF32, WorldFlightTakeoffContext, WORLD_MODEL_H,
+        WORLD_MODEL_W,
+    };
+
+    let params = PhysicsParams::default();
+    // Minimap looks wide open on the left (simulating coarse minimap missing a thin nearby spoke/lip)
+    let mut mm_mask = Mask2D::zeros(180, 300);
+    for y in 122..172 {
+        for x in 10..290 {
+            mm_mask.set(y, x, true);
+        }
+    }
+    let det = FrameDetection {
+        terrain_mask: Some(mm_mask),
+        terrain_scale: 1.0,
+        minimap_bounds: Some((10, 10, 290, 175)),
+        box_rect: Some([100.0, 40.0, 240.0, 140.0]),
+        box_width: Some(140.0),
+        box_height: Some(100.0),
+        viewport_aspect: Some(16.0 / 9.0),
+        self_dot: Some(DotCandidate {
+            x: 195.0,
+            y: 120.0,
+            score: 12.0,
+            ring_ratio: 1.0,
+        }),
+        enemy_dot: Some(DotCandidate {
+            x: 75.0,
+            y: 120.0,
+            score: 12.0,
+            ring_ratio: 1.0,
+        }),
+        dx: Some(10.3),
+        dy: Some(0.0),
+        facing: Some(-1),
+        ..Default::default()
+    };
+
+    // High-res main screen reveals a tall foreground obstacle 75 px to the LEFT of our character
+    // that blocks every takeoff angle <= 66°, while >= 74° clears cleanly!
+    let valid = build_world_hud_occlusion_mask();
+    let mut solid = GridF32::zeros(WORLD_MODEL_H, WORLD_MODEL_W);
+    for x in 20..364 {
+        for y in 112..WORLD_MODEL_H {
+            solid.set(y, x, 0.95);
+        }
+    }
+    for x in 214..=226 {
+        for y in 62..112 {
+            solid.set(y, x, 0.95);
+        }
+    }
+    let wctx = WorldFlightTakeoffContext {
+        solid_prob: &solid,
+        valid_hud: &valid,
+        foot_rx: 0.62,
+        foot_ry: 0.64,
+        viewport_aspect: 16.0 / 9.0,
+    };
+
+    let modes = [FlightTakeoffMode {
+        char_facing_sign: -1,
+        flight_dir_sign: -1,
+        world_angle_lo: 45,
+        world_angle_hi: 84,
+        use_reverse_takeoff: false,
+    }];
+    let eval_ok = |_d: &FrameDetection, _dx: f64, _dy: f64, _w: f64, _f: i32| (true, 30.0, Some(50));
+
+    let fp = plan_flight_escape_with_world(
+        &det,
+        0.0,
+        &modes,
+        -1,
+        &params,
+        &[],
+        Some(&eval_ok),
+        20.0,
+        false,
+        true,
+        false,
+        &[],
+        Some(&wctx),
+    )
+    .expect("must find high-clearance left flight over the near wall");
+
+    assert!(fp.world_verified, "plan must carry main-screen verification flag");
+    assert!(
+        fp.target_angle_deg >= 72,
+        "must reject <=66° wall-slam arcs and pick clear >=72° arc over near wall, got {}° ({})",
+        fp.target_angle_deg,
+        fp.reason
+    );
+}

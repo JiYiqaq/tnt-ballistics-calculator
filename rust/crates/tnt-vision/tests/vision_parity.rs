@@ -822,3 +822,68 @@ fn test_world_terrain_hud_mask_edge_clamp_visual_odometry_and_surface_profile() 
         assert!(sp.data.iter().all(|&v| (0.0..=1.0).contains(&v)));
     }
 }
+
+#[test]
+fn test_world_flight_takeoff_clearance_rejects_near_wall_and_passes_high_arc() {
+    use tnt_core::physics::PhysicsParams;
+    use tnt_vision::{
+        build_world_hud_occlusion_mask, check_world_flight_takeoff_clearance,
+        screen_norm_to_world_grid, GridF32, WorldFlightTakeoffContext, WORLD_MODEL_H, WORLD_MODEL_W,
+    };
+
+    let valid = build_world_hud_occlusion_mask();
+    let mut solid = GridF32::zeros(WORLD_MODEL_H, WORLD_MODEL_W);
+    // Flat ground below character shoes at foot=(0.62, 0.64) -> gx≈241, gy≈111
+    for x in 40..360 {
+        for y in 112..WORLD_MODEL_H {
+            solid.set(y, x, 0.95);
+        }
+    }
+    // Tall obstacle / ship-wheel spoke ONLY ~70 px (15 grid px) to the LEFT of character (`gx = 216..228`, `gy = 68..112`)
+    for x in 216..=228 {
+        for y in 68..112 {
+            solid.set(y, x, 0.95);
+        }
+    }
+
+    let ctx = WorldFlightTakeoffContext {
+        solid_prob: &solid,
+        valid_hud: &valid,
+        foot_rx: 0.62,
+        foot_ry: 0.64,
+        viewport_aspect: 16.0 / 9.0,
+    };
+    let flight_params = PhysicsParams {
+        gravity: 1.0,
+        v_scale: 0.095_386,
+        v_offset: 0.0,
+        drag: 0.108_171,
+        x_offset: 0.0,
+        wind_accel: 0.0,
+        units_per_screen: 12.0,
+    };
+
+    // Low/mid left takeoff (57° / 32 force) slams straight into the nearby obstacle ~70px ahead!
+    let c57 = check_world_flight_takeoff_clearance(&ctx, 57.0, 32.0, -1, &flight_params);
+    assert!(
+        !c57.takeoff_clear,
+        "57° left must be rejected by near-field wall: {c57:?}"
+    );
+    assert!(
+        c57.blocked_dist_px_1080.is_some_and(|d| d < 180.0),
+        "expected close-range block distance < 180px, got {:?}",
+        c57.blocked_dist_px_1080
+    );
+
+    // Steep left takeoff (80° / 38 force) climbs cleanly OVER the nearby wall!
+    let c80 = check_world_flight_takeoff_clearance(&ctx, 80.0, 38.0, -1, &flight_params);
+    assert!(
+        c80.takeoff_clear,
+        "80° left must clear cleanly over the near wall: {c80:?}"
+    );
+    assert!(c80.min_clearance_grid_px >= 2.0, "expected solid clearance: {c80:?}");
+
+    // HUD-occlusion guard: solid pixels strictly inside bottom-left Angle Dial must NOT falsely block takeoff
+    let (dx, dy) = screen_norm_to_world_grid(0.145, 0.78);
+    assert!(!valid.get(dy as usize, dx as usize));
+}

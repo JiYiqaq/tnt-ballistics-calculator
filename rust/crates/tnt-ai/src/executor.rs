@@ -17,7 +17,7 @@ use tnt_vision::{
     estimate_foot_norm_from_hp_bar, estimate_world_camera_scroll_norm_x,
     extract_world_surface_profile, is_camera_clamped_at_edge, is_world_terrain_onnx_available,
     predict_world_terrain_probs, should_tap_own_name_to_center, FrameDetection, InWorldHpBar,
-    ObstructionResult,
+    ObstructionResult, WorldFlightTakeoffContext,
 };
 
 use crate::dial_ocr::{read_angle_dial_state, AngleDialState};
@@ -27,7 +27,7 @@ use crate::hud_battle::{
 };
 use crate::memory::{
     compute_minimap_fingerprint, evaluate_previous_shot, measure_solid_ratio_at_norm,
-    minimap_point_to_norm, plan_flight_escape_with_modes, read_enemy_hp_ratio_with_source,
+    minimap_point_to_norm, plan_flight_escape_with_world, read_enemy_hp_ratio_with_source,
     BattleMemoryStore, BlockedAngleBand, FlightEscapePlan, FlightTakeoffMode, IndestructibleZone,
     MatchMemory, ShotOutcomeSnapshot,
 };
@@ -1478,7 +1478,7 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
     fn maybe_execute_flight_escape(
         &mut self,
         mut frame: RgbFrame,
-        det: &FrameDetection,
+        det_in: &FrameDetection,
         mut dial: AngleDialState,
         alt_facing_dial: Option<&AngleDialState>,
         plan: Option<&BallisticShotPlan>,
@@ -1486,10 +1486,12 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
         dy: f64,
         wind_eff: f64,
         req_facing_sign: i32,
+        match_team: &str,
         turn_idx: usize,
         match_memory: Option<&MatchMemory>,
         indestructible_zones: &[IndestructibleZone],
         blocked_angle_bands: &[BlockedAngleBand],
+        turn_t0: Instant,
     ) -> Option<(
         RgbFrame,
         FlightEscapePlan,
@@ -1539,75 +1541,90 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             return None;
         }
 
+        // Same unified main-screen workflow as walking:
+        // 1. Smart at-most-once edge-clamped camera centering so the 1080p foreground near our
+        //    character is clearly visible (skips wasted clicks if already centered or at map edge!).
+        let mut det = det_in.clone();
+        if is_world_terrain_onnx_available() {
+            let (f_c, d_c) = self.ensure_self_visible_in_main_viewport(frame, det, match_team);
+            frame = f_c;
+            det = d_c;
+        }
+
         // Build physically achievable takeoff modes directly from observed dial sectors.
         // Crucially, a `> 90°` steep-slope sector (e.g. facing left `[104°..135°]`) launches
         // BEHIND the character (`flight_dir = +1 right`, `dial = 180 - world_angle ∈ [105°..135°]`),
         // instead of trying to servo the dial to an unreachable forward `[45°..75°]` angle.
         let obs_span = self.observed_weapon_span_deg;
-        let mut takeoff_modes: Vec<FlightTakeoffMode> = Vec::new();
-        let push_dial_modes = |d: &AngleDialState,
-                               fallback_sign: i32,
-                               modes: &mut Vec<FlightTakeoffMode>| {
-            let char_sign = match d.facing.as_deref() {
-                Some("right") => 1,
-                Some("left") => -1,
-                _ => fallback_sign,
+        let build_takeoff_modes =
+            |cur_d: &AngleDialState, alt_d: Option<&AngleDialState>| -> Vec<FlightTakeoffMode> {
+                let mut modes: Vec<FlightTakeoffMode> = Vec::new();
+                let push_dial_modes = |d: &AngleDialState,
+                                       fallback_sign: i32,
+                                       out: &mut Vec<FlightTakeoffMode>| {
+                    let char_sign = match d.facing.as_deref() {
+                        Some("right") => 1,
+                        Some("left") => -1,
+                        _ => fallback_sign,
+                    };
+                    if let Some((f_lo, f_hi)) = resolve_forward_angle_bounds(d, obs_span) {
+                        if f_hi >= 15 {
+                            out.push(FlightTakeoffMode {
+                                char_facing_sign: char_sign,
+                                flight_dir_sign: char_sign,
+                                world_angle_lo: f_lo.max(15),
+                                world_angle_hi: f_hi.min(86),
+                                use_reverse_takeoff: false,
+                            });
+                        }
+                    }
+                    if let Some((r_lo, r_hi)) = resolve_reverse_world_angle_bounds(d, obs_span) {
+                        if r_hi >= 15 {
+                            out.push(FlightTakeoffMode {
+                                char_facing_sign: char_sign,
+                                flight_dir_sign: -char_sign,
+                                world_angle_lo: r_lo.max(15),
+                                world_angle_hi: r_hi.min(86),
+                                use_reverse_takeoff: true,
+                            });
+                        }
+                    }
+                };
+
+                let cur_char_sign = match cur_d.facing.as_deref() {
+                    Some("right") => 1,
+                    Some("left") => -1,
+                    _ => req_facing_sign,
+                };
+                push_dial_modes(cur_d, cur_char_sign, &mut modes);
+
+                if let Some(ad) = alt_d {
+                    let alt_sign = match ad.facing.as_deref() {
+                        Some("right") => 1,
+                        Some("left") => -1,
+                        _ => -cur_char_sign,
+                    };
+                    if alt_sign != cur_char_sign {
+                        push_dial_modes(ad, alt_sign, &mut modes);
+                    }
+                } else if !is_forward_sector_past_vertical(cur_d, obs_span) {
+                    // Flat/moderate slope without cached opposite-facing dial: allow symmetric opposite takeoff.
+                    if let Some((f_lo, f_hi)) = resolve_forward_angle_bounds(cur_d, obs_span) {
+                        if f_hi >= 15 {
+                            modes.push(FlightTakeoffMode {
+                                char_facing_sign: -cur_char_sign,
+                                flight_dir_sign: -cur_char_sign,
+                                world_angle_lo: f_lo.max(15),
+                                world_angle_hi: f_hi.min(86),
+                                use_reverse_takeoff: false,
+                            });
+                        }
+                    }
+                }
+                modes
             };
-            if let Some((f_lo, f_hi)) = resolve_forward_angle_bounds(d, obs_span) {
-                if f_hi >= 15 {
-                    modes.push(FlightTakeoffMode {
-                        char_facing_sign: char_sign,
-                        flight_dir_sign: char_sign,
-                        world_angle_lo: f_lo.max(15),
-                        world_angle_hi: f_hi.min(86),
-                        use_reverse_takeoff: false,
-                    });
-                }
-            }
-            if let Some((r_lo, r_hi)) = resolve_reverse_world_angle_bounds(d, obs_span) {
-                if r_hi >= 15 {
-                    modes.push(FlightTakeoffMode {
-                        char_facing_sign: char_sign,
-                        flight_dir_sign: -char_sign,
-                        world_angle_lo: r_lo.max(15),
-                        world_angle_hi: r_hi.min(86),
-                        use_reverse_takeoff: true,
-                    });
-                }
-            }
-        };
 
-        let cur_char_sign = match dial.facing.as_deref() {
-            Some("right") => 1,
-            Some("left") => -1,
-            _ => req_facing_sign,
-        };
-        push_dial_modes(&dial, cur_char_sign, &mut takeoff_modes);
-
-        if let Some(alt_d) = alt_facing_dial {
-            let alt_sign = match alt_d.facing.as_deref() {
-                Some("right") => 1,
-                Some("left") => -1,
-                _ => -cur_char_sign,
-            };
-            if alt_sign != cur_char_sign {
-                push_dial_modes(alt_d, alt_sign, &mut takeoff_modes);
-            }
-        } else if !sector_trapped_backward {
-            // Flat/moderate slope without cached opposite-facing dial: allow symmetric opposite takeoff.
-            if let Some((f_lo, f_hi)) = resolve_forward_angle_bounds(&dial, obs_span) {
-                if f_hi >= 15 {
-                    takeoff_modes.push(FlightTakeoffMode {
-                        char_facing_sign: -cur_char_sign,
-                        flight_dir_sign: -cur_char_sign,
-                        world_angle_lo: f_lo.max(15),
-                        world_angle_hi: f_hi.min(86),
-                        use_reverse_takeoff: false,
-                    });
-                }
-            }
-        }
-
+        let mut takeoff_modes = build_takeoff_modes(&dial, alt_facing_dial);
         if takeoff_modes.is_empty() {
             return None;
         }
@@ -1698,21 +1715,233 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
             }
         }
 
+        // 2. Run on-demand 7-ch cross-view main-screen terrain segmentation to strictly guard
+        //    near-field takeoff obstacles (walls, ship-wheel spokes, pit lips, overhead eaves)!
+        let valid_hud = build_world_hud_occlusion_mask();
+        let mut world_probs_and_foot = self.last_self_hp_bar.as_ref().and_then(|bar| {
+            let (frx, fry) = estimate_foot_norm_from_hp_bar(bar);
+            predict_world_terrain_probs(&frame, Some(&det), Some((frx, fry)))
+                .map(|(sp, ep)| (sp, ep, frx, fry))
+        });
+
         let min_flight_score = if sector_trapped_backward { 18.0 } else { 22.0 };
-        let fplan = plan_flight_escape_with_modes(
-            det,
-            wind_eff,
-            &takeoff_modes,
-            req_facing_sign,
-            &self.params,
-            indestructible_zones,
-            Some(&eval_land),
-            min_flight_score,
-            trapped_deep_pit,
-            trapped_deep_pit || trapped_indestr || trapped_roof || trapped_unreachable,
-            sector_trapped_backward,
-            failed_flights,
-        )?;
+        let allow_elev =
+            trapped_deep_pit || trapped_indestr || trapped_roof || trapped_unreachable;
+        let aspect = det
+            .viewport_aspect
+            .filter(|&a| (1.2..=2.4).contains(&a))
+            .unwrap_or(16.0 / 9.0);
+
+        let mut fplan_opt = if let Some((ref sp, _, frx, fry)) = world_probs_and_foot {
+            let wctx = WorldFlightTakeoffContext {
+                solid_prob: sp,
+                valid_hud: &valid_hud,
+                foot_rx: frx,
+                foot_ry: fry,
+                viewport_aspect: aspect,
+            };
+            plan_flight_escape_with_world(
+                &det,
+                wind_eff,
+                &takeoff_modes,
+                req_facing_sign,
+                &self.params,
+                indestructible_zones,
+                Some(&eval_land),
+                min_flight_score,
+                trapped_deep_pit,
+                allow_elev,
+                sector_trapped_backward,
+                failed_flights,
+                Some(&wctx),
+            )
+        } else {
+            plan_flight_escape_with_world(
+                &det,
+                wind_eff,
+                &takeoff_modes,
+                req_facing_sign,
+                &self.params,
+                indestructible_zones,
+                Some(&eval_land),
+                min_flight_score,
+                trapped_deep_pit,
+                allow_elev,
+                sector_trapped_backward,
+                failed_flights,
+                None,
+            )
+        };
+
+        // 3. Pre-flight near-obstacle step-back rescue (unified with walking!):
+        //    If EVERY takeoff arc from our exact current spot is blocked by a close wall/spoke/lip
+        //    on the 1080p main screen, check whether taking 1-2 short steps (`<= 0.055` screen width,
+        //    preserving >= 0.55 stamina for Flight!) opens a clear unobstructed takeoff corridor!
+        if fplan_opt.is_none()
+            && self.cfg.allow_slope_walk
+            && turn_t0.elapsed().as_secs_f64() < 7.2
+        {
+            let cur_stam =
+                read_inworld_stamina_ratio(&frame, self.last_self_hp_bar.as_ref()).unwrap_or(1.0);
+            if cur_stam >= 0.78 {
+                if let Some((ref sp, ref ep, frx, fry)) = world_probs_and_foot {
+                    if let Some(prof) =
+                        extract_world_surface_profile(sp, ep, &valid_hud, frx, fry, &det)
+                    {
+                        let mut best_step: Option<(f64, f64)> = None; // (dx_norm, flight_score)
+                        let mut last_gx: Option<usize> = None;
+                        for pt in &prof.points {
+                            let adx = pt.dx_screen_norm.abs();
+                            if !(0.018..=0.055).contains(&adx)
+                                || pt.is_hud_occluded
+                                || pt.cliff_margin_norm < 0.020
+                            {
+                                continue;
+                            }
+                            if let Some(lgx) = last_gx {
+                                if pt.grid_x.abs_diff(lgx) < 4 {
+                                    continue;
+                                }
+                            }
+                            last_gx = Some(pt.grid_x);
+
+                            let mut det_shift = det.clone();
+                            if let (Some(ref mut sd), Some(bw)) =
+                                (det_shift.self_dot.as_mut(), det.box_width)
+                            {
+                                if bw > 20.0 {
+                                    let bh = det.box_height.unwrap_or(bw / aspect);
+                                    sd.x += (pt.dx_screen_norm / 0.94) * bw;
+                                    sd.y -= pt.dy_screen_norm * bh;
+                                }
+                            }
+                            let shifted_modes: Vec<FlightTakeoffMode> = takeoff_modes
+                                .iter()
+                                .map(|m| {
+                                    let f_sgn = if m.char_facing_sign >= 0 { 1.0 } else { -1.0 };
+                                    let d_slope = ((pt.slope_deg_right - prof.foot_slope_deg_right)
+                                        * f_sgn)
+                                        .round() as i32;
+                                    let delta = if m.use_reverse_takeoff { -d_slope } else { d_slope };
+                                    FlightTakeoffMode {
+                                        world_angle_lo: (m.world_angle_lo + delta).clamp(15, 85),
+                                        world_angle_hi: (m.world_angle_hi + delta).clamp(15, 86),
+                                        ..*m
+                                    }
+                                })
+                                .filter(|m| m.world_angle_lo <= m.world_angle_hi)
+                                .collect();
+                            let wctx_s = WorldFlightTakeoffContext {
+                                solid_prob: sp,
+                                valid_hud: &valid_hud,
+                                foot_rx: pt.screen_rx,
+                                foot_ry: pt.screen_ry,
+                                viewport_aspect: aspect,
+                            };
+                            if let Some(cand_fp) = plan_flight_escape_with_world(
+                                &det_shift,
+                                wind_eff,
+                                &shifted_modes,
+                                req_facing_sign,
+                                &self.params,
+                                indestructible_zones,
+                                Some(&eval_land),
+                                min_flight_score,
+                                trapped_deep_pit,
+                                allow_elev,
+                                sector_trapped_backward,
+                                failed_flights,
+                                Some(&wctx_s),
+                            ) {
+                                let step_score = cand_fp.score - adx * 120.0;
+                                if best_step.is_none_or(|b| step_score > b.1) {
+                                    best_step = Some((pt.dx_screen_norm, step_score));
+                                }
+                            }
+                        }
+
+                        if let Some((step_dx, _)) = best_step {
+                            let step_dir = if step_dx > 0.0 { "right" } else { "left" };
+                            let btn_step = if step_dir == "right" {
+                                BTN_FACE_RIGHT
+                            } else {
+                                BTN_FACE_LEFT
+                            };
+                            let hold_ms = (step_dx.abs() / self.walk_norm_x_per_ms)
+                                .round()
+                                .clamp(160.0, 380.0) as i32;
+                            self.log(&format!(
+                                "🧭 主画面检测到起飞前方近距障碍，先向{}微调 {:.1}% 屏宽（{hold_ms}ms）拉开起飞净空后再飞！",
+                                if step_dir == "right" { "右" } else { "左" },
+                                step_dx.abs() * 100.0
+                            ));
+                            self.driver.touch_hold_norm(btn_step.0, btn_step.1, hold_ms);
+                            if self.sleep_check((self.cfg.step_delay_s * 0.85).max(0.16)) {
+                                if let Some(f_step) = self.grab(None) {
+                                    frame = f_step;
+                                    if self.analyze_fn.is_some() {
+                                        let raw_d = (self.analyze_fn.as_mut().unwrap())(&frame);
+                                        det = self.enrich_detection(&frame, raw_d, match_team);
+                                    } else {
+                                        let (iw_b, iw_r) = detect_inworld_hp_bars_both(
+                                            &frame, None, None, false, false,
+                                        );
+                                        self.last_self_hp_bar =
+                                            if match_team == "blue" { iw_b } else { iw_r };
+                                    }
+                                    let d_new = read_angle_dial_state(&frame);
+                                    if d_new.facing.is_some() || d_new.angle_deg.is_some() {
+                                        dial = d_new;
+                                    }
+                                    if detect_flight_skill_ready(&frame).0 {
+                                        takeoff_modes = build_takeoff_modes(&dial, None);
+                                        world_probs_and_foot =
+                                            self.last_self_hp_bar.as_ref().and_then(|bar| {
+                                                let (frx, fry) =
+                                                    estimate_foot_norm_from_hp_bar(bar);
+                                                predict_world_terrain_probs(
+                                                    &frame,
+                                                    Some(&det),
+                                                    Some((frx, fry)),
+                                                )
+                                                .map(|(sp2, ep2)| (sp2, ep2, frx, fry))
+                                            });
+                                        if let Some((ref sp2, _, frx2, fry2)) =
+                                            world_probs_and_foot
+                                        {
+                                            let wctx2 = WorldFlightTakeoffContext {
+                                                solid_prob: sp2,
+                                                valid_hud: &valid_hud,
+                                                foot_rx: frx2,
+                                                foot_ry: fry2,
+                                                viewport_aspect: aspect,
+                                            };
+                                            fplan_opt = plan_flight_escape_with_world(
+                                                &det,
+                                                wind_eff,
+                                                &takeoff_modes,
+                                                req_facing_sign,
+                                                &self.params,
+                                                indestructible_zones,
+                                                Some(&eval_land),
+                                                min_flight_score,
+                                                trapped_deep_pit,
+                                                allow_elev,
+                                                sector_trapped_backward,
+                                                failed_flights,
+                                                Some(&wctx2),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let fplan = fplan_opt?;
 
         let want_char_facing = if fplan.char_facing.is_empty() {
             fplan.target_facing.as_str()
@@ -2637,10 +2866,12 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                     dy,
                     wind_eff,
                     req_facing_sign,
+                    match_team,
                     turn_idx,
                     match_memory.as_deref(),
                     &active_indestr,
                     &active_bands,
+                    turn_t0,
                 )
             {
                 rep.fired = true;
@@ -2694,6 +2925,8 @@ impl<'a, D: BattleDevice> BallisticTurnExecutor<'a, D> {
                         "target_force": fplan.target_force,
                         "land_xy_norm": [fplan.land_xy_norm.0, fplan.land_xy_norm.1],
                         "unlocks_clean_attack": fplan.unlocks_clean_attack,
+                        "world_verified": fplan.world_verified,
+                        "world_clearance_grid_px": fplan.world_clearance_grid_px,
                         "reason": fplan.reason,
                     },
                     "achieved_angle_deg": fly_ang.map(|v| round_n(v, 2)),
